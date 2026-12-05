@@ -1,0 +1,74 @@
+WOW-BG3 benilla patch 0146: no WoW sound under BG3's loading screen (on top of 0001-0145).
+
+benilla is started and in the world seconds before BG3 lifts its loading screen (the launcher holds it until WoW's
+ground is placed), and it played all the while: the title theme from the moment the program started (its login and
+character screens are passed in a second and never drawn), then the zone's music and ambience once its own world
+had loaded. On a first start that was the WoW theme and Teldrassil's music under BG3's loading tips.
+
+An offscreen run is now quiet whenever BG3 is not showing WoW's world: sound opens when tav.bin records come as a
+stream (world mode publishes one every few ticks once it has started; a single record, as the file a last session
+left, does not count) and closes again 5 s after they stop (a move's cover, a stopped world mode). The title theme
+is not started at all in an offscreen run. A run with benilla's own window is as before.
+
+--- a/crates/benilla-app/src/wowbg3_lead.rs
++++ b/crates/benilla-app/src/wowbg3_lead.rs
+@@ -198,6 +198,11 @@
+ /// Patch 0120: BG3's fight music is shut (`tav.bin` flags bit 8): a fight goes on, not the controlled one's.
+ static TAV_MUSIC_SHUT: AtomicBool = AtomicBool::new(false);
+ 
++/// Patch 0146: when `tav.bin` records last came as a stream ([`clock_ms`]; 0: never): a new record
++/// within a second of the one before. One record alone is not a stream: the file a last session left
++/// is read once when the player is placed.
++static TAV_STREAM_MS: AtomicU64 = AtomicU64::new(0);
++
+ /// Patch 0030: how old the last `tav.bin` record may be for its combat bit to count.
+ const COMBAT_FRESH_MS: u64 = 5000;
+ 
+@@ -229,7 +234,18 @@
+ /// Patch 0030: BG3's own sound is muted (`tav.bin` flags bit 2). In world mode the
+ /// window played in is BG3's, so WoW's sound goes quiet with BG3's, as the reference mutes when
+ /// its own window is inactive. False with no record for 5 s.
++///
++/// Patch 0146: an offscreen run (the player build under BG3) is quiet whenever BG3 is not showing
++/// WoW's world, which is what a stream of `tav.bin` records says (world mode publishes one every few
++/// ticks once it has started): under BG3's loading screen, where benilla is already in the world and
++/// its zone music and ambience played for seconds before the picture came, and under a move's cover.
+ pub(crate) fn bg3_muted() -> bool {
++    if crate::wowbg3_offscreen::enabled() {
++        let stream = TAV_STREAM_MS.load(Ordering::Relaxed);
++        if stream == 0 || clock_ms().saturating_sub(stream) > COMBAT_FRESH_MS {
++            return true;
++        }
++    }
+     let seen = TAV_SEEN_MS.load(Ordering::Relaxed);
+     seen != 0
+         && clock_ms().saturating_sub(seen) <= COMBAT_FRESH_MS
+@@ -450,7 +466,12 @@
+     }
+     t.last_seq = seq;
+     // Patch 0019: a fresh record (an errand has someone to ask) and her BG3 combat (flags bit 1).
+-    TAV_SEEN_MS.store(clock_ms(), Ordering::Relaxed);
++    let now_ms = clock_ms().max(1);
++    let before_ms = TAV_SEEN_MS.swap(now_ms, Ordering::Relaxed);
++    // Patch 0146: two new records within a second are BG3 publishing (see `TAV_STREAM_MS`).
++    if before_ms != 0 && now_ms.saturating_sub(before_ms) <= 1000 {
++        TAV_STREAM_MS.store(now_ms, Ordering::Relaxed);
++    }
+     if let Some(f) = raw.get(36..40) {
+         let flags = u32::from_le_bytes(f.try_into().unwrap());
+         TAV_COMBAT.store(flags & 1 != 0, Ordering::Relaxed);
+--- a/crates/benilla-app/src/sound/glue.rs
++++ b/crates/benilla-app/src/sound/glue.rs
+@@ -105,6 +105,12 @@
+     if music.handle.is_some() && !music.fading {
+         return; // still playing (select ⇄ create re-enters CharSelect)
+     }
++    // WOW-BG3 (patch 0146): no title theme in an offscreen run. Its login and character screens are
++    // passed in a second and never drawn; the theme started with the program, under BG3's loading
++    // screen, and its 3 s fade ran on into BG3's picture.
++    if crate::wowbg3_offscreen::enabled() {
++        return;
++    }
+     // A theme mid-fade restarts at once: the enter-world stop clears the cached track name
+     // (`0x45afec`), so the next `PlayGlueMusic` opens a fresh stream. The old handle drops below
+     // with its ramp armed and finishes fading on the backend.

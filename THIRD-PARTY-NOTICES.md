@@ -34,10 +34,12 @@ with WOW-BG3's patches and build scripts (see the `README.md` inside it).
 - Source: https://github.com/vmangos/core at commit 53d24d5c748bef5e0cde7b1155bcb3d979af614c
   with WOW-BG3's patches 0001 to 0023 (`patches/vmangos/` in the WOW-BG3 repository), built in the Steam Runtime 3
   SDK. The exact tree, patches and build script are in the sources archive.
-- vmangos' databases are not in the release: `server/fetch-sql.py` downloads them on your PC at the
-  first start, from the sources pinned in `server/sql.lock` (vmangos' world dump of 14 June 2021 from
-  https://github.com/brotalnia/database, and vmangos core's `sql/` at the commit above), and checks each
-  file's sha256. They describe WoW's world (creatures, items, quests) as the vmangos project publishes it.
+- vmangos' databases are in the release as `server/sqlpack/` (GPL-2.0, `server/sqlpack/LICENSE`): vmangos'
+  world dump of 14 June 2021 from https://github.com/brotalnia/database, unchanged, and vmangos core's `sql/`
+  at the commit above (characters, logon, logs and the migrations since that dump, merged as its own
+  `sql/migrations/merge.sh` does). `server/sqlpack/SOURCE.md` names the exact sources, `server/sql.lock`
+  pins each file's sha256, and `server/fetch-sql.py` checks them when the first start unpacks the pack.
+  They describe WoW's world (creatures, items, quests) as the vmangos project publishes it.
 
 ## MariaDB: the server's database
 

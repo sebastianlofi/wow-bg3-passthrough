@@ -78,4 +78,20 @@ static int wowbg3_shm_dir(char* out, size_t cap, const char* shm_root, const cha
     return 2;
 }
 
+// Windows has no tmpfs, and the folder above is then <data>/shm on disk: WoW's frames go through named shared memory
+// over the paging file instead (benilla patch 0149: <name>.a and <name>.b hold a slot's header, <name>.<id> its
+// rows). The name is the run's own, Local\wowbg3-frames-<run id> (WOW_BG3_RUN_ID, the launcher's), so another
+// install or an earlier run never meets it. The launcher sets it as WOWBG3_FRAMES_SHM; the render code takes that,
+// else makes it the same way. 1 when made; 0 without a run id (nothing to name it after: no frames then).
+__attribute__((unused)) static int wowbg3_frames_shm(char* out, size_t cap, const char* run_id) {
+    char id[48];
+    size_t n = 0;
+    for (const char* c = run_id ? run_id : ""; *c && n < sizeof id - 1; c++)
+        if ((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || *c == '-') id[n++] = *c;
+    id[n] = 0;
+    if (!n) { if (cap) out[0] = 0; return 0; }
+    snprintf(out, cap, "Local\\wowbg3-frames-%s", id);
+    return 1;
+}
+
 #endif

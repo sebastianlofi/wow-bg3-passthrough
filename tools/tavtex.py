@@ -89,7 +89,9 @@ Run beside world mode: it watches the plan (TavPlan.lua) and writes, into the Ta
 (levels 1.. down to 1x1 follow level 0, each max(1, size >> k)); up to 2048 px; benilla builds
 the mips of files without flag 8) and, in the Tav directory, tavtex.txt ("TAVTEX 1 <plan seq>",
 then "<mesh key> <albedo file> <flags> <normal file or -> <surface file> [cut:<bytes>] [model:... extra:...
-detail:... profile:...]").
+detail:... profile:...]"). A file is written absolute with '%', whitespace and ':' as %XX (tex_col; benilla 0150 reads
+them back): the data folder sits under "Larian Studios/Baldur's Gate 3", and benilla splits a line at whitespace, so
+an unescaped path became several columns and benilla put no map on any mesh ("drawn untextured").
 
 Speed (on a desktop: a companion added with party.sh stayed hidden for 12 s,
 then showed untextured, and got its colours 20 to 45 s after BG3 planned it; a cold bake of a three
@@ -1115,6 +1117,13 @@ def detail_tvt(ctx, source):
     return out
 
 
+def tex_col(path):
+    """A file as a tavtex.txt column: absolute, with '%', ':' and every whitespace character (what the line's own
+    syntax uses: benilla splits at Unicode whitespace, and takes a column with ':' for a key:value token) as the %XX
+    of its UTF-8 bytes, so a path stays one column; benilla 0150 decodes it."""
+    return ''.join(''.join(f'%{b:02X}' for b in c.encode()) if c in '%:' or c.isspace() else c for c in os.path.abspath(path))
+
+
 def profile_token(p):
     """tavtex.txt's profile:<12 numbers> of a DiffusionProfile's values."""
     sc, tt = p.get('ScatterColor') or [1, 1, 1], p.get('TransmissionTint') or [1, 1, 1]
@@ -1555,10 +1564,10 @@ class Baker:
             # The G-buffer maps of that albedo's bake (its key h), once made; else the raw maps.
             g = self.gmaps(self.base_key(albedo))
             n_path, s_path = (g['normal'], g['surface']) if g else (nrm, srf)
-            n_col = os.path.abspath(n_path) if n_path and os.path.exists(n_path) else '-'
-            s_col = os.path.abspath(s_path) if s_path and os.path.exists(s_path) else '-'
+            n_col = tex_col(n_path) if n_path and os.path.exists(n_path) else '-'
+            s_col = tex_col(s_path) if s_path and os.path.exists(s_path) else '-'
             sides = ONE_SIDED if m and ctx.one_sided(mat) else 0  # BG3 culls its back faces
-            return (f'{key} {os.path.abspath(albedo)} {tvt_flags(albedo) | sides} {n_col} {s_col}{self.cut_suffix(fig, mat)}'
+            return (f'{key} {tex_col(albedo)} {tvt_flags(albedo) | sides} {n_col} {s_col}{self.cut_suffix(fig, mat)}'
                     f'{self.gtokens(g)}')
         old = self.shown.get(key)
         old = old if old and os.path.exists(old) else None
@@ -1633,9 +1642,9 @@ class Baker:
             return ''
         out = f' model:{g["model"]}'
         if g.get('extra') and os.path.exists(g['extra']):
-            out += f' extra:{os.path.abspath(g["extra"])}'
+            out += f' extra:{tex_col(g["extra"])}'
         if g.get('detail') and os.path.exists(g['detail'][0]):
-            out += f' detail:{os.path.abspath(g["detail"][0])},{g["detail"][1]:.4g}'
+            out += f' detail:{tex_col(g["detail"][0])},{g["detail"][1]:.4g}'
         if g.get('profile'):
             out += ' ' + profile_token(g['profile'])
         return out
@@ -1801,12 +1810,34 @@ class Baker:
             self.changed.wait(0.1)
 
 
+def reset_list(tav_dir):
+    """A tavtex.txt this baker did not write is an earlier session's. Its plan number can be this session's too
+    (TavPlan.lua counts its plans from 1 in every Lua state), and benilla took its lines for the new plan ("maps for
+    plan 2 on 0 meshes" before this session's baker had served anything). Until this baker serves a plan the list
+    names none: plan 0, which no plan of benilla's is. Returns the old list's plan number, or None without one."""
+    out = os.path.join(tav_dir, 'tavtex.txt')
+    try:
+        with open(out) as f:
+            head = f.readline().split()
+    except OSError:
+        return None
+    os.makedirs(tav_dir, exist_ok=True)
+    with open(out + '.tmp', 'w') as f:
+        f.write('TAVTEX 1 0\n')
+    os.replace(out + '.tmp', out)
+    return head[2] if len(head) >= 3 and head[0] == 'TAVTEX' else '?'
+
+
 def main():
     args = sys.argv[1:]
     once = args and args[0] == '--once'
     if once:
         args = args[1:]
     plan, data, index, tav_dir, cache = args
+    # Before the index loads (seconds): benilla may already be reading the list.
+    old = reset_list(tav_dir)
+    if old is not None:
+        print(f'tavtex: {time.strftime("%H:%M:%S")} the list of an earlier session (plan {old}) reset to plan 0', flush=True)
     Baker(Ctx(data, index), plan, tav_dir, cache).serve(once)
 
 

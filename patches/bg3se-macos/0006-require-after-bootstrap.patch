@@ -1,0 +1,83 @@
+diff --git a/src/injector/main.c b/src/injector/main.c
+index eb0d3fd..89058f2 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -773,7 +773,68 @@ static int try_load_lua_file(lua_State *L, const char *full_path) {
+  * base or PAK, caches by path, and leaves the module's value (or nil) on the
+  * stack. Returns 1.
+  */
++static int require_resolve_in_mod(lua_State *L, const char *path);
++
++/*
++ * WOW-BG3 patch: Ext.Require after the bootstraps. The current mod is set only while a mod's
++ * bootstrap runs, so a module required later (from a Tick or an event handler) found no mod and
++ * came back nil. Outside a bootstrap, take the mod from the calling chunk's name: chunks are
++ * named "Mods/<Mod>/ScriptExtender/Lua/<file>" (from a pak) or by their full path, which holds
++ * the same "Mods/<Mod>/ScriptExtender/Lua/" part (from a folder). That mod is current while the
++ * module loads, so the module's own requires resolve too.
++ */
+ static int require_resolve(lua_State *L, const char *path) {
++    // A bootstrap in progress has its mod and that mod's folder or pak set. After the bootstraps
++    // the name can stay set without a location (seen live: "WOWBG3", no folder, no pak), which
++    // resolves nothing; then the caller's chunk decides.
++    const char *current = mod_get_current_name();
++    const char *cur_base = mod_get_current_lua_base();
++    const char *cur_pak = mod_get_current_pak_path();
++    if (current && current[0] && ((cur_base && cur_base[0]) || (cur_pak && cur_pak[0]))) {
++        return require_resolve_in_mod(L, path);
++    }
++    lua_Debug ar;
++    char mod_name[MAX_PATH_LEN] = {0};
++    char lua_base[MAX_PATH_LEN] = {0};
++    if (lua_getstack(L, 1, &ar) && lua_getinfo(L, "S", &ar) && ar.source) {
++        const char *src = ar.source;
++        if (src[0] == '@' || src[0] == '=') src++;
++        const char *mods = NULL;
++        for (const char *p = strstr(src, "Mods/"); p; p = strstr(p + 1, "Mods/")) {
++            if (p == src || p[-1] == '/') mods = p;  // the last "Mods/" path component
++        }
++        const char *name = mods ? mods + 5 : NULL;
++        const char *slash = name ? strchr(name, '/') : NULL;
++        const char *lua_dir = slash ? strstr(slash, "/ScriptExtender/Lua/") : NULL;
++        if (slash && lua_dir == slash && (size_t)(slash - name) < sizeof(mod_name)) {
++            memcpy(mod_name, name, (size_t)(slash - name));
++            if (src[0] == '/') {  // a folder mod: its Lua folder is the chunk's prefix
++                size_t n = (size_t)(lua_dir - src) + strlen("/ScriptExtender/Lua");
++                if (n < sizeof(lua_base)) memcpy(lua_base, src, n);
++            }
++        }
++    }
++    if (!mod_name[0]) {
++        return require_resolve_in_mod(L, path);  // not called from a mod's chunk: as upstream
++    }
++    char pak_path[MAX_PATH_LEN] = {0};
++    if (!lua_base[0] && !mod_find_pak(mod_name, pak_path, sizeof(pak_path))) {
++        pak_path[0] = '\0';
++    }
++    LOG_LUA_DEBUG("Ext.Require('%s') outside a bootstrap: caller's mod %s", path, mod_name);
++    // mod_get_current_* return the setter's own buffers: copy them before replacing them.
++    char prev_name[MAX_PATH_LEN], prev_base[MAX_PATH_LEN], prev_pak[MAX_PATH_LEN];
++    snprintf(prev_name, sizeof(prev_name), "%s", current ? current : "");
++    snprintf(prev_base, sizeof(prev_base), "%s", cur_base ? cur_base : "");
++    snprintf(prev_pak, sizeof(prev_pak), "%s", cur_pak ? cur_pak : "");
++    mod_set_current(mod_name, lua_base[0] ? lua_base : NULL, pak_path[0] ? pak_path : NULL);
++    int r = require_resolve_in_mod(L, path);
++    mod_set_current(prev_name[0] ? prev_name : NULL, prev_base[0] ? prev_base : NULL,
++                    prev_pak[0] ? prev_pak : NULL);
++    return r;
++}
++
++static int require_resolve_in_mod(lua_State *L, const char *path) {
+     const char *lua_base = mod_get_current_lua_base();
+     const char *pak_path = mod_get_current_pak_path();
+     const char *mod_name = mod_get_current_name();
+@@ -810,7 +871,8 @@ static int require_resolve(lua_State *L, const char *path) {
+         }
+     }
+ 
+-    LOG_LUA_WARN(" Module not found: %s", path);
++    LOG_LUA_WARN(" Module not found: %s (mod %s, folder %s, pak %s)", path,
++                 mod_name ? mod_name : "-", lua_base ? lua_base : "-", pak_path ? pak_path : "-");
+     lua_pushnil(L);
+     return 1;
+ }

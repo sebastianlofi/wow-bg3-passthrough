@@ -258,13 +258,14 @@ end
 local function saveHomes(h) Ext.IO.SaveFile(HOME_FILE, Ext.Json.Stringify(h)) end
 
 -- Next to the hero (or `at`): beside and behind it, slot i (0, 1, 2...), on the ground.
-local function placeNear(u, at, i)
+local function placeNear(u, at, i, leave)
     local side = (i % 2 == 0) and 1 or -1
     local row = math.floor(i / 2)
     local p = {at[1] + side * 1.4, at[2] + 0.5, at[3] + 1.2 + row * 1.2}
     -- Osiris: source, x, y, z, event, linked characters, party followers, summons, leave combat, snap. Its
     -- summons come too (BG3's own teleport of them): a familiar left where the save had it is on no ground.
-    Osi.TeleportToPosition(u, p[1], p[2], p[3], "", 0, 0, 1, 0, 1)
+    -- leave (1): a Move out of a fight (see move): the teleport leaves BG3's combat as well.
+    Osi.TeleportToPosition(u, p[1], p[2], p[3], "", 0, 0, 1, leave == 1 and 1 or 0, 1)
     return p
 end
 
@@ -532,23 +533,77 @@ function M.Start(runId)
 
     -- The controlled character and the members chained to it (BG3's own follow group) to c.Position, which is what a
     -- BG3 waypoint does with a group. Nobody else is touched.
-    local function move(c)
-        local hero = heroOrFail()
-        local at = c.Position
-        assert(type(at) == "table" and #at == 3 and tonumber(at[1]) and tonumber(at[2]) and tonumber(at[3]), "Position required")
-        local leader = hero
+    -- Who a Move takes: the controlled character (the hero when the host is no member) and the members chained to it.
+    local function movers()
+        local leader = heroOrFail()
         local host = uuidOf(q(Osi.GetHostCharacter))
         for _, u in ipairs(M.Party()) do if u == host then leader = host end end
         local moved = {leader}
         for _, u in ipairs(M.Party()) do
             if u ~= leader and q(Osi.IsOnStage, u) == 1 and q(Osi.InSamePartyGroup, u, leader) == 1 then moved[#moved + 1] = u end
         end
+        return leader, moved
+    end
+    -- A move asked for in a BG3 fight ends the fight for those it takes, then moves them (the maintainer's choice,
+    -- 2026-11-26: travel always works; "they literally teleport"). The way a flee does it: each of them leaves BG3's
+    -- combat by BG3's own call (Osiris LeaveCombat) and the teleport itself is told to leave combat (its own
+    -- argument), in one tick, so nobody stands out of the fight beside its enemies and nobody is moved inside it.
+    -- BG3 then ends a combat whose sides have lost each other, and the fight's handoff ends it as "fled" as after a
+    -- flee (LinkLive.lua checkFinished: no living enemy in BG3's combat for LEFT_GRACE ticks), WoW's mobs go home and
+    -- their stand-ins follow. Whoever is not taken (a member not chained to the leader) fights on, as when one flees.
+    -- Who is in a fight is the server's word (Osiris), asked in the tick that moves. Before, Move passed the
+    -- teleport "stay in combat" and asked nobody: a `tp` 1.2 s into a fight with a guard (the callers' guard read
+    -- tav.bin's flag, the client's view, a file behind) moved the hero inside BG3's combat, she was downed 2 s later
+    -- and the game was over (Mac 0.2.0.4 bench).
+    local function leaveFight(list, what)
+        local left, names = {}, {}
+        for _, u in ipairs(list) do
+            if q(Osi.IsInCombat, u) == 1 then left[#left + 1] = u; names[#names + 1] = nameOf(u) end
+        end
+        if #left == 0 then return left end
+        Ext.Utils.Print(string.format("WOW-BG3 party: %s asked in a fight (%s): the fight ends as fled, then the move",
+            what, table.concat(names, ", ")))
+        for _, u in ipairs(left) do Osi.LeaveCombat(u) end
+        return left
+    end
+    -- After the move: each of them is out of BG3's combat, by Osiris. One that is not is said and fails the move's
+    -- report (the caller's answer says so): never taken for done.
+    local function outOfFight(left, what)
+        if #left == 0 then return end
+        local t0, still = tick, nil
+        local ok = pcall(waitFor, function()
+            still = nil
+            for _, u in ipairs(left) do
+                if q(Osi.IsInCombat, u) == 1 then still = u end
+            end
+            return still == nil
+        end, 60, "")
+        if not ok then
+            Ext.Utils.Print(string.format("WOW-BG3 party: %s: %s is still in a BG3 fight %d ticks after leaving it and moving",
+                what, nameOf(still), tick - t0))
+            error("still in a BG3 fight after the move (" .. nameOf(still) .. ")", 0)
+        end
+        Ext.Utils.Print(string.format("WOW-BG3 party: %s: out of the fight %d ticks after the move", what, tick - t0))
+    end
+    -- LeaveFight: the whole party out of its BG3 fights, for a move that stops and starts world mode (the bridge's
+    -- Stop of a move: everyone goes). The Stop's own teleport of the hero follows at once and leaves combat too.
+    local function leaveFightAll()
+        local left = leaveFight(M.Party(), "LeaveFight")
+        return {Left = left}
+    end
+    local function move(c)
+        local at = c.Position
+        assert(type(at) == "table" and #at == 3 and tonumber(at[1]) and tonumber(at[2]) and tonumber(at[3]), "Position required")
+        local leader, moved = movers()
+        local left = leaveFight(moved, "Move")
+        local leave = #left > 0 and 1 or 0
         -- source, x, y, z, event, linked characters, party followers, summons, leave combat, snap. The followers
         -- flag alone left a chained Shadowheart where she stood (harness), so each one is placed, as Gather does.
-        Osi.TeleportToPosition(leader, at[1], at[2], at[3], "", 0, 0, 1, 0, 1)
-        for i = 2, #moved do placeNear(moved[i], at, i - 2) end
+        Osi.TeleportToPosition(leader, at[1], at[2], at[3], "", 0, 0, 1, leave, 1)
+        for i = 2, #moved do placeNear(moved[i], at, i - 2, leave) end
         Ext.Utils.Print(string.format("WOW-BG3 party: Move %s and %d chained to %.1f %.1f %.1f", nameOf(leader), #moved - 1, at[1], at[2], at[3]))
-        return {Moved = moved, Leader = leader, At = at}
+        outOfFight(left, "Move")
+        return {Moved = moved, Leader = leader, At = at, LeftFight = left}
     end
 
     -- Every companion next to the hero (or c.Position) and chained (world mode's Start and Stop).
@@ -741,18 +796,20 @@ function M.Start(runId)
         end
         if tick % 10 == 3 then pcall(writeStatus, false) end
         if tick % 90 == 31 and not jobs[1] then pcall(campStart) end
-        if tick % 10 ~= 0 then return end
+        -- Read every tick (was every 10: each command waited up to a third of a second); an unchanged file is not parsed again.
         local raw = Ext.IO.LoadFile("wow-bg3/party-command.json")
-        local okj, c = pcall(Ext.Json.Parse, raw or "")
+        if not raw or raw == M.LastCommandText then return end
+        M.LastCommandText = raw
+        local okj, c = pcall(Ext.Json.Parse, raw)
         if not okj or type(c) ~= "table" or c.RunId ~= runId or math.type(c.Sequence) ~= "integer" or c.Sequence <= sequence then return end
         sequence = c.Sequence
-        local fn = ({List = list, Add = add, Remove = remove, Gather = gather, Move = move, Refill = refill, Pool = pool,
-            LevelUp = levelUp, Catchup = catchup, Reset = reset})[c.Action]
+        local fn = ({List = list, Add = add, Remove = remove, Gather = gather, Move = move, LeaveFight = leaveFightAll, Refill = refill,
+            Pool = pool, LevelUp = levelUp, Catchup = catchup, Reset = reset})[c.Action]
         if not fn then
             Ext.IO.SaveFile("wow-bg3/party-result.json", Ext.Json.Stringify({RunId = runId, Sequence = c.Sequence,
                 Action = tostring(c.Action), OK = false, Value = c.Action == "Level"
                     and "Level is retired: BG3 levels come from the WoW levels now (party.sh pool, party.sh levelup NAME)"
-                    or "unknown action (List, Add, Remove, Gather, Move, Refill, Pool, LevelUp, Catchup, Reset)"}))
+                    or "unknown action (List, Add, Remove, Gather, Move, LeaveFight, Refill, Pool, LevelUp, Catchup, Reset)"}))
             return
         end
         jobs[#jobs + 1] = {name = c.Action, seq = c.Sequence, co = coroutine.create(function() return fn(c) end)}

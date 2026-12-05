@@ -1,0 +1,134 @@
+diff --git a/src/stats/stats_manager.c b/src/stats/stats_manager.c
+index 06e7329..524636f 100644
+--- a/src/stats/stats_manager.c
++++ b/src/stats/stats_manager.c
+@@ -26,6 +26,7 @@
+ #include <dlfcn.h>
+ #include <mach/mach.h>
+ #include <mach-o/dyld.h>
++#include <pthread.h>
+ 
+ // ============================================================================
+ // Memory Safety
+@@ -1381,6 +1382,83 @@ bool stats_get_treasure_category_item_info(
+ // Stat Object Access
+ // ============================================================================
+ 
++// Name -> object index of the game's Objects manager (WOW-BG3 patch 0011). stats_get used to scan every
++// object and resolve each one's name per call, which made a few thousand Ext.Stats.Get calls at session load
++// take minutes (WOW-BG3's Abilities.lua: one per WoW ability). The index is built once per table, with each
++// name resolved once, and rebuilt when the table's buffer or count changes (the game appends, or reallocates
++// at a stats reload); every hit is checked against the object's own name, and a mismatch rebuilds it.
++typedef struct { char *name; void *obj; } StatsNameSlot;
++static struct {
++    void *mgr, *buf;
++    int count;
++    uint32_t mask;          // slots - 1 (a power of two, at least twice count)
++    StatsNameSlot *slots;
++} g_name_index;
++static pthread_mutex_t g_name_index_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static uint32_t name_hash(const char *s) {
++    uint32_t h = 2166136261u;  // FNV-1a
++    for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
++    return h;
++}
++
++static void name_index_clear(void) {
++    if (g_name_index.slots) {
++        for (uint32_t i = 0; i <= g_name_index.mask; i++) free(g_name_index.slots[i].name);
++        free(g_name_index.slots);
++    }
++    memset(&g_name_index, 0, sizeof g_name_index);
++}
++
++static void name_index_build(void *mgr, void *buf, int count) {
++    name_index_clear();
++    uint32_t n = 1024;
++    while (n < (uint32_t)count * 2) n <<= 1;
++    StatsNameSlot *slots = calloc(n, sizeof *slots);
++    if (!slots) return;
++    g_name_index.slots = slots;
++    g_name_index.mask = n - 1;
++    g_name_index.mgr = mgr;
++    g_name_index.buf = buf;
++    g_name_index.count = count;
++    int named = 0;
++    for (int i = 0; i < count; i++) {
++        void *obj = NULL;
++        if (!safe_read_ptr((char*)buf + (size_t)i * sizeof(void*), &obj) || !obj) continue;
++        const char *nm = read_fixed_string((char*)obj + OBJECT_OFFSET_NAME);
++        if (!nm || !*nm) continue;
++        uint32_t at = name_hash(nm) & g_name_index.mask;
++        while (slots[at].name && strcmp(slots[at].name, nm) != 0) at = (at + 1) & g_name_index.mask;
++        if (slots[at].name) continue;  // the first object of a name wins, as the linear search found it
++        slots[at].name = strdup(nm);
++        slots[at].obj = obj;
++        named++;
++    }
++    LOG_STATS_DEBUG("stats name index: %d objects, %d names", count, named);
++}
++
++// The object named `name` in the Objects manager, or NULL; *stale is set when a hit's own name no longer matches.
++static void *name_index_find(void *mgr, const char *name, int *stale) {
++    void *buf = NULL;
++    int count = get_manager_count(mgr);
++    if (count <= 0 || !safe_read_ptr((char*)mgr + CNEM_OFFSET_VALUES_BUF, &buf) || !buf) return NULL;
++    if (!g_name_index.slots || g_name_index.mgr != mgr || g_name_index.buf != buf || g_name_index.count != count)
++        name_index_build(mgr, buf, count);
++    if (!g_name_index.slots) return NULL;
++    uint32_t at = name_hash(name) & g_name_index.mask;
++    while (g_name_index.slots[at].name) {
++        if (strcmp(g_name_index.slots[at].name, name) == 0) {
++            void *obj = g_name_index.slots[at].obj;
++            const char *now = read_fixed_string((char*)obj + OBJECT_OFFSET_NAME);
++            if (now && strcmp(now, name) == 0) return obj;
++            *stale = 1;
++            return NULL;
++        }
++        at = (at + 1) & g_name_index.mask;
++    }
++    return NULL;
++}
++
+ StatsObjectPtr stats_get(const char *name) {
+     if (!name) {
+         return NULL;
+@@ -1403,26 +1481,18 @@ StatsObjectPtr stats_get(const char *name) {
+         return NULL;
+     }
+ 
+-    // Linear search through all objects (inefficient but safe for now)
+-    // TODO: Implement hash table lookup for performance
+-    int count = get_manager_count(objects);
+-    if (count <= 0) {
+-        LOG_STATS_DEBUG("No stats objects found (count: %d)", count);
+-        return NULL;
+-    }
+-
+-    for (int i = 0; i < count; i++) {
+-        void *obj = get_manager_element(objects, i);
+-        if (!obj) continue;
+-
+-        // Read object name (FixedString at offset)
+-        const char *obj_name = read_fixed_string((char*)obj + OBJECT_OFFSET_NAME);
+-        if (obj_name && strcmp(obj_name, name) == 0) {
+-            return obj;
+-        }
++    // The name index (patch 0011); a stale hit rebuilds it once.
++    pthread_mutex_lock(&g_name_index_lock);
++    int stale = 0;
++    void *obj = name_index_find(objects, name, &stale);
++    if (stale) {
++        LOG_STATS_DEBUG("stats name index: '%s' moved; rebuilding", name);
++        name_index_clear();
++        stale = 0;
++        obj = name_index_find(objects, name, &stale);
+     }
+-
+-    return NULL;
++    pthread_mutex_unlock(&g_name_index_lock);
++    return obj;
+ }
+ 
+ // Get type name from ModifierList index

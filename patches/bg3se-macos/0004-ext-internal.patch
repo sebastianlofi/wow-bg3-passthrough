@@ -1,0 +1,121 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4bb609f..10f684c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -227,6 +227,7 @@ add_library(bg3se SHARED
+     src/core/mach_exc_stubs/mach_excServer.c
+     src/lua/lua_gate.c
+     src/plugins/plugin_host.cpp
++    src/plugins/internal_lua.c
+     src/lua/lua_runtime.c
+     src/lua/lua_ext.c
+     src/lua/lua_ide_helpers.c
+diff --git a/src/injector/main.c b/src/injector/main.c
+index 4fbdb29..eb0d3fd 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "plugin_host.h"
++#include "internal_lua.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <stdarg.h>
+@@ -946,6 +947,9 @@ static void register_ext_api(lua_State *L) {
+     // Ext.Plugins (native plugins on the bg3le ABI: src/plugins/plugin_host.cpp)
+     plugins_register_lua(L, -1);
+ 
++    // Ext._Internal (bg3le internals WOW-BG3 uses: src/plugins/internal_lua.c)
++    internal_register_lua(L, -1);
++
+     // Ext.Json namespace (via lua_json module)
+     lua_json_register(L, -1);
+ 
+diff --git a/src/plugins/internal_lua.c b/src/plugins/internal_lua.c
+new file mode 100644
+index 0000000..5bb902c
+--- /dev/null
++++ b/src/plugins/internal_lua.c
+@@ -0,0 +1,63 @@
++// internal_lua.c: Ext._Internal (WOW-BG3 patch on bg3se-macos).
++//
++// The subset of bg3le's Ext._Internal that WOW-BG3's mod calls, with bg3le's contracts
++// (bg3le src/lua_host.cpp: l_peek, l_peek_string; Getenv is os.getenv there). Engine-specific
++// functions (UiRaise, InjectMouse, PhysicsQuery, FieldAddress, ...) are added one at a time, each
++// on evidence from the macOS binary; until then they are absent, so a caller fails visibly.
++#include "internal_lua.h"
++
++#include <stdint.h>
++#include <stdlib.h>
++
++#include "lauxlib.h"
++#include "safe_memory.h"
++
++// Getenv(name) -> the variable's value, or nil when it is not set (os.getenv's contract).
++static int l_getenv(lua_State* L) {
++    const char* value = getenv(luaL_checkstring(L, 1));
++    if (value) lua_pushstring(L, value);
++    else lua_pushnil(L);
++    return 1;
++}
++
++// Peek(address[, width = 8]) -> the unsigned value of width 1, 2, 4 or 8 bytes, or nil when the
++// address is not readable. Never faults.
++static int l_peek(lua_State* L) {
++    const uintptr_t addr = (uintptr_t)luaL_checkinteger(L, 1);
++    const int width = (int)luaL_optinteger(L, 2, 8);
++    uint64_t value = 0;
++    if (width != 1 && width != 2 && width != 4 && width != 8) {
++        return luaL_error(L, "Peek width must be 1, 2, 4 or 8");
++    }
++    if (!safe_memory_read((mach_vm_address_t)addr, &value, (size_t)width)) {
++        lua_pushnil(L);
++        return 1;
++    }
++    lua_pushinteger(L, (lua_Integer)value);
++    return 1;
++}
++
++// PeekString(address) -> the NUL-terminated string there (at most 511 bytes; a string cut by an
++// unreadable page ends there), or nil when nothing is readable.
++static int l_peek_string(lua_State* L) {
++    const uintptr_t addr = (uintptr_t)luaL_checkinteger(L, 1);
++    char buf[512];
++    if (!safe_memory_read_string((mach_vm_address_t)addr, buf, sizeof(buf))) {
++        lua_pushnil(L);
++        return 1;
++    }
++    lua_pushstring(L, buf);
++    return 1;
++}
++
++void internal_register_lua(lua_State* L, int ext_index) {
++    if (ext_index < 0) ext_index = lua_gettop(L) + ext_index + 1;
++    lua_newtable(L);
++    lua_pushcfunction(L, l_getenv);
++    lua_setfield(L, -2, "Getenv");
++    lua_pushcfunction(L, l_peek);
++    lua_setfield(L, -2, "Peek");
++    lua_pushcfunction(L, l_peek_string);
++    lua_setfield(L, -2, "PeekString");
++    lua_setfield(L, ext_index, "_Internal");
++}
+diff --git a/src/plugins/internal_lua.h b/src/plugins/internal_lua.h
+new file mode 100644
+index 0000000..9f83b20
+--- /dev/null
++++ b/src/plugins/internal_lua.h
+@@ -0,0 +1,12 @@
++// internal_lua.h: Ext._Internal, bg3le's internals that WOW-BG3's mod uses (WOW-BG3 patch on bg3se-macos).
++#pragma once
++#include "lua.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Ext._Internal into the Ext table at ext_index.
++void internal_register_lua(lua_State* L, int ext_index);
++#ifdef __cplusplus
++}
++#endif

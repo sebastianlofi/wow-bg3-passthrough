@@ -268,10 +268,24 @@ end
 -- benilla's WorldMapFrame is not a child of UIParent). WorldMapFrame:Show() rather than
 -- ShowUIPanel, which would hide UIParent for a fullscreen panel.
 local mapBackdrop, mapMeasure = nil, 0
+-- The open map's call and the screen (UIParent units) it was laid out for. The backdrop's offsets and size are in
+-- UIParent units, which follow the window's aspect: benilla's window follows BG3's size (patch 0143), and BG3's
+-- rectangle can arrive before the window has changed, with the same fractions after it (benilla calls only on a new
+-- rectangle). So the map is laid out again whenever the screen it was laid out for is not the screen now.
+local mapPlaced = nil
 -- The scale at which the 1024 x 768 guide fits the frame, from the frame's size at scale 1 once
 -- benilla has laid it out against the backdrop (the frame after the anchoring): measured once per
 -- opening, as GetWidth there does not shrink with the frame's own scale.
+local screenSize, layoutMap
 local function fitMap()
+    if mapPlaced then
+        local sw, sh = screenSize()
+        if math.abs(sw - mapPlaced.sw) > 0.5 or math.abs(sh - mapPlaced.sh) > 0.5 then
+            local a = mapPlaced.args
+            layoutMap(a[1], a[2], a[3], a[4], a[5])
+            return
+        end
+    end
     if mapMeasure <= 0 then return end
     mapMeasure = mapMeasure - 1
     local w, h = WorldMapFrame:GetWidth() or 0, WorldMapFrame:GetHeight() or 0
@@ -281,7 +295,7 @@ local function fitMap()
 end
 -- The screen in UIParent's units: benilla reports UIParent at 768 high whatever its scale (0.9 in
 -- the harness), and draws it scaled, so the screen is WorldFrame's size over UIParent's scale.
-local function screenSize()
+screenSize = function()
     if WorldFrame and WorldFrame.GetEffectiveScale then
         local k = WorldFrame:GetEffectiveScale() / UIParent:GetEffectiveScale()
         return WorldFrame:GetWidth() * k, WorldFrame:GetHeight() * k
@@ -294,15 +308,21 @@ function WowBg3Layout_Map(mode, x, y, w, h)
         wpClosed()
         if WorldMapFrame:IsShown() then WorldMapFrame:Hide() end
         if mapBackdrop then mapBackdrop:Hide() end
-        mapMeasure = 0
+        mapMeasure, mapPlaced = 0, nil
         WorldMapFrame:SetScale(1)
         WorldMapFrame:ClearAllPoints()
         WorldMapFrame:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
         WorldMapFrame:SetPoint("BOTTOMRIGHT", UIParent, "BOTTOMRIGHT", 0, 0)
         return
     end
+    layoutMap(mode, x, y, w, h)
+    wpOpened()
+end
+-- The map's backdrop over the rectangle (fractions of the screen) and WoW's map on it, for the screen now.
+layoutMap = function(mode, x, y, w, h)
     if mode == 2 then x, y, w, h = 0, 0, 1, 1 end
     local sw, sh = screenSize()
+    mapPlaced = {sw = sw, sh = sh, args = {mode, x, y, w, h}}
     local rx, ry, rw, rh = x * sw, y * sh, w * sw, h * sh
     if not mapBackdrop then
         mapBackdrop = CreateFrame("Frame", "WowBg3MapBackdrop", UIParent)
@@ -323,7 +343,6 @@ function WowBg3Layout_Map(mode, x, y, w, h)
     WorldMapFrame:SetPoint("BOTTOMRIGHT", mapBackdrop, "BOTTOMRIGHT", 0, 0)
     if not WorldMapFrame:IsShown() then WorldMapFrame:Show() end
     mapMeasure = 3
-    wpOpened()
 end
 
 -- WoW's panels clear of BG3's party portraits. Gossip, quests, the
@@ -490,6 +509,11 @@ f:SetScript("OnEvent", function()
         -- settings set (Config.wtf keeps it), and the tips already queued marked as seen.
         if SetCVar then SetCVar("showTutorials", "0") end
         if ClearTutorials then ClearTutorials() end
+        -- And no new one is ever raised: the tips come from TUTORIAL_TRIGGER, which TutorialFrame alone listens to
+        -- (it shows a button per tip). benilla does not know the showTutorials option, so the two lines above
+        -- did not stop them there.
+        if TutorialFrame and TutorialFrame.UnregisterEvent then TutorialFrame:UnregisterEvent("TUTORIAL_TRIGGER") end
+        if TutorialFrame_HideAllAlerts then TutorialFrame_HideAllAlerts() end
     end
     quietParty()
     if not chatHidden then showMainChat() end

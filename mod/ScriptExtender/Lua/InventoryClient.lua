@@ -2,7 +2,9 @@
 --
 -- 1. WoW's icons as an icon atlas of our own: tools/wow_icons.py writes Icons_WowBg3 (every WoW item icon the item
 --    table uses, from the player's own files) to the mod's IO folder (Mods/WOW-BG3/data/io) gui/, in the background of the first
---    session. BG3 reads its atlases once, at boot, so a new install's first session has no such files then. When
+--    session. BG3's own boot load takes it from the next start: the pak carries a placeholder atlas of that name and
+--    the coordinator's boot overrides point BG3's reads of it at the made files; gui/wow-icons-boot.json, this run's,
+--    says the boot had them (wowbg3-coord.py boot_overrides), and the atlas counts as loaded. Otherwise, as before: BG3 reads its atlases once, at boot, so a new install's first session has no such files then. When
 --    they exist (wow-icons.json is written last), both go in place of Public/WOWBG3's own paths
 --    (Ext.IO.AddPathOverride; bg3le honours it in ls::FileReader, as for WowUi.lua's XAML) and BG3's own atlas load
 --    takes the file (Ext.StaticData.LoadIconAtlas, bg3le): the names "WowBg3_<icon>" that Inventory.lua puts on its
@@ -43,12 +45,22 @@ local function ioRoot()
     return xdg .. "/" .. SE_DIR .. "/wow-bg3"
 end
 
+-- Whether this start's boot load read the made atlas (the coordinator's word for this run, gui/wow-icons-boot.json).
+local function bootAtlas(runId)
+    local ok, t = pcall(Ext.Json.Parse, Ext.IO.LoadFile("wow-bg3/gui/wow-icons-boot.json") or "")
+    return ok and type(t) == "table" and runId ~= nil and t.RunId == runId and t.Atlas == "Icons_WowBg3"
+end
+
 -- The atlas into the running game, once its files exist. True when it is in.
 local function loadAtlas(status)
     local ok, err = pcall(function()
         local text = Ext.IO.LoadFile("wow-bg3/gui/wow-icons.json")
         local list = text and Ext.Json.Parse(text)
         if not list or list.Atlas ~= "Icons_WowBg3" then status.Atlas = "not made yet"; return end
+        if bootAtlas(status.RunId) then
+            status.Atlas, status.By, status.Icons = "loaded", "boot", #(list.Icons or {})
+            return
+        end
         if not (Ext.StaticData and Ext.StaticData.LoadIconAtlas) then status.Atlas = "this bg3le cannot load an atlas"; return end
         local root, se = assert(dataRoot(), "no data root"), assert(ioRoot(), "no WOW-BG3 IO folder")
         Ext.IO.AddPathOverride(GAME_LSX, fromRoot(root, se .. "/gui/Icons_WowBg3.lsx"))

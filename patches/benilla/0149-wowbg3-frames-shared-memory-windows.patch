@@ -1,0 +1,419 @@
+WOW-BG3 benilla patch 0149: Windows: the frame slots in named shared memory, not in files on disk (on top of 0001-0148).
+
+Windows has no tmpfs, so the two slot files sat in the mod's data folder on disk, opened FILE_ATTRIBUTE_TEMPORARY
+and mapped. A mapped file's dirty pages belong to the file and the system writes them back to it; the attribute only
+asks the cache manager to wait. Measured on a Windows 11 PC with an NVMe disk: a 16.6 MB frame written 60 times a
+second into such a file brought lazy-writer bursts of up to 4,926 pages (19 MB) in a second and disk writes above
+the baseline; the same frames in a section over the paging file left the disk at its baseline. With
+WOW_BG3_FRAMES_SHM=<name> (the launcher names it Local\wowbg3-frames-<run id>) each slot is such a section:
+<name>.a and <name>.b hold its header and the trailer macOS's slots carry (flags bit 2: rows' id, depth offset,
+size), <name>.<id> its rows. Each slot keeps its own rows, rewritten in place under the file's seq framing, so the
+render plugin copies them out and checks the header after, as it did with the files. Linux and macOS are as before.
+
+diff --git a/crates/benilla-app/src/lib.rs b/crates/benilla-app/src/lib.rs
+index 45946704..6bbcd332 100644
+--- a/crates/benilla-app/src/lib.rs
++++ b/crates/benilla-app/src/lib.rs
+@@ -196,6 +196,8 @@ mod wowbg3_fileat;
+ mod wowbg3_frames;
+ #[cfg(target_os = "macos")]
+ mod wowbg3_iosurf;
++#[cfg(windows)]
++mod wowbg3_winshm;
+ mod wowbg3_fx;
+ mod wowbg3_fx_render;
+ mod wowbg3_keys;
+diff --git a/crates/benilla-app/src/wowbg3_frames.rs b/crates/benilla-app/src/wowbg3_frames.rs
+index 3ba75f58..8a9bdb9e 100644
+--- a/crates/benilla-app/src/wowbg3_frames.rs
++++ b/crates/benilla-app/src/wowbg3_frames.rs
+@@ -34,7 +34,16 @@
+ //! The colour is normally the player-UI camera's target just after its quads (the world with
+ //! benilla's UI over it, in the gamma bytes WoW shows, so chat, minimap and dialogs reach BG3's
+ //! window too); `WOW_BG3_FRAMES_SOURCE=world` takes the world camera's tonemapped colour instead.
++//!
++//! Patch 0149 (Windows: no tmpfs, so the slot files were on disk): with `WOW_BG3_FRAMES_SHM=<name>` (the launcher's
++//! `Local\wowbg3-frames-<run id>`) the slots are named shared memory over the paging file ([`WinSlots`],
++//! `wowbg3_winshm`), no file at all. `<name>.a` and `<name>.b` hold a slot's header and, as on macOS (flags bit 2),
++//! the trailer naming the memory with its rows: `<name>.<id>`, colour at 0 and depth at the trailer's offset. Each
++//! slot keeps its own rows, rewritten in place under the same seq framing as a file (seq2 = 0 first), so the
++//! reader copies them out and checks the header after as it did with the files. Windows without the name exports
++//! nothing (a warning says so).
+ 
++#[cfg(not(windows))]
+ use std::fs::OpenOptions;
+ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+ use std::sync::mpsc;
+@@ -103,10 +112,12 @@ pub(crate) fn set_near_rect(rect: Option<[f32; 4]>) {
+     }
+ }
+ 
++#[cfg(not(windows))]
+ use crate::wowbg3_fileat::write_all_at;
+ 
+ /// Writes the near plane over [`NEAR_RECT`] in a slot file's depth rows (at `at`, `dbpr` bytes a
+ /// row, `len` bytes in all, `width` texels wide); true when there is nothing to do or it worked.
++#[cfg(not(windows))]
+ fn write_near_rect(f: &std::fs::File, at: usize, dbpr: usize, len: usize, width: usize) -> bool {
+     let Some([x, y, w, h]) = NEAR_RECT.lock().ok().and_then(|r| *r) else { return true };
+     if dbpr == 0 {
+@@ -703,62 +714,31 @@ fn publish(
+ }
+ 
+ /// Patch 0124: a slot file mapped shared (address, length), kept by the writer thread for its slot.
++#[cfg(not(windows))]
+ struct FileMap(usize, usize);
+ 
++#[cfg(not(windows))]
+ impl Drop for FileMap {
+     fn drop(&mut self) {
+         // SAFETY: the address and length are this mapping's own (mmap below); nothing else unmaps it.
+-        #[cfg(unix)]
+         unsafe {
+             libc::munmap(self.0 as *mut libc::c_void, self.1)
+         };
+-        // Windows: the view of the slot file (write_parallel below).
+-        #[cfg(windows)]
+-        {
+-            unsafe extern "system" {
+-                fn UnmapViewOfFile(base: *const core::ffi::c_void) -> i32;
+-            }
+-            // SAFETY: the address is this mapping's own view; nothing else unmaps it.
+-            unsafe { UnmapViewOfFile(self.0 as *const core::ffi::c_void) };
+-            let _ = self.1;
+-        }
+     }
+ }
+ 
+ /// The first `end` bytes of the open file `f` mapped shared and writable: its address, or None.
+-#[cfg(unix)]
++#[cfg(not(windows))]
+ fn map_shared(f: &std::fs::File, end: usize) -> Option<usize> {
+     use std::os::unix::io::AsRawFd;
+     // SAFETY: a shared, writable mapping of `end` bytes of this open file (at least that long).
+     let p = unsafe { libc::mmap(std::ptr::null_mut(), end, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+     (p != libc::MAP_FAILED).then_some(p as usize)
+ }
+-#[cfg(windows)]
+-fn map_shared(f: &std::fs::File, end: usize) -> Option<usize> {
+-    use core::ffi::c_void;
+-    use std::os::windows::io::AsRawHandle;
+-    unsafe extern "system" {
+-        fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> *mut c_void;
+-        fn MapViewOfFile(mapping: *mut c_void, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
+-        fn CloseHandle(handle: *mut c_void) -> i32;
+-    }
+-    const PAGE_READWRITE: u32 = 4;
+-    const FILE_MAP_WRITE: u32 = 2;
+-    // SAFETY: a mapping object over this open file and one view of its first `end` bytes; the view keeps the
+-    // object alive, so its handle is closed at once. The file is at least `end` bytes long.
+-    unsafe {
+-        let mapping = CreateFileMappingW(f.as_raw_handle().cast(), std::ptr::null(), PAGE_READWRITE, (end as u64 >> 32) as u32, end as u32, std::ptr::null());
+-        if mapping.is_null() {
+-            return None;
+-        }
+-        let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, end);
+-        CloseHandle(mapping);
+-        (!view.is_null()).then_some(view as usize)
+-    }
+-}
+ 
+ /// Patch 0124: colour at `ca` and depth at `da` copied into the slot file's shared mapping, two halves of each on four
+ /// threads at once (copies into the mapping take no file lock; four `pwrite`s of one file ran one after another).
++#[cfg(not(windows))]
+ fn write_parallel(map: &mut Option<FileMap>, f: &std::fs::File, color: &[u8], ca: u64, depth: &[u8], da: u64) -> bool {
+     let end = (da as usize).max(ca as usize + color.len()).max(da as usize + depth.len());
+     if map.as_ref().is_none_or(|m| m.1 < end) {
+@@ -770,12 +750,20 @@ fn write_parallel(map: &mut Option<FileMap>, f: &std::fs::File, color: &[u8], ca
+         *map = Some(FileMap(p, end));
+     }
+     let base = map.as_ref().map_or(0, |m| m.0);
++    // SAFETY: the mapping is `end` bytes long, which holds both ranges.
++    unsafe { copy_parallel(base, color, ca as usize, depth, da as usize) }
++}
++
++/// Colour to `base + ca` and depth to `base + da`, two halves of each on four threads at once.
++///
++/// # Safety
++/// `base` must be writable memory holding `ca + color.len()` and `da + depth.len()` bytes, the two ranges apart.
++unsafe fn copy_parallel(base: usize, color: &[u8], ca: usize, depth: &[u8], da: usize) -> bool {
+     let half = |b: &[u8]| (b.len() / 2) & !4095;
+     let (ch, dh) = (half(color), half(depth));
+-    let parts: [(&[u8], usize); 4] =
+-        [(&color[..ch], ca as usize), (&color[ch..], ca as usize + ch), (&depth[..dh], da as usize), (&depth[dh..], da as usize + dh)];
++    let parts: [(&[u8], usize); 4] = [(&color[..ch], ca), (&color[ch..], ca + ch), (&depth[..dh], da), (&depth[dh..], da + dh)];
+     let copy = move |(src, at): (&[u8], usize)| {
+-        // SAFETY: `at + src.len()` is within the mapping (`end` above), and the four parts do not overlap.
++        // SAFETY: `at + src.len()` is within the memory (the caller's promise), and the four parts do not overlap.
+         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), (base + at) as *mut u8, src.len()) };
+     };
+     std::thread::scope(|s| {
+@@ -785,13 +773,129 @@ fn write_parallel(map: &mut Option<FileMap>, f: &std::fs::File, color: &[u8], ca
+     })
+ }
+ 
++/// Patch 0149 (Windows): the two slots in named shared memory (see the module notes). Per slot: the header section
++/// (`<name>.a`, `.b`: header at 0, trailer at 64) and the rows' section with its id.
++#[cfg(windows)]
++struct WinSlots {
++    name: String,
++    head: [Option<crate::wowbg3_winshm::Section>; 2],
++    rows: [Option<(crate::wowbg3_winshm::Section, u32)>; 2],
++    /// The next rows' id to try: this process's id in the high bits, so a restarted benilla's never meet the last one's.
++    next: u32,
++    warned: bool,
++}
++
++#[cfg(windows)]
++impl WinSlots {
++    fn new(name: String) -> Self {
++        let next = crate::wowbg3_winshm::process_id().wrapping_shl(8) | 1;
++        WinSlots { name, head: [None, None], rows: [None, None], next, warned: false }
++    }
++
++    fn warn(&mut self, what: &str, e: std::io::Error) {
++        if !self.warned {
++            self.warned = true;
++            warn!("wowbg3 frames: {what} in {}: {e}; frames not exported", self.name);
++        }
++    }
++
++    /// Rows' memory for slot `k` of at least `want` bytes: the slot's own, else a new one under an id no one holds.
++    fn rows(&mut self, k: usize, want: usize) -> Option<(usize, usize, u32)> {
++        if self.rows[k].as_ref().is_none_or(|(m, _)| m.size() < want) {
++            self.rows[k] = None;
++            for _ in 0..64 {
++                let id = self.next;
++                self.next = self.next.wrapping_add(1).max(1);
++                match crate::wowbg3_winshm::Section::create(&format!("{}.{id}", self.name), want) {
++                    // Someone (a reader of an earlier run) still holds that one: its rows are not ours to write.
++                    Ok((_, true)) => continue,
++                    Ok((m, false)) => {
++                        info!("wowbg3 frames: slot {} rows in shared memory {}.{id} ({} bytes, no file)", "ab".as_bytes()[k] as char, self.name, m.size());
++                        self.rows[k] = Some((m, id));
++                        break;
++                    }
++                    Err(e) => {
++                        self.warn("cannot make the rows' shared memory", e);
++                        return None;
++                    }
++                }
++            }
++            if self.rows[k].is_none() {
++                self.warn("no free name for the rows' shared memory", std::io::ErrorKind::AlreadyExists.into());
++            }
++        }
++        self.rows[k].as_ref().map(|(m, id)| (m.base(), m.size(), *id))
++    }
++
++    /// The header's memory of slot `k`. A reader may hold it across benilla's restarts: then it is the same one.
++    fn head(&mut self, k: usize) -> Option<usize> {
++        if self.head[k].is_none() {
++            match crate::wowbg3_winshm::Section::create(&format!("{}.{}", self.name, "ab".as_bytes()[k] as char), HEADER + 16) {
++                Ok((m, _)) => self.head[k] = Some(m),
++                Err(e) => {
++                    self.warn("cannot make a slot's shared memory", e);
++                    return None;
++                }
++            }
++        }
++        self.head[k].as_ref().map(|m| m.base())
++    }
++
++    /// One frame into slot `k`: seq2 = 0, the rows (depth at `color.len()`, the near rect over it), the trailer, the
++    /// header, seq2 last.
++    #[allow(clippy::too_many_arguments)]
++    fn write(&mut self, k: usize, header: &[u8; HEADER], tag: &crate::wowbg3_pace::FrameTag, color: &[u8], depth: &[u8], dbpr: usize, width: usize) -> bool {
++        use std::sync::atomic::{AtomicU32, fence};
++        let want = color.len() + depth.len();
++        let Some(h) = self.head(k) else { return false };
++        let Some((base, len, id)) = self.rows(k, want) else { return false };
++        // SAFETY: `h` is a view of at least HEADER + 16 bytes (one allocation unit), page aligned, so the u32 at 56 is
++        // aligned; the reader only reads it. `base` holds `want` bytes (`rows`).
++        unsafe {
++            let seq2 = &*((h + 56) as *const AtomicU32);
++            seq2.store(0, Ordering::Release);
++            fence(Ordering::SeqCst);
++            std::ptr::copy_nonoverlapping(header.as_ptr(), h as *mut u8, 56);
++            if !copy_parallel(base, color, 0, depth, color.len()) {
++                return false;
++            }
++            near_rect_rows(std::slice::from_raw_parts_mut((base + color.len()) as *mut u8, depth.len()), dbpr, width);
++            let mut whole = *header;
++            let mut t = *tag;
++            t.flags |= FLAG_SHARED;
++            tag_header(&mut whole, &t, crate::wowbg3_pace::mono_seconds());
++            let mut trailer = [0u8; 16];
++            trailer[0..4].copy_from_slice(&id.to_le_bytes());
++            trailer[4..8].copy_from_slice(&(color.len() as u32).to_le_bytes());
++            trailer[8..16].copy_from_slice(&(len as u64).to_le_bytes());
++            std::ptr::copy_nonoverlapping(trailer.as_ptr(), (h + HEADER) as *mut u8, 16);
++            std::ptr::copy_nonoverlapping(whole.as_ptr(), h as *mut u8, 56);
++            std::ptr::copy_nonoverlapping(whole[60..].as_ptr(), (h + 60) as *mut u8, 4);
++            fence(Ordering::SeqCst);
++            seq2.store(u32::from_le_bytes(whole[56..60].try_into().unwrap()), Ordering::Release);
++        }
++        true
++    }
++}
++
+ /// The writer thread: waits for each frame's mapping (polling the device without blocking it)
+ /// and writes it into its slot file, framed by the sequence number, then frees the pair.
+ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevice, stats: Arc<Mutex<ExportStats>>) {
++    #[cfg(not(windows))]
+     let mut files: [Option<std::fs::File>; 2] = [None, None];
++    #[cfg(not(windows))]
+     let mut maps: [Option<FileMap>; 2] = [None, None];
++    // Patch 0149: Windows writes no slot files; the slots are named shared memory (see the module notes).
++    #[cfg(windows)]
++    let mut win = std::env::var("WOW_BG3_FRAMES_SHM").ok().filter(|n| !n.is_empty()).map(WinSlots::new);
++    #[cfg(windows)]
++    match win.as_ref() {
++        Some(w) => info!("wowbg3 frames: slots in shared memory {}.a and {}.b (over the paging file, no file on disk)", w.name, w.name),
++        None => warn!("wowbg3 frames: WOW_BG3_FRAMES_SHM is not set (the launcher names the shared memory on Windows): frames not exported"),
++    }
+     // Patch 0139: published shared slots, oldest first; one is free again when HELD newer ones are out.
+     let mut held: std::collections::VecDeque<Arc<AtomicU8>> = std::collections::VecDeque::new();
++    #[cfg(not(windows))]
+     let mut warned = false;
+     let mut logged_at = Instant::now();
+     // Patch 0124: WOW_BG3_FRAME_TIMES=1 writes each exported frame's times beside the frame files.
+@@ -823,21 +927,14 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+         let t1 = Instant::now();
+         let seq = u32::from_le_bytes(job.header[4..8].try_into().unwrap());
+         let slot = (seq % 2) as usize;
++        #[cfg(not(windows))]
+         if ok && files[slot].is_none() {
+             let mut o = OpenOptions::new();
+             o.read(true).write(true).create(true);
+-            #[cfg(unix)]
+             {
+                 use std::os::unix::fs::OpenOptionsExt;
+                 o.mode(0o644);
+             }
+-            // Windows has no RAM disk for the slot files: a file marked temporary stays in the system's cache
+-            // while there is memory for it, and the reader may open it while it is open here.
+-            #[cfg(windows)]
+-            {
+-                use std::os::windows::fs::OpenOptionsExt;
+-                o.attributes(0x100 /* FILE_ATTRIBUTE_TEMPORARY */).share_mode(7 /* read, write, delete */);
+-            }
+             let p = path.with_extension(if slot == 0 { "a.bin" } else { "b.bin" });
+             match o.open(&p) {
+                 Ok(f) => files[slot] = Some(f),
+@@ -879,6 +976,21 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+                 maps[slot] = None;
+             }
+         }
++        #[cfg(windows)]
++        if ok {
++            ok = match win.as_mut() {
++                Some(w) => {
++                    let cbytes = job.color.slice(..).get_mapped_range();
++                    let dbytes = job.depth.slice(..).get_mapped_range();
++                    bytes = cbytes.len() + dbytes.len();
++                    let dbpr = u32::from_le_bytes(job.header[24..28].try_into().unwrap()) as usize;
++                    let width = u32::from_le_bytes(job.header[8..12].try_into().unwrap()) as usize;
++                    w.write(slot, &job.header, &job.tag, &cbytes, &dbytes, dbpr, width)
++                }
++                None => false,
++            };
++        }
++        #[cfg(not(windows))]
+         if ok && job.shared.is_none() {
+             if let Some(f) = files[slot].as_ref() {
+                 let cbytes = job.color.slice(..).get_mapped_range();
+diff --git a/crates/benilla-app/src/wowbg3_winshm.rs b/crates/benilla-app/src/wowbg3_winshm.rs
+new file mode 100644
+index 00000000..2834e459
+--- /dev/null
++++ b/crates/benilla-app/src/wowbg3_winshm.rs
+@@ -0,0 +1,88 @@
++//! WOW-BG3 (local fork), Windows: named shared memory for the frame slots, in place of `/dev/shm`.
++//!
++//! Windows has no tmpfs. The slot files sat in the mod's data folder on disk: a mapped file's dirty pages belong to
++//! the file, and the system writes them back to it (FILE_ATTRIBUTE_TEMPORARY only asks the cache manager to wait),
++//! while every frame rewrites 2 x 16 MB of them at 60 a second. A section made over no file
++//! (`CreateFileMappingW(INVALID_HANDLE_VALUE, ...)`) is backed by the paging file instead: its pages stay in memory
++//! and reach the disk only when the system pages them out, as a tmpfs file's go to swap. It is the documented way to
++//! share memory between processes ("Creating Named Shared Memory"), and it lives while either side holds it, so
++//! nothing is left on disk after a run.
++//!
++//! [`Section`] is one such object, made or opened by name, with one view of all of it. `wowbg3_frames` keeps a small
++//! one per slot for the 64-byte header and its trailer, and one per slot for the rows (see there).
++
++use std::ffi::c_void;
++use std::io;
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> *mut c_void;
++    fn MapViewOfFile(mapping: *mut c_void, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
++    fn UnmapViewOfFile(base: *const c_void) -> i32;
++    fn CloseHandle(handle: *mut c_void) -> i32;
++    fn GetLastError() -> u32;
++    fn GetCurrentProcessId() -> u32;
++}
++
++const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
++const PAGE_READWRITE: u32 = 0x04;
++const FILE_MAP_WRITE: u32 = 0x02; // a read and write view
++const ERROR_ALREADY_EXISTS: u32 = 183;
++/// Sections are made in whole allocation units.
++pub(crate) const GRAIN: usize = 65536;
++
++/// A paging-file-backed section and a writable view of all of it; both are let go on drop.
++pub(crate) struct Section {
++    handle: usize,
++    base: usize,
++    bytes: usize,
++}
++
++impl Section {
++    /// The section `name` (`Local\...`: this logon session's), made `bytes` long (rounded up to [`GRAIN`]) when no one
++    /// holds it, else the one that is there (true; its view fails when it is shorter than that).
++    pub(crate) fn create(name: &str, bytes: usize) -> io::Result<(Section, bool)> {
++        let bytes = bytes.div_ceil(GRAIN).max(1) * GRAIN;
++        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
++        // SAFETY: a section over the paging file (no file handle), its name a NUL-terminated UTF-16 string that lives
++        // through the call; one view of `bytes` of it. On failure everything made here is closed again.
++        unsafe {
++            let h = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, (bytes as u64 >> 32) as u32, bytes as u32, wide.as_ptr());
++            if h.is_null() {
++                return Err(io::Error::from_raw_os_error(GetLastError() as i32));
++            }
++            let existed = GetLastError() == ERROR_ALREADY_EXISTS;
++            let view = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, bytes);
++            if view.is_null() {
++                let e = io::Error::from_raw_os_error(GetLastError() as i32);
++                CloseHandle(h);
++                return Err(e);
++            }
++            Ok((Section { handle: h as usize, base: view as usize, bytes }, existed))
++        }
++    }
++
++    pub(crate) fn base(&self) -> usize {
++        self.base
++    }
++
++    pub(crate) fn size(&self) -> usize {
++        self.bytes
++    }
++}
++
++impl Drop for Section {
++    fn drop(&mut self) {
++        // SAFETY: the view and the handle are this section's own (`create`); nothing else unmaps or closes them.
++        unsafe {
++            UnmapViewOfFile(self.base as *const c_void);
++            CloseHandle(self.handle as *mut c_void);
++        }
++    }
++}
++
++/// This process's id, for names no earlier run of this process used.
++pub(crate) fn process_id() -> u32 {
++    // SAFETY: no arguments, no failure.
++    unsafe { GetCurrentProcessId() }
++}

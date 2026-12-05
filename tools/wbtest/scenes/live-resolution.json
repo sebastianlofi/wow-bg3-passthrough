@@ -1,0 +1,91 @@
+{
+ "name": "live-resolution",
+ "title": "Resolution changed live, windowed: 1600x900, 1280x720, 2560x1440, back to 1920x1080",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "display": "1920x1080",
+  "live": [
+   {
+    "window": "windowed",
+    "wait_s": 20
+   },
+   {
+    "resolution": "1600x900",
+    "wait_s": 20
+   },
+   {
+    "resolution": "1280x720",
+    "wait_s": 20
+   },
+   {
+    "resolution": "2560x1440",
+    "wait_s": 20
+   },
+   {
+    "resolution": "1920x1080",
+    "wait_s": 20
+   }
+  ]
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "ground.no_framebuffer": {
+    "max": 0
+   },
+   "wdbloom.refused": {
+    "max": 0
+   },
+   "fxbg.retire_full": {
+    "max": 0
+   },
+   "compose.not_composited": {
+    "max": 0
+   },
+   "swapchains": {
+    "min": 4
+   }
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Bare ground by day at 1920x1080 after four live resolution changes",
+ "timeout_s": 900
+}

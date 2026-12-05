@@ -21,6 +21,11 @@ def code(name):
 def test_both_start_up_scripts_start_everything_through_the_check():
     for name, context in (('BootstrapClient.lua', 'client'), ('BootstrapServer.lua', 'server')):
         c = code(name)
+        # One line may come first: the require shim (the stock Script Extender's Ext.Require after start-up, Windows),
+        # which does nothing of the mod's own and must be in place before Module.lua is required.
+        shim = 'Ext.Require("RequireShim.lua")'
+        if c.lstrip().startswith(shim):
+            c = c.lstrip()[len(shim):]
         assert c.lstrip().startswith('Ext.Require("Module.lua").Start("%s", function()' % context), name
         # the file is that one call and nothing else: every line between its first and its closing "end)" is indented
         lines = [l for l in c.splitlines() if l.strip()]

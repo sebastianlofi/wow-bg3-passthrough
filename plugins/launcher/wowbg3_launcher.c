@@ -30,6 +30,8 @@
 //      folder for WoW's frames, /dev/shm/wow-bg3-UID/<install key> when that is this user's own: wowbg3_shm.h), WOWBG3_TAV_DIR and WOW_BG3_TAV_DIR ($WOWBG3_SHM/tav),
 //      WOWBG3_CAPTURE_DIR (<data>/capture: the render plugin's compose words and log). The harness's
 //      sandbox mounts (/wowshm, /logs/capture) win where they exist, so a dev run stays as it was.
+//      Windows has no tmpfs: WOWBG3_SHM is <data>/shm (Tav's files, the bridge's), and WoW's frames go through
+//      named shared memory over the paging file, WOWBG3_FRAMES_SHM (Local\wowbg3-frames-<run id>, wowbg3_shm.h).
 //      The coordinator child (launcher.conf [coord], tools/wowbg3-coord.py) does the rest: lifecycle,
 //      benilla, the bridges. While it reports Busy (run/coord.json, the server's first start building
 //      its data) a held loading screen waits past hold_timeout, at most 15 minutes more.
@@ -50,6 +52,16 @@
 //   hold       1: hold the loading screen (default), 0: never        (kept across starts)
 //   hold_timeout  seconds before a hold gives up (default 120)          (kept across starts)
 // Status for tools: <data>/run/launcher.json; per child log <data>/logs/<child>.log.
+//
+// macOS (the same file, built as wowbg3-launcher.dylib for bg3se-macos's plugin host, WOW-BG3 patches
+// 0002 and 0010 there): BG3's profile is ~/Documents/Larian Studios/Baldur's Gate 3 and the data folder
+// Mods/WOW-BG3/data as on Linux; there is no tmpfs (frames go to <data>/shm); children start
+// with posix_spawn (own process group, default signals, only stdin/stdout/stderr inherited) and without
+// the extender's DYLD_INSERT_LIBRARIES. macOS has no parent-death signal: the coordinator and the server
+// script stop by themselves once WOWBG3_BG3_PID is gone, so a crash of BG3 leaves nothing behind either.
+// Where that host has no client frame or state-switch hook yet, bg3-state.json is not written and the
+// loading screen is not held (said in the log); the children run all the same.
+// WOWBG3_DATA overrides the data folder on every system (a development copy's own).
 
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -68,10 +80,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/prctl.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <sys/types.h>
+#ifdef _WIN32
+// Windows: child processes come from plugins/win/wowbg3_proc.h (sys/wait.h), the rest from its POSIX stand-ins.
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <spawn.h>
+#define st_mtim st_mtimespec  // the same timespec under Apple's name
+#else
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -125,6 +145,7 @@ static char g_mods[PATH_MAX];   // BG3's Mods folder
 static char g_io[PATH_MAX];     // Mods/WOW-BG3/data/io (the mod's IO folder: Ext.IO's wow-bg3/, bg3le patch 0012)
 static char g_modsettings[PATH_MAX];
 static char g_shm[PATH_MAX];     // WOWBG3_SHM (frames, Tav's geometry): a tmpfs folder
+static char g_frames_shm[128];   // WOWBG3_FRAMES_SHM (Windows: the frames' shared memory, wowbg3_shm.h), "" elsewhere
 static char g_capture[PATH_MAX]; // WOWBG3_CAPTURE_DIR: the render plugin's compose words and log
 
 // ---- settings (ints Lua reads and writes) ----
@@ -224,6 +245,22 @@ static void expand(const char* in, char* out, size_t cap) {
 }
 
 // ---- paths ----
+// BG3's profile folder, the one OS difference in the paths: Linux BG3 and bg3le use $HOME/.local/share, Mac BG3
+// keeps it in Documents. Everything of the mod's hangs under its Mods/WOW-BG3 on every system.
+static void bg3_profile_dir(char* out, size_t n) {
+    const char* home = getenv("HOME");
+#ifdef _WIN32
+    // Windows BG3 keeps it under the user's local application data.
+    const char* local = getenv("LOCALAPPDATA");
+    (void)home;
+    snprintf(out, n, "%s/Larian Studios/Baldur's Gate 3", local ? local : "C:");
+    for (char* p = out; *p; p++) if (*p == '\\') *p = '/';
+#elif defined(__APPLE__)
+    snprintf(out, n, "%s/Documents/Larian Studios/Baldur's Gate 3", home ? home : "/tmp");
+#else
+    snprintf(out, n, "%s/.local/share/Larian Studios/Baldur's Gate 3", home ? home : "/tmp");
+#endif
+}
 static void find_home(void);
 // Everything the mod makes lives in its own folder beside the pak: {home}/data (Mods/WOW-BG3/data).
 static void find_paths(void) {
@@ -244,17 +281,15 @@ static void io_folder_register(void) {
         LOG("Ext.IO's wow-bg3/ is %s", g_io);
         return;
     }
-    const char* home = getenv("HOME");
-    snprintf(g_io, sizeof g_io, "%s/.local/share/Larian Studios/Baldur's Gate 3/Script Extender/wow-bg3",
-             home ? home : "/tmp");
+    char profile[PATH_MAX];
+    bg3_profile_dir(profile, sizeof profile);
+    snprintf(g_io, sizeof g_io, "%s/Script Extender/wow-bg3", profile);
     WARN("this bg3le has no mod IO folders (WOW-BG3's patch 0012): the mod's IO folder stays %s", g_io);
 }
 
 static void find_home(void) {
-    const char* home = getenv("HOME");
-    // bg3le and BG3 itself use $HOME/.local/share for the profile.
     char profile[PATH_MAX];
-    snprintf(profile, sizeof profile, "%s/.local/share/Larian Studios/Baldur's Gate 3", home ? home : "/tmp");
+    bg3_profile_dir(profile, sizeof profile);
     snprintf(g_mods, sizeof g_mods, "%s/Mods", profile);
     snprintf(g_modsettings, sizeof g_modsettings, "%s/PlayerProfiles/Public/modsettings.lsx", profile);
 
@@ -477,11 +512,22 @@ static void release_env(void) {
     const char* e = getenv("WOWBG3_SHM");
     if (e && *e) snprintf(g_shm, sizeof g_shm, "%s", e);
     else if (is_dir("/wowshm")) snprintf(g_shm, sizeof g_shm, "/wowshm");  // the harness sandbox's mount
+#ifdef _WIN32
+    // No tmpfs on Windows: the folder is <data>/shm on disk and holds Tav's files and the bridge's; WoW's frames go
+    // through named shared memory over the paging file (wowbg3_shm.h, benilla patch 0149), named after the run.
+    else wowbg3_shm_dir(g_shm, sizeof g_shm, NULL, NULL, g_data, getuid());
+    e = getenv("WOWBG3_FRAMES_SHM");
+    if (e && *e) snprintf(g_frames_shm, sizeof g_frames_shm, "%s", e);
+    else if (!wowbg3_frames_shm(g_frames_shm, sizeof g_frames_shm, getenv("WOW_BG3_RUN_ID")))
+        WARN("no run id to name the frames' shared memory after: WoW's frames cannot reach BG3");
+    if (g_frames_shm[0]) setenv("WOWBG3_FRAMES_SHM", g_frames_shm, 1);
+#else
     else if (wowbg3_shm_dir(g_shm, sizeof g_shm, "/dev/shm", getenv("XDG_RUNTIME_DIR"), g_data, getuid()) != 0) {
         // wowbg3_shm.h: only a folder of our own. The render code decides the same way.
         WARN("no folder of this user's own in /dev/shm (wow-bg3-%d there is someone else's, or /dev/shm cannot be "
              "written): WoW's frames go through %s", (int)getuid(), g_shm);
     }
+#endif
     char tav[PATH_MAX + 8];
     snprintf(tav, sizeof tav, "%s/tav", g_shm);
     if (strcmp(g_shm, "/wowshm") != 0) {
@@ -500,7 +546,8 @@ static void release_env(void) {
     setenv("WOWBG3_CAPTURE_DIR", g_capture, 1);
     if (!getenv("WOWBG3_TAV_DIR")) setenv("WOWBG3_TAV_DIR", tav, 1);
     if (!getenv("WOW_BG3_TAV_DIR")) setenv("WOW_BG3_TAV_DIR", tav, 1);
-    LOG("frames %s, Tav %s, capture %s", g_shm, getenv("WOWBG3_TAV_DIR"), g_capture);
+    if (g_frames_shm[0]) LOG("frames in shared memory %s.a/.b (no file), Tav %s, capture %s", g_frames_shm, getenv("WOWBG3_TAV_DIR"), g_capture);
+    else LOG("frames %s, Tav %s, capture %s", g_shm, getenv("WOWBG3_TAV_DIR"), g_capture);
 }
 
 static void json_field(const char* path, const char* key, char* out, size_t cap, double* mtime);
@@ -531,7 +578,8 @@ static void build_env(void) {
     g_child_envp = calloc(n + 16, sizeof(char*));
     int o = 0;
     static const char* drop[] = {"LD_PRELOAD=", "BG3LE_", "VK_ADD_LAYER_PATH=", "VK_INSTANCE_LAYERS=",
-                                 "VK_LOADER_LAYERS_ENABLE=", "WOWBG3_", NULL};
+                                 "VK_LOADER_LAYERS_ENABLE=", "WOWBG3_",
+                                 "DYLD_INSERT_LIBRARIES=", "BG3SE_", NULL};  // macOS: the extender stays in BG3
     for (char** e = environ; *e; e++) {
         int skip = 0;
         for (int k = 0; drop[k]; k++)
@@ -559,10 +607,75 @@ static void build_env(void) {
     g_child_envp[o++] = strdup(buf);
     snprintf(buf, sizeof buf, "WOWBG3_TAV_DIR=%s", getenv("WOWBG3_TAV_DIR") ? getenv("WOWBG3_TAV_DIR") : "");
     g_child_envp[o++] = strdup(buf);
+    if (g_frames_shm[0]) {  // Windows: the coordinator hands it to benilla (WOW_BG3_FRAMES_SHM)
+        snprintf(buf, sizeof buf, "WOWBG3_FRAMES_SHM=%s", g_frames_shm);
+        g_child_envp[o++] = strdup(buf);
+    }
     g_child_envp[o] = NULL;
 }
 
-// ---- spawning: clone(CLONE_VM | CLONE_VFORK) so BG3's many gigabytes are not copied ----
+// The mod's logs append across BG3's starts: the children's (data/logs, benilla's among them), the WoW server's
+// (data/server/logs) and the render plugin's (capture/layer.log and its CSVs). At each start, before any of them
+// writes, one at LOG_ROTATE_BYTES or more becomes <name>.1, which replaces the one before it: at most two of each,
+// so none grows without end over months of play.
+#define LOG_ROTATE_BYTES (16L << 20)
+static void rotate_dir(const char* dir) {
+    static const char* ends[] = {".log", ".out", ".err", ".csv"};
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != NULL) {
+        size_t n = strlen(e->d_name);
+        int ours = 0;
+        for (size_t k = 0; k < sizeof ends / sizeof ends[0]; k++) {
+            size_t s = strlen(ends[k]);
+            if (n > s && strcmp(e->d_name + n - s, ends[k]) == 0) ours = 1;
+        }
+        if (!ours) continue;
+        char p[PATH_MAX + 260], old[PATH_MAX + 264];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < LOG_ROTATE_BYTES) continue;
+        snprintf(old, sizeof old, "%s.1", p);
+        if (rename(p, old) == 0) LOG("log %s was %lld MB: kept as %s.1, the one before it gone", e->d_name,
+                                     (long long)(st.st_size >> 20), e->d_name);
+    }
+    closedir(d);
+}
+
+static void rotate_logs(void) {
+    char dir[PATH_MAX + 32];
+    snprintf(dir, sizeof dir, "%s/logs", g_data);
+    rotate_dir(dir);
+    snprintf(dir, sizeof dir, "%s/server/logs", g_data);
+    rotate_dir(dir);
+    if (g_capture[0]) rotate_dir(g_capture);
+}
+
+// ---- spawning: clone(CLONE_VM | CLONE_VFORK) so BG3's many gigabytes are not copied (macOS: posix_spawn;
+// Windows: CreateProcess in a job that ends with BG3, plugins/win/wowbg3_proc.h) ----
+#ifdef _WIN32
+static pid_t spawn(child_t* c) {
+    char logdir[PATH_MAX + 16], log[PATH_MAX + 64];
+    snprintf(logdir, sizeof logdir, "%s/logs", g_data);
+    mkdirs(logdir, 0700);
+    snprintf(log, sizeof log, "%s/%s.log", logdir, c->name);
+    // The child's own env lines first: the first of a name wins.
+    char* envp[512];
+    int o = 0;
+    for (int i = 0; i < c->envc && o < 500; i++) envp[o++] = c->env[i];
+    for (char** e = g_child_envp; *e && o < 510; e++) envp[o++] = *e;
+    envp[o] = NULL;
+    DWORD err = 0;
+    pid_t pid = wowbg3_spawn(c->exec, c->argv, envp, log, g_home[0] ? g_home : NULL, &err);
+    if (pid < 0) {
+        WARN("child %s: cannot run %s: Windows error %lu", c->name, c->exec, (unsigned long)err);
+        return -1;
+    }
+    LOG("child %s: started pid %d (log %s)", c->name, (int)pid, log);
+    return pid;
+}
+#elif !defined(__APPLE__)
 typedef struct {
     const char* exec;
     char* const* argv;
@@ -612,44 +725,6 @@ static int spawn_child_main(void* arg) {
     _exit(127);
 }
 
-// The mod's logs append across BG3's starts: the children's (data/logs, benilla's among them), the WoW server's
-// (data/server/logs) and the render plugin's (capture/layer.log and its CSVs). At each start, before any of them
-// writes, one at LOG_ROTATE_BYTES or more becomes <name>.1, which replaces the one before it: at most two of each,
-// so none grows without end over months of play.
-#define LOG_ROTATE_BYTES (16L << 20)
-static void rotate_dir(const char* dir) {
-    static const char* ends[] = {".log", ".out", ".err", ".csv"};
-    DIR* d = opendir(dir);
-    if (!d) return;
-    struct dirent* e;
-    while ((e = readdir(d)) != NULL) {
-        size_t n = strlen(e->d_name);
-        int ours = 0;
-        for (size_t k = 0; k < sizeof ends / sizeof ends[0]; k++) {
-            size_t s = strlen(ends[k]);
-            if (n > s && strcmp(e->d_name + n - s, ends[k]) == 0) ours = 1;
-        }
-        if (!ours) continue;
-        char p[PATH_MAX + 260], old[PATH_MAX + 264];
-        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        struct stat st;
-        if (stat(p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < LOG_ROTATE_BYTES) continue;
-        snprintf(old, sizeof old, "%s.1", p);
-        if (rename(p, old) == 0) LOG("log %s was %lld MB: kept as %s.1, the one before it gone", e->d_name,
-                                     (long long)(st.st_size >> 20), e->d_name);
-    }
-    closedir(d);
-}
-
-static void rotate_logs(void) {
-    char dir[PATH_MAX + 32];
-    snprintf(dir, sizeof dir, "%s/logs", g_data);
-    rotate_dir(dir);
-    snprintf(dir, sizeof dir, "%s/server/logs", g_data);
-    rotate_dir(dir);
-    if (g_capture[0]) rotate_dir(g_capture);
-}
-
 static pid_t spawn(child_t* c) {
     char logdir[PATH_MAX + 16], log[PATH_MAX + 64];
     snprintf(logdir, sizeof logdir, "%s/logs", g_data);
@@ -691,6 +766,48 @@ static pid_t spawn(child_t* c) {
     LOG("child %s: started pid %d (log %s)", c->name, (int)pid, log);
     return pid;
 }
+#else
+// macOS: posix_spawn does what the clone path does by hand: its own process group, every signal back to its
+// default and the mask unblocked, stdin /dev/null, stdout and stderr the log, the WOW-BG3 folder as its
+// working folder, and nothing else of BG3's open files (POSIX_SPAWN_CLOEXEC_DEFAULT).
+static pid_t spawn(child_t* c) {
+    char logdir[PATH_MAX + 16], log[PATH_MAX + 64];
+    snprintf(logdir, sizeof logdir, "%s/logs", g_data);
+    mkdirs(logdir, 0700);
+    snprintf(log, sizeof log, "%s/%s.log", logdir, c->name);
+    char* envp[512];
+    int o = 0;
+    for (int i = 0; i < c->envc && o < 500; i++) envp[o++] = c->env[i];
+    for (char** e = g_child_envp; *e && o < 510; e++) envp[o++] = *e;
+    envp[o] = NULL;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_init(&attr);
+    posix_spawn_file_actions_init(&fa);
+    sigset_t all, none;
+    sigfillset(&all);
+    sigemptyset(&none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK
+                                        | POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setsigdefault(&attr, &all);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, log, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    if (g_home[0]) posix_spawn_file_actions_addchdir_np(&fa, g_home);
+    pid_t pid = -1;
+    int err = posix_spawn(&pid, c->exec, &fa, &attr, c->argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    if (err != 0) {
+        WARN("child %s: cannot run %s: %s", c->name, c->exec, strerror(err));
+        return -1;
+    }
+    LOG("child %s: started pid %d (log %s)", c->name, (int)pid, log);
+    return pid;
+}
+#endif
 
 // ---- status file ----
 static void write_status(const char* why) {
@@ -1154,11 +1271,27 @@ BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* 
     // (bin/LinuxCrashReporter) loaded this plugin and started a second WoW side
     // beside the first (its server fought the first one's for the ports). Test hosts set WOWBG3_ANY_EXE.
     char exe[PATH_MAX];
+#ifdef _WIN32
+    // The loader beside bg3.exe is read by BG3's other programs in that folder too, so the same check.
+    {
+        Dl_info self_exe;
+        exe[0] = 0;
+        if (dladdr((void*)GetModuleHandleW(NULL), &self_exe)) snprintf(exe, sizeof exe, "%s", self_exe.dli_fname);
+    }
+    static const char* const game = "bg3.exe";
+#elif defined(__APPLE__)
+    // DYLD_INSERT_LIBRARIES reaches what BG3 starts the same way, so the same check.
+    uint32_t cap = sizeof exe;
+    if (_NSGetExecutablePath(exe, &cap) != 0) exe[0] = 0;
+    static const char* const game = "Baldur's Gate 3";
+#else
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     exe[n > 0 ? n : 0] = 0;
+    static const char* const game = "bg3";
+#endif
     const char* base = strrchr(exe, '/');
     base = base ? base + 1 : exe;
-    if (strcmp(base, "bg3") != 0 && !getenv("WOWBG3_ANY_EXE")) {
+    if (strcmp(base, game) != 0 && !getenv("WOWBG3_ANY_EXE")) {
         host->log(self, "wowbg3-launcher: not BG3 (%s): staying out", exe);
         return 0;
     }
@@ -1217,9 +1350,13 @@ BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* 
         g_child[i].want = -1;
         g_child[i].pid_setting = 0;
     }
-    rc |= host->add_frame_handler(self, on_frame, NULL);
-    rc |= host->add_event_handler(self, on_event, NULL);
     if (rc != 0) return 2;
+    // A host without the client's frame hook (bg3se-macos so far) answers nonzero: the WoW side still runs,
+    // only bg3-state.json and the loading-screen hold need it.
+    if (host->add_frame_handler(self, on_frame, NULL) != 0)
+        WARN("wowbg3-launcher: this host has no client frame hook; bg3-state.json is not written");
+    if (host->add_event_handler(self, on_event, NULL) != 0)
+        WARN("wowbg3-launcher: this host takes no input handlers; input is not held with the loading screen");
     if (g_host2) {
         g_client_state = state_via_host_client;
         g_server_state = state_via_host_server;

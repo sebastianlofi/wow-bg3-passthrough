@@ -134,7 +134,15 @@ end
 local function startMap(runId)
     local World = Ext.Require("WorldMode.lua")
     local win = Ext.Json.Parse(Ext.IO.LoadFile("wow-bg3/window.json") or "{}") or {}
-    local W, H = tonumber(win.Width) or 1280, tonumber(win.Height) or 720
+    -- BG3's window size: world mode's (BG3's own, followed while playing: WorldMode.lua followSize), window.json
+    -- (the size at the coordinator's start) only before world mode runs. The rectangle's fractions depend on the
+    -- window's aspect (the page keeps its own), so a size read once put WoW's map beside BG3's frame after an aspect
+    -- ratio was changed in BG3's options.
+    local function screen()
+        local ok, w, h = pcall(function() return World.ScreenSize() end)
+        if ok and tonumber(w) and tonumber(h) then return w, h end
+        return tonumber(win.Width) or 1280, tonumber(win.Height) or 720
+    end
     local seq, ticks, last, lastAt = 0, 0, nil, 0
     local function write(mode, r)
         seq = seq + 1
@@ -162,10 +170,14 @@ local function startMap(runId)
             -- on the right (714 wide, 12 from the edge, in the page's 3840-wide design units).
             local aw, ah = prop(jm, "ActualWidth") or 3840, prop(jm, "ActualHeight") or 2160
             local mh = prop(wm, "ActualHeight") or ah
+            local W, H = screen()
             local sc = math.min(W / aw, H / ah)
             local ox, oy = (W - aw * sc) / 2, (H - ah * sc) / 2
             local r = {ox / W, (oy + (ah - mh) * sc) / H, (aw - 740) * sc / W, mh * sc / H}
-            if last ~= 1 or ticks - lastAt > 60 then write(1, r) end
+            local was = M.Map.Rect or {}
+            local moved = false
+            for i = 1, 4 do if math.abs((was[i] or -1) - r[i]) > 0.001 then moved = true end end
+            if last ~= 1 or moved or ticks - lastAt > 60 then write(1, r) end
         end)
         if not ok then M.Map.Error = tostring(err) end
     end)

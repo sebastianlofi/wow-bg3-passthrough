@@ -5,15 +5,17 @@
 # configs, the server data generated from the player's own WoW files, logs and the console pipe.
 #
 #   wowbg3-server.sh init WOW_DIR         first run: data from WOW_DIR/Data (maps, vmaps, dbc, ~25 s),
-#                                         the database SQL downloaded from vmangos' public sources (fetch-sql.py,
-#                                         sql.lock: ~48 MB, ~10 s; kept in var/downloads), databases (world import
-#                                         ~3 min), configs, ports. WOWBG3_SQL_DIR: a folder with the SQL already
-#                                         made (fetch-sql.py fetch), used in place of the download
+#                                         the database SQL unpacked from the pack next to this file (sqlpack/,
+#                                         fetch-sql.py, checked against sql.lock; no network), databases (world
+#                                         import ~3 min), configs, ports. WOWBG3_SQL_DIR: a folder with the SQL
+#                                         already made (fetch-sql.py fetch), used in place of the pack
 #   wowbg3-server.sh start | stop | status
 #   wowbg3-server.sh account NAME PASS [GMLEVEL]   a game account (console `account create`)
 #   wowbg3-server.sh console 'CMD' [SECONDS]       one line to mangosd's console; prints what it logs
-#   wowbg3-server.sh mmtile MAP X Y       build that movement tile if missing (MoveMapGenerator --tile),
-#                                         then load it into the running server (.wowbg3 mmtile)
+#   wowbg3-server.sh mmtile MAP X Y [W]   build that movement tile if missing (MoveMapGenerator --tile),
+#                                         then load it into the running server (.wowbg3 mmtile). W x0,y0,x1,y1:
+#                                         only those sub-tiles (0-24), as MMMYYXX.part.mmtile, which the server
+#                                         takes until the whole tile is built (then swapped for it)
 #   wowbg3-server.sh mmtiles MAP X Y [R]  the same for the (2R+1)^2 tiles around X, Y (default R 1)
 #   wowbg3-server.sh run WOW_DIR          the release's way (the launcher plugin's
 #                                         [server] child): init on the first run, start, stay in the
@@ -24,8 +26,8 @@
 #
 # var/ is WOWBG3_SERVER_VAR when set (the release: Mods/WOW-BG3/data/server), else this folder's var/.
 #
-# Ports (127.0.0.1 only): world WOWBG3_WORLD_PORT (8105), auth WOWBG3_AUTH_PORT (3744); MariaDB has
-# no TCP port at all (a unix socket in var/run). Several copies can run side by side with other ports.
+# No TCP ports: the world and logon servers and MariaDB each listen on a socket file (in var/run, or a shorter folder
+# below). Several copies run side by side, each with its own var/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 V="${WOWBG3_SERVER_VAR:-$ROOT/var}"
@@ -35,19 +37,32 @@ RUN="$V/run"
 # tmpfs), XDG_RUNTIME_DIR and /tmp where it fits (WOWBG3_SHM itself is as deep as var/ when the launcher had to fall
 # back to the data folder), one socket per var/ (its path's hash). Written to run/socket for the tools
 # (wowserver.db_socket).
-SOCK="$RUN/mariadb.sock"
-if [ "${#SOCK}" -gt 100 ]; then
-    sock_name="mariadb-$(printf %s "$V" | md5sum | cut -c1-8).sock"
-    for d in "${WOWBG3_SHM:-}" "${XDG_RUNTIME_DIR:-}" /tmp; do
-        [ -n "$d" ] || continue
-        SOCK="$d/$sock_name"
-        [ "${#SOCK}" -gt 100 ] || break
-    done
-fi
-[ "${#SOCK}" -le 107 ] || { echo "wowbg3-server: no socket path for MariaDB under 108 bytes ($SOCK)" >&2; exit 1; }
+# The same rule names the world and logon servers' sockets (world.sock, auth.sock): they listen on socket files, not
+# on TCP ports (vmangos patch 0035, BindIP "unix:PATH"; benilla reaches them by WOW_BG3_WORLD_SOCKET and
+# WOW_BG3_LOGON_SOCKET), so nothing of the server listens on the network.
+# md5 of standard input in hex: md5sum on Linux, md5 on macOS (which has no md5sum); the same digits on both, as
+# wowbg3_server.py's hashlib.md5 gives them.
+md5hex() { if command -v md5sum >/dev/null 2>&1; then md5sum | cut -c1-32; else md5 -q; fi; }
+sock_path() {
+    local s="$RUN/$1.sock" d
+    if [ "${#s}" -gt 100 ]; then
+        for d in "${WOWBG3_SHM:-}" "${XDG_RUNTIME_DIR:-}" /tmp; do
+            [ -n "$d" ] || continue
+            s="$d/$1-$(printf %s "$V" | md5hex | cut -c1-8).sock"
+            [ "${#s}" -gt 100 ] || break
+        done
+    fi
+    [ "${#s}" -le 107 ] || { echo "wowbg3-server: no socket path for $1 under 108 bytes ($s)" >&2; exit 1; }
+    printf %s "$s"
+}
+SOCK="$(sock_path mariadb)"
+WORLD_SOCK="$(sock_path world)"
+AUTH_SOCK="$(sock_path auth)"
+# The realm list's port is only the realm's label now (benilla goes to world.sock); kept for a client without it.
 WORLD_PORT="${WOWBG3_WORLD_PORT:-8105}"
-AUTH_PORT="${WOWBG3_AUTH_PORT:-3744}"
-export LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$ROOT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"   # Linux; the macOS programs carry an rpath
+MAC=0; [ "$(uname -s)" = Darwin ] && MAC=1
+FOREVER=infinity; [ "$MAC" = 1 ] && FOREVER=2147483647   # macOS sleep takes no "infinity"
 # The core passes no socket path to the client library (host "." only switches to a socket), so
 # libmariadb's own default is pointed at ours.
 export MYSQL_UNIX_PORT="$SOCK"
@@ -57,17 +72,31 @@ MDB="$ROOT/mariadb"
 # init and start), and its install script is run from var/ with paths relative to it, which have none.
 mdb_link() {
     case "$ROOT$V" in
-        *[[:space:]\'\"]*) mkdir -p "$V"; ln -sfn "$ROOT/mariadb" "$V/mariadb-base"; MDB="$V/mariadb-base";;
+        *[[:space:]\'\"]*)
+            mkdir -p "$V"
+            case "$V" in
+                *[[:space:]\'\"]*)   # var/ has them too (a project folder under "My Stuff"): the user's own temp folder,
+                    # one link name per server folder
+                    local t="${TMPDIR:-/tmp}"; t="${t%/}/wowbg3-mariadb-$(id -u)-$(printf '%s' "$ROOT" | cksum | cut -d' ' -f1)"
+                    case "$t" in *[[:space:]\'\"]*) die "no folder without spaces for MariaDB's base link ($t)";; esac
+                    ln -sfn "$ROOT/mariadb" "$t"; MDB="$t";;
+                *) ln -sfn "$ROOT/mariadb" "$V/mariadb-base"; MDB="$V/mariadb-base";;
+            esac;;
     esac
 }
 
 say() { echo "wowbg3-server: $*"; }
+# A command with a time limit in seconds: coreutils' timeout, or perl's alarm where there is none (macOS).
+within() { if command -v timeout >/dev/null 2>&1; then timeout "$@"; else perl -e 'alarm shift; exec @ARGV or die' "$@"; fi; }
 die() { echo "wowbg3-server: $*" >&2; exit 1; }
 # The first start's step for the launcher's status (wowbg3-coord.py: run/coord.json Detail), and why it failed.
-progress() { mkdir -p "$RUN"; echo "$1" > "$RUN/progress.tmp" && mv -f "$RUN/progress.tmp" "$RUN/progress"; }
+# (a temporary file of the writer's own: the maps and the database are made side by side and both report)
+# (mktemp, not $BASHPID: macOS's /bin/bash is 3.2, which has no BASHPID, and under set -u the first start stopped there)
+progress() { mkdir -p "$RUN"; local t; t=$(mktemp "$RUN/progress.tmp.XXXXXX") && echo "$1" > "$t" && mv -f "$t" "$RUN/progress"; }
 fail() { mkdir -p "$RUN"; echo "$*" > "$RUN/error"; die "$*"; }
 # The release's python (python/ beside server/), else the runtime's.
 PY="$ROOT/../python/bin/python3"; [ -x "$PY" ] || PY=python3
+[ -z "${WOWBG3_PYTHON:-}" ] || PY=$WOWBG3_PYTHON   # a build's python (dbpack: the one with zstandard)
 # Whether pid $2 is the $1 this server folder started for this var/: told by its own command line (the
 # program and its config or data folder, as start() and db_start() pass them) and, for the console holder, by
 # the console pipe it holds open. Not by name: mangosd and realmd call their main thread mangosd-main and
@@ -76,15 +105,24 @@ PY="$ROOT/../python/bin/python3"; [ -x "$PY" ] || PY=python3
 # finished process (gone, or a zombie with no command line) is not ours.
 ours() {
     local cmd
-    cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$2/cmdline") || return 1   # 2> first: a gone pid's error stays out of the log
+    if [ "$MAC" = 1 ]; then   # no /proc: ps prints the arguments space-joined; the trailing space matches /proc's form
+        cmd=$(ps -o command= -p "$2" 2>/dev/null) || return 1; cmd="$cmd "
+    else
+        cmd=$(tr '\0' ' ' 2>/dev/null < "/proc/$2/cmdline") || return 1   # 2> first: a gone pid's error stays out of the log
+    fi
     case "$1:$cmd" in
         mangosd:*"$ROOT/bin/mangosd -c $V/etc/mangosd.conf "*) return 0 ;;
         realmd:*"$ROOT/bin/realmd -c $V/etc/realmd.conf "*) return 0 ;;
         mariadb:*"/bin/mariadbd "*" --datadir=$V/db "*) return 0 ;;
-        console-holder:"sleep infinity ")
-            [ -p "$RUN/console" ] && [ "$(readlink -f "/proc/$2/fd/1" 2>/dev/null)" = "$(readlink -f "$RUN/console")" ] ;;
+        console-holder:"sleep $FOREVER ")
+            [ -p "$RUN/console" ] && [ "$(fd1_path "$2")" = "$(readlink -f "$RUN/console")" ] ;;
         *) return 1 ;;
     esac
+}
+# The file a process's standard output is (Linux: /proc; macOS: lsof).
+fd1_path() {
+    if [ "$MAC" = 1 ]; then local f; f=$(lsof -a -p "$1" -d 1 -Fn 2>/dev/null | sed -n 's/^n//p' | head -1); [ -n "$f" ] && readlink -f "$f"
+    else readlink -f "/proc/$1/fd/1" 2>/dev/null; fi
 }
 alive() { [ -f "$RUN/$1.pid" ] && ours "$1" "$(cat "$RUN/$1.pid")"; }
 # A pid file left by a game that was killed: this start runs in a new container, whose low pids are handed out
@@ -137,6 +175,102 @@ open(path, 'w').write(text)
 PY
 }
 
+# Server data from the player's own WoW files (read only; nothing of it is shipped).
+make_data() {
+    local wow=$1
+    say "generating maps, vmaps and dbc from $wow/Data"
+    progress "Making the server's maps from your WoW files"
+    local t0=$SECONDS w="$V/data/work"
+    rm -rf "$w"; mkdir -p "$w"; ln -s "$(cd "$wow" && pwd)/Data" "$w/Data"
+    # The maps and the collision models side by side (they read the same files and write their own folders):
+    # one after the other they took 16 s of the first loading screen.
+    ( cd "$w" && "$ROOT/bin/Extractors/MapExtractor" --silent > "$V/logs/extract-maps.log" 2>&1 ) & local mp=$!
+    ( cd "$w" && "$ROOT/bin/Extractors/VMapExtractor" --silent > "$V/logs/extract-vmaps.log" 2>&1 )
+    ( cd "$w" && mkdir -p vmaps && "$ROOT/bin/Extractors/VMapAssembler" --silent > "$V/logs/assemble-vmaps.log" 2>&1 )
+    wait "$mp"
+    mv "$w/maps" "$w/vmaps" "$V/data/"
+    mkdir -p "$V/data/5875" && mv "$w/dbc" "$V/data/5875/dbc"
+    mkdir -p "$V/data/mmaps"
+    rm -rf "$w"                                         # Data link and the vmap extractor's Buildings
+    touch "$V/data/.complete"
+    say "data ready in $((SECONDS - t0)) s"
+}
+
+# The four databases from the SQL in $2, through the command $1 (sql, or sql_open while root has no password yet).
+import_sql() {
+    local q=$1 S=$2
+    for db in mangos characters realmd logs; do
+        $q -e "CREATE DATABASE IF NOT EXISTS \`$db\` DEFAULT CHARSET utf8 COLLATE utf8_general_ci;"
+    done
+    say "importing the world database (a few minutes)"
+    feed() { "$PY" "$ROOT/fetch-sql.py" feed "$1" --label "$2" --progress "$RUN/progress"; }
+    feed "$S/world.sql" "Importing the world database" | $q mangos
+    $q characters < "$S/characters.sql"
+    $q realmd < "$S/logon.sql"
+    $q logs < "$S/logs.sql"
+    feed "$S/migrations/world_db_updates.sql" "Updating the world database" | $q mangos
+    progress "Updating the other databases"
+    $q characters < "$S/migrations/characters_db_updates.sql"
+    $q realmd < "$S/migrations/logon_db_updates.sql"
+    $q logs < "$S/migrations/logs_db_updates.sql"
+}
+sql_open() { "$MDB/bin/mariadb" --socket="$SOCK" -uroot "$@"; }
+
+# MariaDB's empty data folder in $V/db, root without a password (normal authentication), and no account named after
+# this machine (--cross-bootstrap: the data folder may go into a release, dbpack).
+install_db() {
+    mkdir -p "$V/db"
+    mdb_link
+    local mdb_rel="$MDB"; case "$MDB" in "$V"/*) mdb_rel="./${MDB#"$V"/}";; esac
+    (cd "$V" && "$mdb_rel/scripts/mariadb-install-db" --no-defaults --basedir="$mdb_rel" --datadir=./db \
+        --auth-root-authentication-method=normal --skip-test-db --cross-bootstrap) > "$V/logs/install-db.log" 2>&1
+}
+
+# dbpack OUT_DIR: at build time, the database a first start unpacks (dbpack.py says why). In a var/ of its own
+# (WOWBG3_SERVER_VAR, a new folder): the SQL from the sqlpack (WOWBG3_SQL_PACK, as sql.lock pins it), imported as a
+# first start without a ready-made database imports it,
+# MariaDB stopped cleanly, its data folder packed. OUT_DIR goes into the release as server/dbpack.
+dbpack() {
+    local out="${1:?OUT_DIR}"
+    [ ! -e "$V/db" ] || die "$V/db exists: dbpack wants a var/ of its own"
+    mkdir -p "$V"/{run,logs}
+    local S="$V/sql"
+    "$PY" "$ROOT/fetch-sql.py" fetch "$S" --pack "${WOWBG3_SQL_PACK:-$ROOT/sqlpack}" --progress "$RUN/progress" --error "$RUN/error" \
+        > "$V/logs/fetch-sql.log" 2>&1 || die "$(cat "$RUN/error" 2>/dev/null || echo "the world database could not be unpacked from the sqlpack")"
+    install_db
+    db_start
+    import_sql sql_open "$S"
+    # Nothing of the build machine goes into a release: install_db makes no account named after the host, and its
+    # two passwordless roots by address (127.0.0.1, ::1) go, leaving the local root the first start gives a password.
+    sql_open -e "DROP USER IF EXISTS 'root'@'127.0.0.1', 'root'@'::1'; FLUSH PRIVILEGES;"
+    local others; others=$(sql_open -N -e "SELECT COUNT(*) FROM mysql.global_priv WHERE Host <> 'localhost' AND User <> 'PUBLIC'")
+    [ "$others" = 0 ] || die "the data folder has $others account(s) not at localhost"
+    # One pack for every system (wowbg3_server.py NAMES_PORTABLE says why): no name with a capital, no Windows device name.
+    local bad; bad=$(sql_open -N -e "SELECT CONCAT(TABLE_SCHEMA, '.', TABLE_NAME) FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA NOT IN ('information_schema', 'performance_schema')
+        AND (BINARY TABLE_NAME <> LOWER(TABLE_NAME) OR BINARY TABLE_SCHEMA <> LOWER(TABLE_SCHEMA)
+        OR LOWER(TABLE_NAME) REGEXP '^(con|prn|aux|nul|com[1-9]|lpt[1-9])\$'
+        OR LOWER(TABLE_SCHEMA) REGEXP '^(con|prn|aux|nul|com[1-9]|lpt[1-9])\$')")
+    [ -z "$bad" ] || die "names one pack cannot carry to every system (a capital, or a Windows device name): $bad"
+    local info version lctn; info=$(sql_open -N -B -e "SELECT VERSION(), @@lower_case_table_names"); read -r version lctn <<< "$info"
+    sql_open -e "FLUSH PRIVILEGES; SET GLOBAL innodb_fast_shutdown = 0;"
+    db_stop
+    "$PY" "$ROOT/dbpack.py" pack "$V/db" "$out"
+    "$PY" "$ROOT/fetch-sql.py" version > "$out/sql.version"
+    local system=linux; [ "$MAC" = 1 ] && system=macos
+    printf 'mariadb=%s\nsystem=%s\nlower_case_table_names=%s\nnames=lowercase\n' "$version" "$system" "$lctn" > "$out/pack.info"
+    cat > "$out/SOURCE.md" <<'NOTE'
+# The WoW server's database, ready made
+
+`db.tar.*` is MariaDB's data folder holding the database of the vmangos project (https://github.com/vmangos,
+GPL-2.0), imported unchanged: the world dump and the core's SQL with its updates, exactly the files `../sql.lock`
+pins by address and sha256. Its source is that SQL, which this release carries beside it (`../sqlpack`, with its
+own source note and licence); `../wowbg3-server.sh dbpack OUT_DIR` (or `../wowbg3_server.py dbpack OUT_DIR`) makes
+this folder from it again. It holds no account, password or character. `pack.info` says which MariaDB made it.
+NOTE
+    say "database pack in $out (SQL $(cat "$out/sql.version"))"
+}
+
 init() {
     local wow="${1:?WOW_DIR (the folder with Data/)}"
     [ -d "$wow/Data" ] || die "no $wow/Data"
@@ -149,66 +283,52 @@ init() {
         ( umask 077; printf 'ROOT_PASS=%s\nMANGOS_PASS=%s\n' "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" \
             "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" > "$V/secrets.env" )
     fi
-    # 1. Server data from the player's own WoW files (read only; nothing of it is shipped).
+    # 1. Server data from the player's own WoW files, while the database is set up (neither needs the other).
+    local data_pid=
     if [ ! -f "$V/data/.complete" ]; then
-        say "generating maps, vmaps and dbc from $wow/Data"
-        progress "Making the server's maps from your WoW files"
-        local t0=$SECONDS w="$V/data/work"
-        rm -rf "$w"; mkdir -p "$w"; ln -s "$(cd "$wow" && pwd)/Data" "$w/Data"
-        ( cd "$w" && "$ROOT/bin/Extractors/MapExtractor" --silent > "$V/logs/extract-maps.log" 2>&1 )
-        ( cd "$w" && "$ROOT/bin/Extractors/VMapExtractor" --silent > "$V/logs/extract-vmaps.log" 2>&1 )
-        ( cd "$w" && mkdir -p vmaps && "$ROOT/bin/Extractors/VMapAssembler" --silent > "$V/logs/assemble-vmaps.log" 2>&1 )
-        mv "$w/maps" "$w/vmaps" "$V/data/"
-        mkdir -p "$V/data/5875" && mv "$w/dbc" "$V/data/5875/dbc"
-        mkdir -p "$V/data/mmaps"
-        rm -rf "$w"                                         # Data link and the vmap extractor's Buildings
-        touch "$V/data/.complete"
-        say "data ready in $((SECONDS - t0)) s"
+        ( make_data "$wow" ) & data_pid=$!
     fi
-    # 2. The database SQL: downloaded from vmangos' public sources (pinned in sql.lock), never shipped.
-    local S="${WOWBG3_SQL_DIR:-$V/sql}"
-    if [ -z "${WOWBG3_SQL_DIR:-}" ] && [ ! -f "$S/.complete" ]; then
-        say "downloading the world database (fetch-sql.py, sql.lock)"
-        progress "Downloading the world database"
-        "$PY" "$ROOT/fetch-sql.py" fetch "$S" --cache "$V/downloads" --progress "$RUN/progress" --error "$RUN/error" \
-            > "$V/logs/fetch-sql.log" 2>&1 || fail "$(cat "$RUN/error" 2>/dev/null || echo "the database download failed (see var/logs/fetch-sql.log)")"
-        say "$(tail -1 "$V/logs/fetch-sql.log")"
-    fi
-    [ -f "$S/world.sql" ] || fail "no world.sql in $S"
-    # 3. Databases.
-    say "creating the databases"
-    progress "Creating the databases"
-    mkdir -p "$V/db"
-    mdb_link
-    mdb_rel="$MDB"; case "$MDB" in "$V"/*) mdb_rel="./${MDB#"$V"/}";; esac
-    (cd "$V" && "$mdb_rel/scripts/mariadb-install-db" --no-defaults --basedir="$mdb_rel" --datadir=./db \
-        --auth-root-authentication-method=normal --skip-test-db) > "$V/logs/install-db.log" 2>&1
-    db_start
-    "$MDB/bin/mariadb" --socket="$SOCK" -uroot -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$(secret ROOT_PASS)'; FLUSH PRIVILEGES;"
     local t0=$SECONDS
-    for db in mangos characters realmd logs; do
-        sql -e "CREATE DATABASE IF NOT EXISTS \`$db\` DEFAULT CHARSET utf8 COLLATE utf8_general_ci;"
-    done
+    if [ -z "${WOWBG3_SQL_DIR:-}" ] && [ -f "$ROOT/dbpack/db.sha256" ]; then
+        # 2. The database as the release carries it, ready made: unpacked, nothing imported (dbpack.py).
+        say "unpacking the database"
+        "$PY" "$ROOT/dbpack.py" unpack "$ROOT/dbpack" "$V/db" > "$V/logs/dbpack.log" 2>&1 \
+            || fail "the database could not be unpacked (see var/logs/dbpack.log)"
+        db_start
+        "$MDB/bin/mariadb" --socket="$SOCK" -uroot -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$(secret ROOT_PASS)'; FLUSH PRIVILEGES;"
+        cp "$ROOT/dbpack/sql.version" "$V/sql.version"
+    else
+        # 2. No ready-made database in this release: the SQL unpacked from the pack it carries (sqlpack/: vmangos'
+        #    database, pinned in sql.lock), every file checked, and imported. No network.
+        local S="${WOWBG3_SQL_DIR:-$V/sql}"
+        if [ -z "${WOWBG3_SQL_DIR:-}" ] && [ ! -f "$S/.complete" ]; then
+            say "unpacking the world database (fetch-sql.py, sqlpack)"
+            progress "Unpacking the world database"
+            "$PY" "$ROOT/fetch-sql.py" fetch "$S" --pack "${WOWBG3_SQL_PACK:-$ROOT/sqlpack}" --progress "$RUN/progress" --error "$RUN/error" \
+                > "$V/logs/fetch-sql.log" 2>&1 || fail "$(cat "$RUN/error" 2>/dev/null || echo "the world database could not be unpacked (see var/logs/fetch-sql.log)")"
+            say "$(tail -1 "$V/logs/fetch-sql.log")"
+        fi
+        [ -f "$S/world.sql" ] || fail "no world.sql in $S"
+        # 3. Databases.
+        say "creating the databases"
+        progress "Creating the databases"
+        install_db
+        db_start
+        "$MDB/bin/mariadb" --socket="$SOCK" -uroot -e "ALTER USER 'root'@'localhost' IDENTIFIED BY '$(secret ROOT_PASS)'; FLUSH PRIVILEGES;"
+        import_sql sql "$S"
+        # Which SQL the database holds (wowbg3-coord.py keys the mobs' abilities by it); the unpacked SQL (~200 MB)
+        # goes: a new var/ makes it again from the pack.
+        "$PY" "$ROOT/fetch-sql.py" version > "$V/sql.version"
+        [ -n "${WOWBG3_SQL_DIR:-}" ] || rm -rf "$V/sql"
+    fi
     sql -e "CREATE USER IF NOT EXISTS 'mangos'@'localhost' IDENTIFIED BY '$(secret MANGOS_PASS)';
             GRANT ALL ON mangos.* TO 'mangos'@'localhost'; GRANT ALL ON characters.* TO 'mangos'@'localhost';
             GRANT ALL ON realmd.* TO 'mangos'@'localhost'; GRANT ALL ON logs.* TO 'mangos'@'localhost'; FLUSH PRIVILEGES;"
-    say "importing the world database (a few minutes)"
-    feed() { "$PY" "$ROOT/fetch-sql.py" feed "$1" --label "$2" --progress "$RUN/progress"; }
-    feed "$S/world.sql" "Importing the world database" | sql mangos
-    sql characters < "$S/characters.sql"
-    sql realmd < "$S/logon.sql"
-    sql logs < "$S/logs.sql"
-    feed "$S/migrations/world_db_updates.sql" "Updating the world database" | sql mangos
-    progress "Updating the other databases"
-    sql characters < "$S/migrations/characters_db_updates.sql"
-    sql realmd < "$S/migrations/logon_db_updates.sql"
-    sql logs < "$S/migrations/logs_db_updates.sql"
     sql realmd -e "DELETE FROM realmlist; INSERT INTO realmlist (id, name, address, localAddress, localSubnetMask, port, icon, realmflags, timezone, allowedSecurityLevel, population, gamebuild_min, gamebuild_max, flag, realmbuilds) VALUES (1, 'WOW-BG3', '127.0.0.1', '127.0.0.1', '255.255.255.0', $WORLD_PORT, 0, 0, 2, 0, 0, 0, 0, 0, '');"
     say "databases ready in $((SECONDS - t0)) s"
-    # Which SQL the database holds (wowbg3-coord.py keys the mobs' abilities by it); the downloads stay, the
-    # unpacked SQL (~200 MB) goes: a new var/ makes it again from var/downloads, offline.
-    "$PY" "$ROOT/fetch-sql.py" version > "$V/sql.version"
-    [ -n "${WOWBG3_SQL_DIR:-}" ] || rm -rf "$V/sql"
+    if [ -n "$data_pid" ]; then
+        wait "$data_pid" || fail "the server's maps could not be made from the WoW files (see var/logs/extract-*.log)"
+    fi
     # 3. Configs (the core's own dist files with our settings).
     local db="\".;0;mangos;$(secret MANGOS_PASS)"
     cp "$ROOT/etc/mangosd.conf.dist" "$V/etc/mangosd.conf"
@@ -216,12 +336,11 @@ init() {
     chmod 600 "$V/etc/mangosd.conf" "$V/etc/realmd.conf"
     set_conf "$V/etc/mangosd.conf" "DataDir=\"$V/data\"" "LogsDir=\"$V/logs\"" "HonorDir=\"$V/honor\"" \
         "LoginDatabase.Info=$db;realmd\"" "WorldDatabase.Info=$db;mangos\"" "CharacterDatabase.Info=$db;characters\"" \
-        "LogsDatabase.Info=$db;logs\"" "BindIP=\"127.0.0.1\"" "WorldServerPort=$WORLD_PORT" "Console.Enable=1" \
+        "LogsDatabase.Info=$db;logs\"" "BindIP=\"unix:$WORLD_SOCK\"" "WorldServerPort=$WORLD_PORT" "Console.Enable=1" \
         "Ra.Enable=0" "SOAP.Enabled=0" "PlayerLimit=5" "GM.LoginState=0" "GM.Visible=1" "GM.CheatGod=0" \
         "Warden.WinEnabled=0" "Warden.OSXEnabled=0" "PidFile=\"$RUN/mangosd-self.pid\""
-    set_conf "$V/etc/realmd.conf" "LoginDatabaseInfo=$db;realmd\"" "BindIP=\"127.0.0.1\"" \
-        "RealmServerPort=$AUTH_PORT" "LogsDir=\"$V/logs\"" "PidFile=\"$RUN/realmd-self.pid\""
-    printf 'WORLD_PORT=%s\nAUTH_PORT=%s\n' "$WORLD_PORT" "$AUTH_PORT" > "$V/ports.env"
+    set_conf "$V/etc/realmd.conf" "LoginDatabaseInfo=$db;realmd\"" "BindIP=\"unix:$AUTH_SOCK\"" \
+        "LogsDir=\"$V/logs\"" "PidFile=\"$RUN/realmd-self.pid\""
     db_stop
     rm -f "$RUN/progress"
     touch "$V/.initialized"
@@ -252,10 +371,15 @@ start() {
     db_start
     # The folders of var/ as it is now, at every start (a var/ moved since init, as the release's data folder moved
     # into Mods/WOW-BG3/data, keeps working; init writes the same).
+    # The sockets too, so a server set up with TCP ports moves to them at its next start. No TCP_NODELAY: there is no
+    # TCP (the core would log a failed option for every client).
     set_conf "$V/etc/mangosd.conf" "DataDir=\"$V/data\"" "LogsDir=\"$V/logs\"" "HonorDir=\"$V/honor\"" \
-        "PidFile=\"$RUN/mangosd-self.pid\""
-    set_conf "$V/etc/realmd.conf" "LogsDir=\"$V/logs\"" "PidFile=\"$RUN/realmd-self.pid\""
-    sid=setsid
+        "PidFile=\"$RUN/mangosd-self.pid\"" "BindIP=\"unix:$WORLD_SOCK\"" "Network.TcpNoDelay=0"
+    set_conf "$V/etc/realmd.conf" "LogsDir=\"$V/logs\"" "PidFile=\"$RUN/realmd-self.pid\"" "BindIP=\"unix:$AUTH_SOCK\""
+    # Where the coordinator finds them (benilla's WOW_BG3_WORLD_SOCKET and WOW_BG3_LOGON_SOCKET).
+    printf 'WORLD_SOCKET=%s\nAUTH_SOCKET=%s\n' "$WORLD_SOCK" "$AUTH_SOCK" > "$V/sockets.env"
+    # macOS has no setsid command: perl's POSIX::setsid, then exec (no spaces in the code: $sid is word-split).
+    sid=setsid; [ "$MAC" = 1 ] && sid='perl -MPOSIX -e POSIX::setsid();exec(@ARGV)or(die)'
     if [ "$OWN" = 1 ]; then sid=""; fi   # `set -e`: a plain `&&` test that fails would end the script
     # `exec` in each background subshell, so the pid written here is the program's own: without it bash
     # keeps a wrapper shell in front of the program, the pid file names the wrapper, and stop() then finds
@@ -276,13 +400,13 @@ start() {
         rehome
         rm -f "$RUN/console"; mkfifo -m 600 "$RUN/console"
         # The console reads the fifo; a holder keeps it open so mangosd never sees end of input.
-        ( exec $sid sleep infinity > "$RUN/console" < /dev/null ) &
+        ( exec $sid sleep $FOREVER > "$RUN/console" < /dev/null ) &
         echo $! > "$RUN/console-holder.pid"
         ( cd "$V" && exec $sid "$ROOT/bin/mangosd" -c "$V/etc/mangosd.conf" < "$RUN/console" > "$V/logs/mangosd.out" 2>&1 ) &
         echo $! > "$RUN/mangosd.pid"
     fi
     for _ in $(seq 1 240); do
-        grep -q "World initialized" "$V/logs/mangosd.out" 2>/dev/null && { say "running: world 127.0.0.1:$(grep WORLD_PORT "$V/ports.env" | cut -d= -f2), auth 127.0.0.1:$(grep AUTH_PORT "$V/ports.env" | cut -d= -f2)"; return 0; }
+        grep -q "World initialized" "$V/logs/mangosd.out" 2>/dev/null && { say "running: world $WORLD_SOCK, auth $AUTH_SOCK"; return 0; }
         alive mangosd || die "mangosd stopped (see var/logs/mangosd.out)"
         sleep 0.5
     done
@@ -297,8 +421,10 @@ stop() {
     stale_pids
     if alive mangosd; then
         # Not for ever: with mangosd and the holder both just gone the pipe has no reader and the write would wait.
-        timeout 3 bash -c 'echo saveall > "$1"' _ "$RUN/console" 2>/dev/null || true
+        within 3 bash -c 'echo saveall > "$1"' _ "$RUN/console" 2>/dev/null || true
         sleep 1 || true
+        # A SIGTERM to the launcher's process group reaches mangosd too and it may be gone by now (its own clean
+        # shutdown): a failed kill must not end stop() under `set -e`, or realmd and the state file stay behind.
         kill -INT "$(cat "$RUN/mangosd.pid")" 2>/dev/null || true
         # Its console thread waits in a read on the pipe: end of input lets it finish.
         alive console-holder && { kill "$(cat "$RUN/console-holder.pid")" 2>/dev/null || true; }
@@ -333,6 +459,19 @@ reap() {
     # Read from /proc: the game's container has no `ps`. In /proc/PID/stat the process group is the
     # third field after the program name's closing bracket (the name itself may hold spaces).
     [ "$OWN" = 1 ] || return 0
+    if [ "$MAC" = 1 ]; then   # no /proc: ps gives the process groups
+        pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+        if [ "$pgid" != "$$" ]; then say "not a process group of our own ($pgid): no sweep"; return 0; fi
+        # The list first, then the loop in this shell: a `ps | while` pipeline runs in our process group too, and
+        # the sweep killed its own pipe (and with it this script, before "stopped").
+        local procs; procs="$(ps -A -o pid=,pgid=)"
+        while read -r pid g; do
+            [ "$g" = "$pgid" ] && [ "$pid" != "$$" ] || continue
+            kill -0 "$pid" 2>/dev/null || continue   # gone since the list (ps itself, a finished subshell)
+            say "pid $pid is still in our process group: killing it"; kill -9 "$pid" 2>/dev/null || true
+        done <<< "$procs"
+        return 0
+    fi
     pgid=$(sed 's/.*) //' /proc/self/stat 2>/dev/null | cut -d' ' -f3)
     [ -n "$pgid" ] || return 0
     # Only a group of our own: started without one (from another script), the group is the caller's.
@@ -361,10 +500,15 @@ console() {
     # verb: `wowbg3 vendor ...` answers `WOWBG3 vendor ...`, `wowbg3 HERO VERB ...` `WOWBG3 VERB ...`) and
     # the log has been still for 0.15 s; the wait ($2, default 2 s) is only the most. A fixed sleep cost
     # every inventory call 3 s, so loot and a vendor's wares took seconds to reach BG3 (a playtest report).
+    # `wowbg3 HERO bot list` answers `WOWBG3 bots ...` (the plural): looked for as "WOWBG3 bot " it was never found
+    # and every such call waited its whole time, 3 s on each load. `account create` answers "Account created: NAME";
+    # anything else waits the whole time as before.
     local w0 w1 w2 want=""
     read -r w0 w1 w2 _ <<< "$1"
     if [ "$w0" = wowbg3 ]; then
-        case "$w1" in inv|loot|vendor) want="WOWBG3 $w1 ";; *) want="WOWBG3 $w2 ";; esac
+        case "$w1" in inv|loot|vendor) want="WOWBG3 $w1 ";; *) want="WOWBG3 ${w2}s\?\( \|$\)";; esac
+    elif [ "$w0" = account ] && [ "$w1" = create ]; then
+        want="Account created: "
     fi
     local most=$(( ${2:-2} * 20 )) ticks=0 still=0 size=$before now
     while [ "$ticks" -lt "$most" ]; do
@@ -372,7 +516,7 @@ console() {
         ticks=$((ticks + 1))
         now=$(wc -c < "$log")
         if [ "$now" -ne "$size" ]; then size=$now; still=0; else still=$((still + 1)); fi
-        if [ -n "$want" ] && [ "$still" -ge 3 ] && [ "$now" -gt "$before" ] && tail -c +"$((before + 1))" "$log" | grep -qF "$want"; then
+        if [ -n "$want" ] && [ "$still" -ge 3 ] && [ "$now" -gt "$before" ] && tail -c +"$((before + 1))" "$log" | grep -q "$want"; then
             break
         fi
     done
@@ -380,20 +524,27 @@ console() {
 }
 
 mmtile() {
-    local map="$1" x="$2" y="$3"
+    local map="$1" x="$2" y="$3" win="${4:-}"
     local f; f=$(printf '%s/data/mmaps/%03d%02d%02d.mmtile' "$V" "$map" "$y" "$x")
+    local part="${f%.mmtile}.part.mmtile" T="$ROOT/bin/Extractors" swap=""
+    [ -f "$part" ] && swap=" reload"   # the server may hold the part: the whole tile replaces it
     if [ ! -f "$f" ]; then
-        local T="$ROOT/bin/Extractors"
-        ( cd "$V/data" && "$T/MoveMapGenerator" "$map" --tile "$x,$y" --silent --threads 1 \
+        # WOWBG3_MMTILE_LOW=1: a whole tile built behind its part, on a spare core below the game (nice 10)
+        local low=(); [ "${WOWBG3_MMTILE_LOW:-}" = 1 ] && command -v nice >/dev/null && low=(nice -n 10)
+        ( cd "$V/data" && ${low[@]+"${low[@]}"} "$T/MoveMapGenerator" "$map" --tile "$x,$y" ${win:+--window "$win"} --silent --threads 1 \
             --configInputPath "$T/config.json" --offMeshInput "$T/offmesh.txt" >> "$V/logs/mmaps.log" 2>&1 ) || true
     fi
-    [ -f "$f" ] || { say "no tile $map $x $y (nothing walkable there?)"; return 0; }
-    alive mangosd && console "wowbg3 - mmtile $map $x $y" 1 | grep "WOWBG3 mmtile" || true
+    if [ -n "$win" ] && [ ! -f "$f" ]; then
+        [ -f "$part" ] || { say "no tile part $map $x $y $win (nothing walkable there?)"; return 0; }
+        swap=" reload"   # a wider part replaces a narrower one
+    fi
+    [ -f "$f" ] || [ -n "$win" ] || { say "no tile $map $x $y (nothing walkable there?)"; return 0; }
+    alive mangosd && console "wowbg3 - mmtile $map $x $y$swap" 1 | grep "WOWBG3 mmtile" || true
 }
 
 # The release's foreground mode (launcher.conf [server]). A var/ whose init never finished (BG3 closed
 # during the first start) is made again: what of it was finished and checked (the built data, the
-# passwords, the downloads) is kept, the rest removed, as is any var/.incomplete-* an older version left.
+# passwords) is kept, the rest removed, as is any var/.incomplete-* an older version left.
 state() { mkdir -p "$RUN"; echo "$1" > "$RUN/state.tmp" && mv -f "$RUN/state.tmp" "$RUN/state"; }
 run() {
     local wow="${1:?WOW_DIR (the folder with Data/)}" quit=0
@@ -410,7 +561,6 @@ run() {
             mv "$V" "$aside"
             mkdir -p "$V"; [ -d "$aside/data" ] && [ -f "$aside/data/.complete" ] && mv "$aside/data" "$V/data"
             [ -f "$aside/secrets.env" ] && mv "$aside/secrets.env" "$V/secrets.env"
-            [ -d "$aside/downloads" ] && mv "$aside/downloads" "$V/downloads"
             rm -rf -- "$aside"
         fi
         state init
@@ -432,6 +582,11 @@ run() {
             [ "$quit" = 1 ] && break   # we are being stopped: the signal that told us reached the daemons too
             say "$p stopped by itself"; state failed; stop || true; exit 1
         done
+        # BG3 gone (the launcher plugin's WOWBG3_BG3_PID): macOS has no parent-death signal, so a BG3 that crashed
+        # sends no SIGTERM; stop as if it had (on Linux the signal comes first and this never fires).
+        if [ -n "${WOWBG3_BG3_PID:-}" ] && ! kill -0 "$WOWBG3_BG3_PID" 2>/dev/null; then
+            say "BG3 (pid $WOWBG3_BG3_PID) is gone: stopping"; break
+        fi
         sleep 1 || true   # a SIGTERM to the process group ends the sleep (set -e must not end us)
     done
     state stopping
@@ -445,6 +600,7 @@ run() {
 
 case "${1:-}" in
     init) init "${2:-}";;
+    dbpack) dbpack "${2:-}";;
     run) run "${2:-}";;
     start) start;;
     stop) stop;;
@@ -454,9 +610,9 @@ case "${1:-}" in
         console "account create $2 $3" 2 | grep -v "$3" || true
         [ -z "${4:-}" ] || console "account set gmlevel $2 $4" 1;;
     console) console "${2:?command}" "${3:-2}";;
-    mmtile) mmtile "${2:?MAP}" "${3:?X}" "${4:?Y}";;
+    mmtile) mmtile "${2:?MAP}" "${3:?X}" "${4:?Y}" "${5:-}";;
     mmtiles)
         r="${5:-1}"
         for dx in $(seq -"$r" "$r"); do for dy in $(seq -"$r" "$r"); do mmtile "$2" $(( $3 + dx )) $(( $4 + dy )); done; done;;
-    *) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
+    *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
 esac

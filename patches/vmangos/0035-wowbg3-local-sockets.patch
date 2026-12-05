@@ -1,0 +1,326 @@
+diff --git a/src/shared/Database/DatabaseMysql.cpp b/src/shared/Database/DatabaseMysql.cpp
+--- a/src/shared/Database/DatabaseMysql.cpp
++++ b/src/shared/Database/DatabaseMysql.cpp
+@@ -89,14 +89,29 @@ bool MySQLConnection::OpenConnection(bool reconnect)
+ 
+     mysql_options(mysqlInit, MYSQL_SET_CHARSET_NAME, "utf8");
+ 
++    // WOW-BG3: host "." is the local server without TCP: its socket file on Unix, its named pipe on Windows (which the
++    // stock code turned into a socket request libmysql cannot make there). A non-numeric second field names the socket
++    // or pipe; "0" leaves it to the client library's default (MYSQL_UNIX_PORT on Unix).
++    char const* socketName = nullptr;
+     if (m_use_socket)                                           // socket use option (Unix/Linux)
+     {
++#ifdef _WIN32
++        unsigned int opt = MYSQL_PROTOCOL_PIPE;
++#else
+         unsigned int opt = MYSQL_PROTOCOL_SOCKET;
++#endif
+         mysql_options(mysqlInit, MYSQL_OPT_PROTOCOL, (char const*)&opt);
++        if (!m_port_or_socket.empty() && m_port_or_socket.find_first_not_of("0123456789") != std::string::npos)
++            socketName = m_port_or_socket.c_str();
+     }
+ 
+-    mMysql = mysql_real_connect(mysqlInit, m_host.c_str(), m_user.c_str(),
+-        m_password.c_str(), m_database.c_str(), m_port, nullptr, 0);
++#ifdef _WIN32
++    char const* host = m_use_socket ? "." : m_host.c_str();     // "." is this machine's pipes
++#else
++    char const* host = m_host.c_str();
++#endif
++    mMysql = mysql_real_connect(mysqlInit, host, m_user.c_str(),
++        m_password.c_str(), m_database.c_str(), m_port, socketName, 0);
+ 
+     if (mMysql)
+     {
+diff --git a/src/shared/IO/Networking/AsyncSocketAcceptor.h b/src/shared/IO/Networking/AsyncSocketAcceptor.h
+--- a/src/shared/IO/Networking/AsyncSocketAcceptor.h
++++ b/src/shared/IO/Networking/AsyncSocketAcceptor.h
+@@ -29,6 +29,9 @@ namespace IO { namespace Networking {
+         public:
+             ~AsyncSocketAcceptor(); // this destructor will throw if ClosePortAndStopAcceptingNewConnections was not called
+ 
++            /// bindIpStr "unix:PATH" (WOW-BG3): a local stream socket at PATH (AF_UNIX, also on Windows 10 1803 and later)
++            /// instead of a TCP port; `port` is then unused. Its peers are processes on this machine: they count as
++            /// 127.0.0.1 wherever the server looks at a client's address.
+             static std::unique_ptr<AsyncSocketAcceptor> CreateAndBindServer(IO::IoContext* ctx, std::string const& bindIpStr, uint16_t port);
+             void ClosePortAndStopAcceptingNewConnections();
+ 
+@@ -44,6 +47,9 @@ namespace IO { namespace Networking {
+             IO::Native::SocketHandle m_acceptorNativeSocket;
+             IO::IoContext* m_ctx;
+             bool m_wasClosed;
++            // WOW-BG3: set when the server listens on a local socket file ("unix:PATH" as the bind address) instead of
++            // a TCP port; the file is removed again when the acceptor closes.
++            std::string m_unixPath;
+ 
+     #if defined(WIN32)
+             void AcceptOne(std::function<void(nonstd::expected<IO::Networking::SocketDescriptor, IO::NetworkError> acceptResult)> const& afterAccept);
+diff --git a/src/shared/IO/Networking/AsyncSocketAcceptor_posix.cpp b/src/shared/IO/Networking/AsyncSocketAcceptor_posix.cpp
+--- a/src/shared/IO/Networking/AsyncSocketAcceptor_posix.cpp
++++ b/src/shared/IO/Networking/AsyncSocketAcceptor_posix.cpp
+@@ -12,6 +12,7 @@
+ 
+ #if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+ #include <sys/socket.h>
++#include <sys/un.h>
+ #include <netinet/in.h>
+ #include <arpa/inet.h>
+ #include <unistd.h>
+@@ -35,6 +36,7 @@
+ 
+ #endif
+ 
++#include <cstring>
+ #include <vector>
+ #include <memory>
+ #include <string>
+@@ -46,6 +48,36 @@ IO::Networking::AsyncSocketAcceptor::AsyncSocketAcceptor(IO::IoContext* ctx, IO:
+ 
+ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocketAcceptor::CreateAndBindServer(IO::IoContext* ctx, std::string const& bindIpStr, uint16_t port)
+ {
++    bool const isUnix = bindIpStr.compare(0, 5, "unix:") == 0;
++    std::string const unixPath = isUnix ? bindIpStr.substr(5) : std::string();
++    IO::Native::SocketHandle listenNativeSocket;
++    if (isUnix)
++    {
++        ::sockaddr_un unixAddress{};
++        if (unixPath.empty() || unixPath.size() >= sizeof(unixAddress.sun_path))
++        {
++            sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "CreateAndBindServer -> socket path '%s' is empty or longer than %u bytes", unixPath.c_str(), (unsigned)sizeof(unixAddress.sun_path) - 1);
++            return nullptr;
++        }
++        listenNativeSocket = ::socket(AF_UNIX, SOCK_STREAM, 0);
++        if (listenNativeSocket == -1)
++        {
++            sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "CreateAndBindServer -> ::socket(AF_UNIX) Error: %s", SystemErrorToString(errno).c_str());
++            return nullptr;
++        }
++        // A socket file stays behind when a server is killed, and bind refuses a path that exists.
++        ::unlink(unixPath.c_str());
++        unixAddress.sun_family = AF_UNIX;
++        std::memcpy(unixAddress.sun_path, unixPath.c_str(), unixPath.size() + 1);
++        if (::bind(listenNativeSocket, (struct sockaddr*)&unixAddress, sizeof(unixAddress)) != 0)
++        {
++            sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "CreateAndBindServer -> ::bind(%s) Error: %s", unixPath.c_str(), SystemErrorToString(errno).c_str());
++            ::close(listenNativeSocket);
++            return nullptr;
++        }
++    }
++    else
++    {
+     nonstd::optional<IpAddress> maybeBindIp = IpAddress::TryParseFromString(bindIpStr);
+     if (!maybeBindIp.has_value())
+     {
+@@ -53,7 +85,7 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+         return nullptr;
+     }
+ 
+-    IO::Native::SocketHandle listenNativeSocket = ::socket(AF_INET, SOCK_STREAM, 0);
++    listenNativeSocket = ::socket(AF_INET, SOCK_STREAM, 0);
+     if (listenNativeSocket == -1)
+     {
+         sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "CreateAndBindServer -> ::socket(listen) Error: %s", SystemErrorToString(errno).c_str());
+@@ -76,6 +108,7 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+         sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "CreateAndBindServer -> ::bind(listen) Error: %s", SystemErrorToString(errno).c_str());
+         return nullptr;
+     }
++    }
+ 
+     int const acceptBacklogCount = 50; // the number of connection requests that are queued in the kernel until this process calls "accept"
+     if (::listen(listenNativeSocket, acceptBacklogCount) != 0)
+@@ -85,6 +118,7 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+     }
+ 
+     auto x = new AsyncSocketAcceptor(ctx, listenNativeSocket);
++    x->m_unixPath = unixPath;
+     auto server = std::unique_ptr<AsyncSocketAcceptor>(x);
+ 
+     // Add server socket to event queue (needed for ::accept(..))
+@@ -125,6 +159,8 @@ void IO::Networking::AsyncSocketAcceptor::ClosePortAndStopAcceptingNewConnection
+     m_wasClosed = true;
+ 
+     ::close(m_acceptorNativeSocket);
++    if (!m_unixPath.empty())
++        ::unlink(m_unixPath.c_str());
+ }
+ 
+ void IO::Networking::AsyncSocketAcceptor::AutoAcceptSocketsUntilClose(std::function<void(IO::Networking::SocketDescriptor)> const& onNewSocket)
+@@ -137,19 +173,24 @@ void IO::Networking::AsyncSocketAcceptor::OnNewClientToAcceptAvailable()
+     if (m_onNewSocketCallback == nullptr)
+         return; // ignore, do not ::accept() yet
+ 
+-    ::sockaddr_in peerAddress;
+-    socklen_t client_len = sizeof(peerAddress);
+-    int nativePeerSocket = ::accept(m_acceptorNativeSocket, (struct sockaddr*)&peerAddress, &client_len);
++    ::sockaddr_storage peerStorage{};
++    socklen_t client_len = sizeof(peerStorage);
++    int nativePeerSocket = ::accept(m_acceptorNativeSocket, (struct sockaddr*)&peerStorage, &client_len);
+     if (nativePeerSocket == -1)
+     {
+         sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "RunEventLoop -> ::accept(...) Error: %s", SystemErrorToString(errno).c_str());
+         return;
+     }
+ 
+-    IO::Networking::IpAddress peerIpAddress = IO::Networking::Internal::inet_ntop(&(peerAddress.sin_addr));
+-    uint16_t peerPort = ntohs(peerAddress.sin_port);
+-
+-    IO::Networking::IpEndpoint peerEndpoint(peerIpAddress, peerPort);
++    // A peer on a local socket file is a process on this machine: 127.0.0.1 to everything that looks at the address.
++    IO::Networking::IpEndpoint peerEndpoint(IpAddress::TryParseFromString("127.0.0.1").value(), 0);
++    if (m_unixPath.empty())
++    {
++        ::sockaddr_in const& peerAddress = *reinterpret_cast<::sockaddr_in const*>(&peerStorage);
++        IO::Networking::IpAddress peerIpAddress = IO::Networking::Internal::inet_ntop(&(peerAddress.sin_addr));
++        uint16_t peerPort = ntohs(peerAddress.sin_port);
++        peerEndpoint = IO::Networking::IpEndpoint(peerIpAddress, peerPort);
++    }
+     IO::Networking::SocketDescriptor socketDescriptor{nativePeerSocket, peerEndpoint};
+ 
+     IO::NetworkError err = IO::Utils::SetFdStatusFlag(nativePeerSocket, O_NONBLOCK);
+diff --git a/src/shared/IO/Networking/AsyncSocketAcceptor_windows.cpp b/src/shared/IO/Networking/AsyncSocketAcceptor_windows.cpp
+--- a/src/shared/IO/Networking/AsyncSocketAcceptor_windows.cpp
++++ b/src/shared/IO/Networking/AsyncSocketAcceptor_windows.cpp
+@@ -10,6 +10,7 @@
+ #include "Log.h"
+ #include "Memory/ArrayDeleter.h"
+ 
++#include <cstring>
+ #include <vector>
+ #include <memory>
+ #include <string>
+@@ -17,6 +18,7 @@
+ #include <thread>
+ 
+ #include <WinSock2.h>
++#include <afunix.h> // WOW-BG3: sockaddr_un, for a server on a local socket file
+ #include <MSWSock.h> // TODO: Currently just needed for ::AcceptEx, maybe its better if we get this func-ptr at runtime, just like Microsoft recommends it
+ 
+ IO::Networking::AsyncSocketAcceptor::AsyncSocketAcceptor(IO::IoContext* ctx, IO::Native::SocketHandle acceptorNativeSocket)
+@@ -35,14 +37,28 @@ void IO::Networking::AsyncSocketAcceptor::ClosePortAndStopAcceptingNewConnection
+ 
+     while (m_currentAcceptTask.m_callback != nullptr)
+         std::this_thread::yield(); // I think it's fine to "busy" wait here instead of adding complex .wait() logic to the hot `StartAcceptOperation` code.
++
++    if (!m_unixPath.empty())
++        ::DeleteFileA(m_unixPath.c_str());
+ }
+ 
+ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocketAcceptor::CreateAndBindServer(IO::IoContext* ctx, std::string const& bindIpStr, uint16_t port)
+ {
+-    nonstd::optional<IpAddress> maybeBindIp = IpAddress::TryParseFromString(bindIpStr);
+-    if (!maybeBindIp.has_value())
++    bool const isUnix = bindIpStr.compare(0, 5, "unix:") == 0;
++    std::string const unixPath = isUnix ? bindIpStr.substr(5) : std::string();
++    nonstd::optional<IpAddress> maybeBindIp;
++    if (!isUnix)
+     {
+-        sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "Fail to parse IP '%s'", bindIpStr.c_str());
++        maybeBindIp = IpAddress::TryParseFromString(bindIpStr);
++        if (!maybeBindIp.has_value())
++        {
++            sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "Fail to parse IP '%s'", bindIpStr.c_str());
++            return nullptr;
++        }
++    }
++    else if (unixPath.empty() || unixPath.size() >= sizeof(((SOCKADDR_UN*)nullptr)->sun_path))
++    {
++        sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "socket path '%s' is empty or longer than %u bytes", unixPath.c_str(), (unsigned)sizeof(((SOCKADDR_UN*)nullptr)->sun_path) - 1);
+         return nullptr;
+     }
+ 
+@@ -59,8 +75,8 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+         return nullptr;
+     }
+ 
+-    // Create an IPv4 TCP server where other clients can connect to
+-    SOCKET listenNativeSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
++    // Create an IPv4 TCP server where other clients can connect to (WOW-BG3: or a local stream socket on a file)
++    SOCKET listenNativeSocket = isUnix ? ::socket(AF_UNIX, SOCK_STREAM, 0) : ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+     if (listenNativeSocket == INVALID_SOCKET)
+     {
+         sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "::socket(listen, ...) Error: %u", ::WSAGetLastError());
+@@ -74,6 +90,22 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+         return nullptr;
+     }
+ 
++    if (isUnix)
++    {
++        // A socket file stays behind when a server is killed, and bind refuses a path that exists.
++        ::DeleteFileA(unixPath.c_str());
++        SOCKADDR_UN unixAddress{};
++        unixAddress.sun_family = AF_UNIX;
++        std::memcpy(unixAddress.sun_path, unixPath.c_str(), unixPath.size() + 1);
++        if (::bind(listenNativeSocket, (struct sockaddr*)(&unixAddress), sizeof(unixAddress)) != 0)
++        {
++            sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "::bind(%s) Error: %s", unixPath.c_str(), SystemErrorToString(::WSAGetLastError()).c_str());
++            ::closesocket(listenNativeSocket);
++            return nullptr;
++        }
++    }
++    else
++    {
+     sockaddr_in m_serverAddress{};
+     m_serverAddress.sin_family = AF_INET;
+     IO::Networking::Internal::inet_pton(maybeBindIp.value(), &(m_serverAddress.sin_addr));
+@@ -83,6 +115,7 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+         sLog.Out(LOG_NETWORK, LOG_LVL_ERROR, "::bind(...) Error: %s", SystemErrorToString(::WSAGetLastError()).c_str());
+         return nullptr;
+     }
++    }
+ 
+     int const acceptBacklogCount = 50; // the number of connection requests that are queued in the kernel until this process calls "accept"
+     if (::listen(listenNativeSocket, acceptBacklogCount) != 0)
+@@ -92,6 +125,7 @@ std::unique_ptr<IO::Networking::AsyncSocketAcceptor> IO::Networking::AsyncSocket
+     }
+ 
+     auto server = std::unique_ptr<AsyncSocketAcceptor>(new AsyncSocketAcceptor(ctx, listenNativeSocket));
++    server->m_unixPath = unixPath;
+     return server;
+ }
+ 
+@@ -113,7 +147,10 @@ void IO::Networking::AsyncSocketAcceptor::AutoAcceptSocketsUntilClose(std::funct
+ 
+ void IO::Networking::AsyncSocketAcceptor::AcceptOne(std::function<void(nonstd::expected<IO::Networking::SocketDescriptor, IO::NetworkError>)> const& afterAccept)
+ {
+-    SOCKET nativePeerSocket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); // <-- will be filled when callback is called
++    bool const isUnix = !m_unixPath.empty();
++    // AcceptEx wants each address slot at least 16 bytes longer than the family's address.
++    int const addrSlot = (isUnix ? (int)sizeof(SOCKADDR_UN) : (int)sizeof(sockaddr_in)) + 16;
++    SOCKET nativePeerSocket = isUnix ? ::socket(AF_UNIX, SOCK_STREAM, 0) : ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP); // <-- will be filled when callback is called
+     if (nativePeerSocket == INVALID_SOCKET)
+     {
+         afterAccept(nonstd::make_unexpected(IO::NetworkError(NetworkError::ErrorType::InternalError, ::WSAGetLastError())));
+@@ -121,8 +158,8 @@ void IO::Networking::AsyncSocketAcceptor::AcceptOne(std::function<void(nonstd::e
+     }
+ 
+     // AcceptEx stores the data in an internal Windows format. It can be read with `::GetAcceptExSockaddrs()`.
+-    std::shared_ptr<uint8_t> addrBuffer = std::shared_ptr<uint8_t>(new uint8_t[((sizeof(sockaddr_in) + 16) * 2)], MaNGOS::Memory::array_deleter<uint8_t>());
+-    m_currentAcceptTask.InitNew([nativePeerSocket, this, addrBuffer, afterAccept](DWORD errorCode)
++    std::shared_ptr<uint8_t> addrBuffer = std::shared_ptr<uint8_t>(new uint8_t[addrSlot * 2], MaNGOS::Memory::array_deleter<uint8_t>());
++    m_currentAcceptTask.InitNew([nativePeerSocket, this, addrBuffer, afterAccept, isUnix](DWORD errorCode)
+     {
+         auto localAfterAccept = std::move(afterAccept);
+         auto localAddrBuffer = std::move(addrBuffer);
+@@ -132,6 +169,12 @@ void IO::Networking::AsyncSocketAcceptor::AcceptOne(std::function<void(nonstd::e
+         this->m_currentAcceptTask.Reset(); // IMPORTANT: after we reset, the captured variables are no longer valid
+         // ===== No captured variables after this point =====
+ 
++        if (!errorCode && isUnix)
++        { // A peer on a local socket file is a process on this machine: 127.0.0.1 to everything that looks at the address.
++            localAfterAccept(IO::Networking::SocketDescriptor(localNativePeerSocket, { IpAddress::TryParseFromString("127.0.0.1").value(), 0 }));
++            return;
++        }
++
+         if (!errorCode)
+         { // No error, everything is fine
+             SOCKADDR_IN* localAddr = nullptr;
+@@ -166,7 +209,7 @@ void IO::Networking::AsyncSocketAcceptor::AcceptOne(std::function<void(nonstd::e
+     bool booleanOkay = ::AcceptEx(m_acceptorNativeSocket, nativePeerSocket,
+         addrBuffer.get(),
+         0,
+-        sizeof (sockaddr_in) + 16, sizeof (sockaddr_in) + 16,
++        addrSlot, addrSlot,
+         &bytesWritten, &m_currentAcceptTask
+     );
+     if (!booleanOkay)

@@ -1,0 +1,54 @@
+{
+ "name": "preview-destination",
+ "title": "The destination figure of a move",
+ "tiers": [
+  1,
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "far",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "arm",
+   "spell": "Target_Grease",
+   "cursor": "far"
+  },
+  "settle_s": 3
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "effects"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "an armed spell aimed past its range: BG3 shows where the hero would walk to cast it (the destination figure)"
+}

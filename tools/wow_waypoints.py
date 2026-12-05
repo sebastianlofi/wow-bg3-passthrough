@@ -14,8 +14,8 @@ The rules, one place:
                 therefore shows once. `/wowbg3 faction` does not change it: it forces reactions and leaves
                 the server's team alone (vmangos 0009).
   From where    Anywhere, as BG3's waypoints: no flight master needed, and any known point on either
-                continent (a far one by the same server teleport as `tp`). Never in a BG3 fight, on a WoW
-                flight, or dead in WoW.
+                continent (a far one by the same server teleport as `tp`). Never on a WoW flight or dead in
+                WoW. In a BG3 fight the fight ends for the party as after a flee, then it travels.
   Cost          Free, as BG3's waypoints; WoW's flight prices are not charged.
   BG3's panel   The discovered points in BG3's own waypoint panel (panel(), Waypoints.lua); a click is `waypoint go`.
   The move      The party goes as for `tp`: wow-bg3/world-move.json (wowbg3cmd.py tele, World.move in

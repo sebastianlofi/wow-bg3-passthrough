@@ -1,0 +1,66 @@
+{
+ "name": "fight-party",
+ "title": "A whole fight, a party of four at WoW level 30, every party turn played as a player's clicks",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "arathi 55.6 44.2",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero",
+   "follower1",
+   "follower2",
+   "follower3"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "fight-party",
+   "target": "Highland Strider",
+   "why_target": "a hostile WoW level 30-31 mob, the party's WoW level (five of them 67-85 m from the spot)",
+   "limit_s": 600,
+   "why_kind": "no AI on the party's side: BG3's AI (MakeNPC) takes members off its player list, the mod counts them out of the party and their WoW characters log out for the whole fight (fight-full). Each member's turn: the hero's Fire Bolt from where it stands, the others' main-hand weapon attack, then End Turn"
+  },
+  "settle_s": 3,
+  "why_place": "Arathi Highlands, west of the Dabyrie farm: WoW level 30-32 mobs (the world database's densest level 29-32 spawns on the Alliance side, open daylight ground). The Dabyries are friendly to an Alliance character; the hostile ones here are Highland Striders (30-31) and Plains Creepers (32)",
+  "wow_level": 30
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "effects"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "standins": {
+    "min": 1
+   }
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "A whole fight west of the Dabyrie farm (Highland Striders): the hero's opening Fire Bolt, the camera's pan to the fight, every party turn played as a player would (Gale's Fire Bolt; Shadowheart, Astarion and Lae'zel walk up and strike) and the WoW level 30 mobs' turns, all four WoW characters under the party the whole fight, the end of the fight and the camera's return",
+ "timeout_s": 1500
+}

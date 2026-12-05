@@ -89,8 +89,9 @@ class Columns:
     def tile(self, i, j):
         import wow_stand
         if (i, j) not in self.tiles:
-            p = Path(self.mmaps) / ('%03d%02d%02d.mmtile' % (self.map_id, i, j))
-            self.tiles[(i, j)] = wow_stand.read_tile(p) if p.exists() else None
+            import wow_arena
+            p = wow_arena.tile_file(self.mmaps, self.map_id, i, j)
+            self.tiles[(i, j)] = wow_stand.read_tile(p) if p is not None else None
         return self.tiles[(i, j)]
 
     def __call__(self, x, y):

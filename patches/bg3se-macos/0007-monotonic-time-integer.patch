@@ -1,0 +1,15 @@
+diff --git a/src/lua/lua_timer.c b/src/lua/lua_timer.c
+index 80a1b4f..62b0b37 100644
+--- a/src/lua/lua_timer.c
++++ b/src/lua/lua_timer.c
+@@ -194,7 +194,9 @@ static int lua_timer_is_paused(lua_State *L) {
+ static int lua_timer_monotonic_time(lua_State *L) {
+     double ms = timer_get_monotonic_ms();
+ 
+-    lua_pushnumber(L, ms);
++    // WOW-BG3 patch: whole milliseconds as a Lua integer, as Windows BG3SE (int64_t) and bg3le
++    // return it; a float broke string.format("%d", ...) in mods.
++    lua_pushinteger(L, (lua_Integer)ms);
+     return 1;
+ }
+ 

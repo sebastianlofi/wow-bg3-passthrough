@@ -30,8 +30,10 @@
 #include "../capture/wowbg3_capture.c"
 
 #include <dlfcn.h>
+#ifndef _WIN32
 #include <elf.h>
 #include <link.h>
+#endif
 #include <stdatomic.h>
 
 #include "bg3le_plugin.h"
@@ -203,6 +205,13 @@ static void name_slots(VkDevice dev) {
 // A symbol of the Vulkan loader itself, from its own dynamic symbol table. dlsym (and the loader's own
 // vkGetInstanceProcAddr) hand back bg3le's interposed export for the names bg3le forwards, and through
 // vkCreateInstance's bg3se's overlay would take our instance for the game's.
+#ifdef _WIN32
+// Windows: the loader is vulkan-1.dll and its export table is its own; nothing can stand in front of a name there.
+static void* loader_sym(const char* name) {
+    HMODULE m = GetModuleHandleW(L"vulkan-1.dll");
+    return m ? (void*)GetProcAddress(m, name) : NULL;
+}
+#else
 static void* g_lsym_name_obj;
 static int lsym_cb(struct dl_phdr_info* info, size_t size, void* data) {
     (void)size;
@@ -233,6 +242,7 @@ static void* loader_sym(const char* name) {
     dl_iterate_phdr(lsym_cb, want);
     return g_lsym_name_obj;
 }
+#endif
 
 static int own_instance(void) {
     if (!g_loader_gipa) return 0;
@@ -810,14 +820,50 @@ static void* patch_copies(void* arg) {
     }
     return NULL;
 }
+// ---------------------------------------------------------------- the process's own memory, by the system
+// This process's private, writable memory that is no file's (BG3's heaps), a region at a time.
+#ifdef _WIN32
+typedef struct { uintptr_t at; } OsMaps;
+static int os_maps_open(OsMaps* m) { m->at = 0x10000; return 1; }
+static int os_maps_next(OsMaps* m, uintptr_t* a, uintptr_t* b) {
+    MEMORY_BASIC_INFORMATION i;
+    while (VirtualQuery((void*)m->at, &i, sizeof i) == sizeof i) {
+        const uintptr_t base = (uintptr_t)i.BaseAddress;
+        m->at = base + i.RegionSize;
+        if (i.State != MEM_COMMIT || i.Type != MEM_PRIVATE || i.Protect != PAGE_READWRITE) continue;
+        *a = base; *b = base + i.RegionSize;
+        return 1;
+    }
+    return 0;
+}
+static void os_maps_close(OsMaps* m) { (void)m; }
+#else
+typedef struct { FILE* f; } OsMaps;
+static int os_maps_open(OsMaps* m) { m->f = fopen("/proc/self/maps", "r"); return m->f != NULL; }
+static int os_maps_next(OsMaps* m, uintptr_t* a, uintptr_t* b) {
+    char line[1024];
+    while (fgets(line, sizeof line, m->f)) {
+        unsigned long la, lb;
+        char perms[8] = {0}, path[512] = {0};
+        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %511[^\n]", &la, &lb, perms, path) < 3) continue;
+        const char* pp = path;
+        while (*pp == ' ') pp++;
+        if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p' || *pp) continue;  // anonymous rw only
+        *a = la; *b = lb;
+        return 1;
+    }
+    return 0;
+}
+static void os_maps_close(OsMaps* m) { fclose(m->f); }
+#endif
+
 static int patch_pass(int* found_copies, double* ms, int full) {
     int kb = name_index("vkCmdBeginRenderPass");
     if (kb < 0 || !g_named[kb].n) return 0;
     void* want = g_named[kb].orig;
     void** main_at = g_slot_present + g_named[kb].at[0];
-    FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
-    char line[1024];
+    OsMaps maps;
+    if (!os_maps_open(&maps)) return 0;
     static uint64_t buf[1 << 16];
     int hits = 0, copies = 0, patched = 0;
     uint64_t t0 = now_ns();
@@ -827,14 +873,10 @@ static int patch_pass(int* found_copies, double* ms, int full) {
         if (kind == 1) cmd[ncmd++] = i;
         else if (kind == 2 && nextra < 8) extra[nextra++] = i;
     }
-    if (ncmd < 5) return 0;
-    while (fgets(line, sizeof line, f)) {
-        unsigned long a, b;
-        char perms[8] = {0}, path[512] = {0};
-        if (sscanf(line, "%lx-%lx %7s %*s %*s %*s %511[^\n]", &a, &b, perms, path) < 3) continue;
-        const char* pp = path;
-        while (*pp == ' ') pp++;
-        if (perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p' || *pp || b - a > (16ul << 30)) continue;  // anonymous rw only
+    if (ncmd < 5) { os_maps_close(&maps); return 0; }
+    uintptr_t a, b;
+    while (os_maps_next(&maps, &a, &b)) {
+        if (b - a > ((uintptr_t)16 << 30)) continue;
         // BG3's engine heap lives in arenas of about 1 GB (the copies made in a level are there): a full
         // pass reads everything, the others only the regions that held copies before.
         int seen_here = 0;
@@ -876,7 +918,7 @@ static int patch_pass(int* found_copies, double* ms, int full) {
         }
         if (copies > copies_before && !seen_here && g_ncpreg < 32) { g_cpreg[g_ncpreg][0] = a; g_cpreg[g_ncpreg][1] = b; g_ncpreg++; }
     }
-    fclose(f);
+    os_maps_close(&maps);
     (void)hits;
     *found_copies = copies;
     *ms = (now_ns() - t0) / 1e6;
@@ -1048,7 +1090,6 @@ static VKAPI_ATTR void VKAPI_CALL hk_destroy_device(VkDevice device, const VkAll
 }
 
 // ---------------------------------------------------------------- init
-#define MAXR 4096
 
 // `WOW_BG3_RENDER_TABLE=first`: the old rule, hook only when exactly one slot holds bg3le's Present.
 static int table_switch_first(void) {
@@ -1107,56 +1148,82 @@ static void grade_candidate(Cand* c) {
 
 // Every slot of BG3's private anonymous memory holding bg3le's Present forwarder, graded. Candidates
 // already known keep their place (and their `tried`), so a later scan only appends.
-static int scan_candidates(void) {
-    static struct { uintptr_t a, b; } R[MAXR];
-    int nr = 0;
-    FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
-    char line[1024];
-    while (fgets(line, sizeof line, f) && nr < MAXR) {
-        unsigned long a, b;
-        char perms[8] = {0}, path[512] = {0};
-        int got = sscanf(line, "%lx-%lx %7s %*s %*s %*s %511[^\n]", &a, &b, perms, path);
-        if (got < 3 || perms[0] != 'r' || perms[1] != 'w' || perms[3] != 'p') continue;
-        const char* p = path;
-        while (*p == ' ') ++p;
-        if (*p || b - a > (256ul << 20)) continue;  // anonymous only, no huge arenas
-        R[nr].a = a; R[nr].b = b; nr++;
-    }
-    fclose(f);
+//
+// BG3's table can sit in a region of any size. On Linux it lies in a small heap mapping; on Windows BG3's own
+// allocator keeps the device object in one of its arenas (1.66 GB in one start, its table at +0xbd0), which a
+// rule of "no region over 256 MB" never read: the scan found only a stray copy of a few pointers, hooked it, and
+// BG3 never presented through it. The regions up to 256 MB are read first (that is where the table has been on
+// Linux, and it is the cheaper half); the bigger ones too when that found no untried candidate in BG3's own layout
+// (vkCreateImageView 51 slots before Present). Only regions over 16 GB are left out, as in `patch_pass`.
+#define SCAN_SMALL ((uintptr_t)256 << 20)
+#define SCAN_MAX ((uintptr_t)16 << 30)
+// One pass over the regions of one size class (up to 256 MB, or bigger); the regions are read from the system at
+// each pass, so no list of them can run short.
+static void scan_regions(int big, int* nregions, size_t* scanned, int* hits, int* huge) {
     static uint64_t buf[1 << 16];
-    int before = g_ncands, hits = 0;
-    uint64_t t0 = now_ns();
-    size_t scanned = 0;
-    for (int i = 0; i < nr; i++) {
-        for (uintptr_t base = R[i].a; base < R[i].b; base += sizeof buf) {
-            size_t len = R[i].b - base < sizeof buf ? R[i].b - base : sizeof buf;
+    OsMaps maps;
+    if (!os_maps_open(&maps)) return;
+    uintptr_t a, b;
+    while (os_maps_next(&maps, &a, &b)) {
+        if (b - a > SCAN_MAX) { *huge += big; continue; }
+        if ((b - a > SCAN_SMALL) != big) continue;
+        (*nregions)++;
+        for (uintptr_t base = a; base < b; base += sizeof buf) {
+            size_t len = b - base < sizeof buf ? b - base : sizeof buf;
             struct iovec lo = {buf, len}, re = {(void*)base, len};
             ssize_t got = process_vm_readv(getpid(), &lo, 1, &re, 1, 0);
             if (got <= 0) break;
-            scanned += (size_t)got;
+            *scanned += (size_t)got;
             for (size_t k = 0; k < (size_t)got / 8; k++) {
                 if (buf[k] != (uint64_t)(uintptr_t)g_fwd_present) continue;
-                hits++;
+                (*hits)++;
                 void** slot = (void**)(base + 8 * k);
                 int known = 0;
                 for (int c = 0; c < g_ncands; c++) known |= g_cands[c].slot == slot;
                 if (known || g_ncands >= MAXC) continue;
                 g_cands[g_ncands].slot = slot;
-                g_cands[g_ncands].a = R[i].a;
-                g_cands[g_ncands].b = R[i].b;
+                g_cands[g_ncands].a = a;
+                g_cands[g_ncands].b = b;
                 grade_candidate(&g_cands[g_ncands]);
                 g_ncands++;
             }
         }
     }
-    rlog("scanned %zu MB in %.1f ms: %d slot(s) hold bg3le's Present (%d new candidate(s), %d in all)",
-         scanned >> 20, (now_ns() - t0) / 1e6, hits, g_ncands - before, g_ncands);
+    os_maps_close(&maps);
+}
+
+static int own_layout_untried(void) {
+    for (int c = 0; c < g_ncands; c++)
+        if (!g_cands[c].tried && g_cands[c].civ && g_cands[c].civ_at == -51) return 1;
+    return 0;
+}
+
+static int scan_candidates(void) {
+    int before = g_ncands, nsmall = 0, nbig = 0, hits = 0, big_hits = 0, huge = 0;
+    size_t scanned = 0, big_scanned = 0;
+    uint64_t t0 = now_ns();
+    scan_regions(0, &nsmall, &scanned, &hits, &huge);
+    double ms_small = (now_ns() - t0) / 1e6;
+    int small_cands = g_ncands - before;
+    if (own_layout_untried()) {
+        rlog("scanned %zu MB in %.1f ms (%d region(s) up to 256 MB): %d slot(s) hold bg3le's Present (%d new candidate(s),"
+             " %d in all); an untried one is in BG3's own layout, the bigger regions are not read",
+             scanned >> 20, ms_small, nsmall, hits, small_cands, g_ncands);
+    } else {
+        uint64_t t1 = now_ns();
+        scan_regions(1, &nbig, &big_scanned, &big_hits, &huge);
+        rlog("scanned %zu MB in %.1f ms (%d region(s) up to 256 MB): %d slot(s) hold bg3le's Present, %d new candidate(s);"
+             " none untried in BG3's own layout, so the bigger regions too: %zu MB in %.1f ms (%d region(s)), %d slot(s),"
+             " %d new candidate(s); %d in all%s",
+             scanned >> 20, ms_small, nsmall, hits, small_cands, big_scanned >> 20, (now_ns() - t1) / 1e6, nbig, big_hits,
+             g_ncands - before - small_cands, g_ncands, huge ? "; regions over 16 GB not read" : "");
+    }
     for (int c = before; c < g_ncands; c++)
-        rlog("  candidate %d at %p: vkCreateImageView %s, %d of %d names in the window", c + 1,
-             (void*)g_cands[c].slot,
+        rlog("  candidate %d at %p (in a %zu MB region): vkCreateImageView %s, %d of %d names in the window", c + 1,
+             (void*)g_cands[c].slot, (size_t)((g_cands[c].b - g_cands[c].a) >> 20),
              g_cands[c].civ ? (g_cands[c].civ_at == -51 ? "-51 (BG3's own layout)" : "in the window") : "NOT in the window",
              g_cands[c].named, NV);
+    if (g_ncands >= MAXC) rlog("  candidates full (%d): later slots are not kept", MAXC);
     return g_ncands > 0;
 }
 
@@ -1200,6 +1267,9 @@ static int hook_candidate(int c) {
     __atomic_store_n(g_slot_present, (void*)hk_present, __ATOMIC_SEQ_CST);
     rlog("table slot %p (candidate %d of %d, %d names): Present and CreateImageView (%+d) hooked; the rest at the next present after an image view",
          (void*)g_slot_present, c + 1, g_ncands, k->named, k->civ_at);
+    if (k->civ_at != -51)
+        rlog("  candidate %d is not in BG3's own layout (its table keeps vkCreateImageView 51 slots before Present): a guess"
+             " that a present through it has to confirm", c + 1);
     return 1;
 }
 
@@ -1235,8 +1305,14 @@ static void* watch_table(void* arg) {
             continue;
         }
         if (now - t0 > budget) {
-            rlog("no present through any of the %d candidate table(s) in %.0f s; BG3's own picture is not composited",
-                 g_ncands, budget);
+            int own = 0;
+            for (int c = 0; c < g_ncands; c++) own += g_cands[c].civ && g_cands[c].civ_at == -51;
+            rlog("no present through any of the %d candidate table(s) in %.0f s (%d in BG3's own layout); BG3's own picture is"
+                 " not composited. %s", g_ncands, budget, own,
+                 own ? "BG3 presented through none of them: it calls through another table (a slot of it holds something"
+                       " other than bg3le's Present forwarder)"
+                     : "BG3's table was not among them: it is in memory the scan does not read, or its Present slot does not"
+                       " hold bg3le's forwarder (BG3 asked someone else for vkQueuePresentKHR)");
             return NULL;
         }
         pthread_mutex_lock(&g_setup);
@@ -1267,40 +1343,62 @@ static void* watch_table(void* arg) {
     }
 }
 
+// ---------------------------------------------------------------- what the start asks of the system
+#ifdef _WIN32
+#define OS_VULKAN_LOADER "vulkan-1.dll"
+// There is no capture layer on Windows: the plugin is the only way in.
+static void os_capture_layer(int* layer, int* draws) { *layer = 0; *draws = 0; }
+// Whether this process is BG3 itself (its Vulkan program, bg3.exe); `exe` gets the program's path.
+static int os_exe_is_bg3(char* exe, size_t cap) {
+    wchar_t w[512];
+    if (!GetModuleFileNameW(NULL, w, 512) || !WideCharToMultiByte(CP_UTF8, 0, w, -1, exe, (int)cap, NULL, NULL)) return 0;
+    const size_t n = strlen(exe);
+    return n >= 8 && !_stricmp(exe + n - 8, "\\bg3.exe");
+}
+#else
+#define OS_VULKAN_LOADER "libvulkan.so.1"
+// The capture layer in this process (loaded by path: no soname), and whether it draws.
+static void os_capture_layer(int* layer, int* layer_draws) {
+    FILE* mf = fopen("/proc/self/maps", "r");
+    char ml[1024];
+    while (mf && !*layer && fgets(ml, sizeof ml, mf)) {
+        char* p = strchr(ml, '/');
+        if (!p || !strstr(p, "libwowbg3_capture.so")) continue;
+        *layer = 1;
+        p[strcspn(p, "\n")] = 0;
+        void* h = dlopen(p, RTLD_LAZY | RTLD_NOLOAD);
+        int (*passive)(void) = h ? (int (*)(void))dlsym(h, "wowbg3_layer_passive") : NULL;
+        *layer_draws = !passive || !passive();  // an older layer always draws
+    }
+    if (mf) fclose(mf);
+}
+// Whether this process is BG3 itself; `exe` gets the program's path.
+static int os_exe_is_bg3(char* exe, size_t cap) {
+    ssize_t el = readlink("/proc/self/exe", exe, cap - 1);
+    return el > 0 && !strcmp(exe + (el >= 4 ? el - 4 : 0), "/bg3");
+}
+#endif
+
 int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* self) {
     H = host; S = self;
     host->describe(self, "wowbg3-render", RENDER_VERSION);
     (void)out_dir();  // reads the paths (WOWBG3_CAPTURE_DIR and the rest), creates the capture folder
     char sw = render_switch();
-    int layer = 0, layer_draws = 0;  // the capture layer in this process (loaded by path: no soname)
-    {
-        FILE* mf = fopen("/proc/self/maps", "r");
-        char ml[1024];
-        while (mf && !layer && fgets(ml, sizeof ml, mf)) {
-            char* p = strchr(ml, '/');
-            if (!p || !strstr(p, "libwowbg3_capture.so")) continue;
-            layer = 1;
-            p[strcspn(p, "\n")] = 0;
-            void* h = dlopen(p, RTLD_LAZY | RTLD_NOLOAD);
-            int (*passive)(void) = h ? (int (*)(void))dlsym(h, "wowbg3_layer_passive") : NULL;
-            layer_draws = !passive || !passive();  // an older layer always draws
-        }
-        if (mf) fclose(mf);
-    }
+    int layer = 0, layer_draws = 0;  // the capture layer in this process
+    os_capture_layer(&layer, &layer_draws);
     if (sw == 'L' || sw == '0' || (!sw && layer) || layer_draws) {
         host->log(self, "render: staying out (switch %c, capture layer %s)", sw ? sw : '-',
                   layer ? (layer_draws ? "loaded and drawing" : "loaded, passive") : "not loaded");
         return 0;
     }
     char exe[512] = {0};
-    ssize_t el = readlink("/proc/self/exe", exe, sizeof exe - 1);
-    if (el <= 0 || strcmp(exe + (el >= 4 ? el - 4 : 0), "/bg3")) {  // bg3le also loads into BG3's crash reporter
+    if (!os_exe_is_bg3(exe, sizeof exe)) {  // bg3le also loads into BG3's crash reporter
         host->log(self, "render: not BG3 (%s); staying out", exe);
         return 0;
     }
     rlog("wowbg3-render %s: drawing from the plugin (switch %c, capture layer %s)", RENDER_VERSION, sw ? sw : '-',
          layer ? "loaded, passive" : "not loaded");
-    g_loader = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    g_loader = dlopen(OS_VULKAN_LOADER, RTLD_LAZY | RTLD_NOLOAD);
     g_fwd_present = dlsym(RTLD_DEFAULT, "vkQueuePresentKHR");
     g_fwd_civ = dlsym(RTLD_DEFAULT, "vkCreateImageView");
     g_bg3le_gdpa = (PFN_vkGetDeviceProcAddr)dlsym(RTLD_DEFAULT, "vkGetDeviceProcAddr");

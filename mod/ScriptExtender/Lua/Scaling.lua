@@ -153,7 +153,7 @@ function M.Fixed()
     return {Cap = Progression.CURVE and Progression.CURVE.Cap or 16, Difficulty = M.Difficulty()}
 end
 -- What BG3's templates carry that a stand-in is made without. Undead Fortitude (BG3's zombies: at 0 HP a saving
--- throw puts them back to 1) is off for now, by the maintainer's word (2026-11-12): a WoW zombie dies at 0. BG3 gives
+-- throw puts them back to 1) is off for now, by the maintainer's word: a WoW zombie dies at 0. BG3 gives
 -- it as the status UNDEAD_FORTITUDE, which carries the passive (measured: RemovePassive alone leaves it; with the
 -- status removed the passive is gone a moment later and stays gone).
 M.WithoutStatuses = {"UNDEAD_FORTITUDE"}

@@ -1,18 +1,16 @@
-# Known issues in 0.1.0
+# Known issues in 0.2.0
 
-This is the first public version. What we know is missing or rough:
+What we know is missing or rough:
 
 ## Platform
 
 - Linux and the native Linux BG3 from Steam only. No Windows version yet.
 - Tested on AMD graphics (Mesa RADV 25.0 and 26.2) and on Nvidia (RTX 4070 Ti, driver 595); Intel is untested.
-- The local server uses two fixed ports on the loopback interface (3744 and 8105). Another program
-  on those ports stops the WoW side from starting.
 
 ## First start
 
-- The first New Game after installing waits about three minutes behind the loading screen while
-  the server data and the first movement maps are built from your WoW files.
+- The first New Game after installing builds the server's maps and the first movement map from your WoW files:
+  under twenty seconds, most of it during character creation.
 - WoW item icons, the item table and the quest cursors are made in the background of that first session, a
   minute or two in; until then a WoW item shows its BG3 base's icon. No restart is needed.
 
@@ -21,7 +19,7 @@ This is the first public version. What we know is missing or rough:
   in a BG3 you start although you never turned it off. In such a BG3 the mod does nothing: New Game is BG3's
   own, and a WOW-BG3 save asks in BG3's Mod Verification box; tick WoW-BG3 Passthrough there and it loads as
   usual. To have it on for a New Game, enable it in BG3's Mod Manager and start BG3 again.
-  When the mod is on, the Script Extender's line under BG3's main menu names it: "(bg3le, WoW-BG3 0.1.0 build ...),
+  When the mod is on, the Script Extender's line under BG3's main menu names it: "(bg3le, WoW-BG3 0.2.0 build ...),
   built on <the release's build time>"; when it reads "WoW-BG3 build" with no version, the mod is off.
 
 ## Picture
@@ -165,11 +163,8 @@ This is the first public version. What we know is missing or rough:
 
 ## Download size
 
-- The zip is about 235 MB, most of it the WoW engine, Python and the Script Extender. The server's world
-  database is not in it: the first start downloads it (about 48 MB) and needs the internet that once.
-- The first time WOW-BG3 runs, BG3 stays on its loading screen for about two minutes before the main
-  menu: it reads the mobs' abilities once a start, and waits while they are made from the database the
-  first start downloads (bg3le patch 0008, at most 20 minutes).
+- The zip is about 200 MB, most of it the WoW engine, Python, the Script Extender and the WoW server's world
+  database (vmangos' own, 40 MB, ready made: no download at the first start).
 
 ## Licences
 

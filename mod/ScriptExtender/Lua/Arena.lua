@@ -53,6 +53,17 @@ local function now()
     return ok and type(ms) == "number" and ms / 1000.0 or os.clock()
 end
 
+-- Where the controller keeps the object its GetFov hands on to (the probes' "inner object"): the plugin's setting
+-- "cam_inner_at" (Windows 0x310); a plugin without it: Linux's 0x300.
+local camInnerAt
+function M.InnerAt()
+    if camInnerAt == nil then
+        local ok, r = pcall(Ext.Plugins.Get, "wowbg3", "cam_inner_at")
+        camInnerAt = ok and type(r) == "number" and math.floor(r) or 0x300
+    end
+    return camInnerAt
+end
+
 -- The active camera controller's address (the Camera component's Controller pointer).
 function M.ControllerAddress()
     local e = M.ActiveCameraEntity()
@@ -337,11 +348,14 @@ function M.Start(runId)
         Ext.IO.SaveFile(resultName, Ext.Json.Stringify({RunId = runId, Sequence = sequence, Side = side,
             OK = ok, Value = ok and value or tostring(value)}))
     end
-    local function installCamera(inner)
+    -- The camera state carries its time limit from the moment the hook is in: Lead, Camera and Follow
+    -- install it and then make more plugin calls, and one that failed after the install left a camera
+    -- without Until, so the tick's time-limit check threw on every tick (and no later command was read).
+    local function installCamera(inner, seconds)
         local controller = M.ControllerAddress()
-        if inner then controller = assert(Ext._Internal.Peek(controller + 0x300, 8), "No inner controller") end
+        if inner then controller = assert(Ext._Internal.Peek(controller + M.InnerAt(), 8), "No inner controller") end
         local out = N.Must(N.Op.CamInstall, N.Pieces(controller))
-        camera = {At = now(), Controller = string.format("%x", controller), Address = controller, Inner = inner == true,
+        camera = {At = now(), Until = now() + seconds, Controller = string.format("%x", controller), Address = controller, Inner = inner == true,
             OwnFov = out.F[1], Source = 0, Refused = {}}
     end
     -- Leading follows the camera BG3 renders (WoW's camera mimics BG3's action
@@ -429,9 +443,13 @@ function M.Start(runId)
             local ok, err = pcall(followRenderCamera)
             if not ok and ticks % 300 == 0 then Ext.Log.Print("WOW-BG3 arena client: lead source: " .. tostring(err)) end
         end
-        if ticks % 15 ~= 0 or not Ext.Require("Session.lua").Live() then return end
+        -- Read every tick: on a 15-tick poll each of a Start's seven commands waited up to half a second on each
+        -- side before it began (the ground of a load took 5 s to place; the plugin's own work is under 0.1 s).
+        -- An unchanged file is not parsed again.
+        if not Ext.Require("Session.lua").Live() then return end
         local raw = Ext.IO.LoadFile("wow-bg3/arena-command.json")
-        if not raw or #raw > 4096 then return end
+        if not raw or #raw > 4096 or raw == M.LastCommandText then return end
+        M.LastCommandText = raw
         local parsed, c = pcall(Ext.Json.Parse, raw)
         if not parsed or type(c) ~= "table" or c.RunId ~= runId then return end
         if math.type(c.Sequence) ~= "integer" or c.Sequence <= sequence or c.Sequence > 4096 then return end
@@ -470,8 +488,10 @@ function M.Start(runId)
                 -- Snapshots only; the subgrids move with Place.
                 -- Ids: exactly the subgrids in wow-bg3/pool-ids.txt (WorldMode.lua writes the ones both
                 -- sides qualify, so the server and the client move the same subgrids).
-                -- Layers (plugin 0.2.9): several out-of-bounds layers at once,
-                -- their heights in wow-bg3/pool-layers.txt (both sides write the same text).
+                -- Layers (plugin 0.2.9): several out-of-bounds layers at once, their heights in
+                -- wow-bg3/pool-layers-<side>.txt. One file per side: both sides take the same Pool command in
+                -- the same tick, and with one shared file a side's plugin could read it while the other side's
+                -- SaveFile had just emptied it ("pool-layers.txt lists no layers", 1 load in 7 on an NVIDIA PC).
                 local many = 0
                 if type(c.Layers) == "table" and #c.Layers > 0 then
                     local parts = {}
@@ -479,7 +499,7 @@ function M.Start(runId)
                         assert(type(y) == "number" and y == y, "Layers must be numbers")
                         parts[i] = string.format("%.3f", y)
                     end
-                    Ext.IO.SaveFile("wow-bg3/pool-layers.txt", table.concat(parts, " "))
+                    Ext.IO.SaveFile("wow-bg3/pool-layers-" .. side .. ".txt", table.concat(parts, " "))
                     many = 1
                 end
                 local out = N.Must(N.Op.Pool, tonumber(c.Layer) or -15.262, math.tointeger(c.Count) or 6, c.Ids and 1 or 0, many)
@@ -512,7 +532,8 @@ function M.Start(runId)
                 if not client then return {Side = "server", Lead = "client only"} end
                 -- BG3 owns the camera; benilla follows (plugin writes link/bg3cam.bin). Needs the
                 -- camera hooked and a basis (Follow sets both; Basis below without following).
-                if not camera then installCamera(false) end
+                local seconds = tonumber(c.Seconds) or MAX_SECONDS
+                if not camera then installCamera(false, seconds) end
                 local w, b = c.Wow, c.Bg3
                 if type(w) == "table" and type(b) == "table" then
                     N.Must(N.Op.Basis, w[1], w[2], w[3], b[1], b[2], b[3])
@@ -520,7 +541,7 @@ function M.Start(runId)
                 end
                 local out = N.Must(N.Op.Lead, c.On == false and 0 or 1)
                 camera.Source = 0  -- the plugin leads from the game camera again (LeadSource)
-                camera.Until = now() + (tonumber(c.Seconds) or MAX_SECONDS)
+                camera.Until = now() + seconds
                 camera.Lead = c.On ~= false
                 return {Lead = camera.Lead, Frames = out.R[1]}
             end
@@ -546,13 +567,13 @@ function M.Start(runId)
                     end
                     return {Address = string.format("%x", object), Vtable = string.format("%x", vmt), Slots = slots, Words = words}
                 end
-                local inner = Ext._Internal.Peek(controller + 0x300, 8)
+                local inner = Ext._Internal.Peek(controller + M.InnerAt(), 8)
                 return {Wrapper = dump(controller, 24, 0xd0), Inner = inner and inner ~= 0 and dump(inner, 32, 0x100) or nil}
             end
             if c.Action == "CountOn" then
                 if not client then return {Side = "server", Count = "client only"} end
                 local object = M.ControllerAddress()
-                if c.Inner then object = assert(Ext._Internal.Peek(object + 0x300, 8), "No inner object") end
+                if c.Inner then object = assert(Ext._Internal.Peek(object + M.InnerAt(), 8), "No inner object") end
                 local slots = math.tointeger(c.Slots) or 19
                 local a, b, d = N.Pieces(object)
                 N.Must(N.Op.CountOn, a, b, d, slots)
@@ -587,7 +608,7 @@ function M.Start(runId)
                     local dx, dy, dz = q[1] - p[1], q[2] - p[2], q[3] - p[3]
                     assert(math.sqrt(dx * dx + dy * dy + dz * dz) <= 60, "Camera points too far from the disposable character")
                 end
-                if not camera then installCamera(c.Inner) end
+                if not camera then installCamera(c.Inner, seconds) end
                 local current = currentView()
                 local hp = host.Transform.Transform.Translate
                 local view, convention = M.LookAt(current, eye, target, {hp[1], hp[2], hp[3]})
@@ -614,7 +635,7 @@ function M.Start(runId)
                 assert(type(w) == "table" and #w == 3 and type(b) == "table" and #b == 3, "Wow and Bg3 points required")
                 local dx, dz = b[1] - p[1], b[3] - p[3]
                 assert(math.sqrt(dx * dx + dz * dz) <= 60, "Bridge origin too far from the disposable character")
-                if not camera then installCamera(false) end
+                if not camera then installCamera(false, seconds) end
                 N.Must(N.Op.Basis, w[1], w[2], w[3], b[1], b[2], b[3])
                 N.Must(N.Op.Follow, tonumber(c.Yaw) or 0, 1, c.Fov and 1 or 0, c.Mirror and 1 or 0)
                 camera.Until = now() + seconds

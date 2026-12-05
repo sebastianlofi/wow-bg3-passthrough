@@ -1,0 +1,103 @@
+WOW-BG3 benilla patch 0150: tavtex.txt's files under a folder with spaces (on top of 0001-0148; independent of 0149).
+
+The hero's and party's copies in WoW were drawn untextured on every system: benilla splits a tavtex.txt line at
+whitespace, and tavtex.py wrote each baked map as an absolute path inside the mod's data folder, which sits under
+"Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data". The flags column then held a piece of a path, the line did not
+parse and was dropped: "maps for plan N on 0 meshes (... no G-buffer maps baked yet), M hidden" and "N meshes had no
+maps after 12 s: drawn untextured" while tavtex.log said "every mesh has its G-buffer maps" (a Mac run: 175 of 209
+meshes; a Linux run: 56 of 62). tavtex.py now writes a file column with '%', ':' and any whitespace as the %XX of its UTF-8 bytes (tex_col)
+and benilla decodes the albedo, normal and surface columns and the extra: and detail: tokens (tex_path). A column
+without '%' reads as before. A Windows drive's ':' is escaped too, so its column is no longer taken for a
+key:value token.
+
+diff --git a/crates/benilla-app/src/wowbg3_tav.rs b/crates/benilla-app/src/wowbg3_tav.rs
+--- a/crates/benilla-app/src/wowbg3_tav.rs
++++ b/crates/benilla-app/src/wowbg3_tav.rs
+@@ -1608,6 +1608,7 @@
+ /// of `-` (or flag 2) hides the mesh (BG3's VFX parts). Patch 0037: `key:value` tokens after the five columns
+ /// (others, such as 0036's `cut:`, are read elsewhere): `model:` BG3's shading model, `extra:` the extra map,
+ /// `detail:<file>,<tiling>` the skin's detail normal map, `profile:` its diffusion profile (12 numbers).
++/// Patch 0150: a file is written with `%XX` for the bytes the line's own syntax uses ([`tex_path`]).
+ #[derive(Clone, Debug, PartialEq)]
+ pub(crate) struct TexLine {
+     pub(crate) key: u64,
+@@ -1619,6 +1620,34 @@
+     pub(crate) extra: Option<String>,
+     pub(crate) detail: Option<(String, f32)>,
+     pub(crate) profile: Option<[f32; 12]>,
++}
++
++/// Patch 0150: a file column of `tavtex.txt` as `tavtex.py` writes it (`tex_col`): `%XX` (two hex digits) for a byte
++/// the line's own syntax uses (`%`, whitespace, `:`), anything else as it is. The mod's data folder is under
++/// "Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data" on every system, and a path written as it was split into
++/// several columns: the flags column did not parse, the line was dropped, and no mesh got its maps (the log's
++/// "maps for plan N on 0 meshes" and "N meshes had no maps after 12 s: drawn untextured"). A Windows drive's ':' is
++/// escaped the same way, so such a column is no longer taken for a `key:value` token.
++pub(crate) fn tex_path(s: &str) -> String {
++    if !s.contains('%') {
++        return s.to_string();
++    }
++    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
++    let b = s.as_bytes();
++    let mut out = Vec::with_capacity(b.len());
++    let mut i = 0;
++    while i < b.len() {
++        if b[i] == b'%' && i + 2 < b.len() {
++            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
++                out.push(h << 4 | l);
++                i += 3;
++                continue;
++            }
++        }
++        out.push(b[i]);
++        i += 1;
++    }
++    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+ }
+ 
+ pub(crate) fn parse_tex_line(line: &str) -> Option<TexLine> {
+@@ -1626,11 +1655,11 @@
+     if f.len() < 3 {
+         return None;
+     }
+-    let file = |i: usize| f.get(i).filter(|s| **s != "-" && !s.contains(':')).map(|s| s.to_string());
++    let file = |i: usize| f.get(i).filter(|s| **s != "-" && !s.contains(':')).map(|s| tex_path(s));
+     let token = |name: &str| f.iter().skip(3).find_map(|t| t.strip_prefix(name).and_then(|v| v.strip_prefix(':')));
+     let detail = token("detail").and_then(|v| {
+         let (file, tiling) = v.rsplit_once(',')?;
+-        Some((file.to_string(), tiling.parse::<f32>().ok().filter(|t| t.is_finite() && *t > 0.0)?))
++        Some((tex_path(file), tiling.parse::<f32>().ok().filter(|t| t.is_finite() && *t > 0.0)?))
+     });
+     let profile = token("profile").and_then(|v| {
+         let n: Vec<f32> = v.split(',').filter_map(|x| x.parse::<f32>().ok()).collect();
+@@ -1643,7 +1672,7 @@
+         normal: file(3),
+         surface: file(4),
+         model: token("model").and_then(|v| v.parse::<f32>().ok()),
+-        extra: token("extra").filter(|v| *v != "-").map(str::to_string),
++        extra: token("extra").filter(|v| *v != "-").map(tex_path),
+         detail,
+         profile,
+     })
+@@ -3134,6 +3163,21 @@
+         assert_eq!(tav_lanes(&parse_tex_line("42 /c/d.tvt 0").unwrap(), true, 0, (false, false, false, false))[0].x, -1.0);
+         assert_eq!(tav_lanes(&l, false, 0, (true, true, true, true))[0].x, -1.0);
+         assert_eq!(parse_tex_line("44 /c/f.tvt 0 - - model:0").unwrap().normal, None);
++        // Patch 0150: files under a folder with spaces (the data folder's "Larian Studios/Baldur's Gate 3") and a
++        // Windows drive, as tavtex.py's tex_col writes them.
++        let l = parse_tex_line(
++            "45 /d/Larian%20Studios/Baldur's%20Gate%203/c/g.tvt 16 C%3A\\x%20y\\g-n.tvt - cut:3 extra:/d/a%20b/g-x.tvt \
++             detail:/d/a%20b/g-d.tvt,40",
++        )
++        .expect("parses");
++        assert_eq!((l.albedo.as_deref(), l.flags), (Some("/d/Larian Studios/Baldur's Gate 3/c/g.tvt"), 16));
++        assert_eq!((l.normal.as_deref(), l.surface.as_deref()), (Some("C:\\x y\\g-n.tvt"), None));
++        assert_eq!(l.extra.as_deref(), Some("/d/a b/g-x.tvt"));
++        assert_eq!(l.detail, Some(("/d/a b/g-d.tvt".to_string(), 40.0)));
++        assert_eq!(tex_path("/c/50%25%3Ax%09y.tvt"), "/c/50%:x\ty.tvt");
++        assert_eq!(tex_path("/c/100%.tvt"), "/c/100%.tvt"); // not an escape: kept
++        assert_eq!(tex_path("/c/caf%C3%A9.tvt"), "/c/caf\u{e9}.tvt");
++        assert_eq!(tex_path("/c/no%C2%A0break.tvt"), "/c/no\u{a0}break.tvt");
+         // A linear 2x1 map.
+         let mut b = b"TVT1".to_vec();
+         for v in [2u32, 1, TVT_LINEAR] {

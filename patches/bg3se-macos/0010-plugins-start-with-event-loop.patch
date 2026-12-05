@@ -1,0 +1,57 @@
+diff --git a/src/injector/main.c b/src/injector/main.c
+index a72cba1..ef3beb0 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -3924,8 +3924,8 @@ static uint64_t fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args
+     uint64_t orig_ret = 0;
+     event_call_count++;
+ 
+-    // Native plugins start on the first engine tick this extender sees (the engine and its allocator are
+-    // up). bg3le starts them with the game's event loop; the macOS equivalent is not hooked yet.
++    // Native plugins start with the game's event loop (-[BG3Application sendEvent:], src/input/input_hooks.m),
++    // as bg3le does; this is the fallback when the input hook is not installed.
+     plugins_load();
+ 
+     // Poll for console commands and run tick systems
+diff --git a/src/input/input_hooks.m b/src/input/input_hooks.m
+index 7d0d7df..58871d7 100644
+--- a/src/input/input_hooks.m
++++ b/src/input/input_hooks.m
+@@ -20,6 +20,7 @@
+ #include "../lua/lua_events.h"
+ #include "../imgui/imgui_metal_backend.h"
+ #include "../lua/lua_runtime.h"
++#include "../plugins/plugin_host.h"
+ 
+ // ============================================================================
+ // Static State
+@@ -312,6 +313,9 @@ static bool check_hotkeys(uint16_t keyCode, uint32_t modifiers) {
+ 
+ // The game's application class: sendEvent: hands every event to the tap handler, then to the game.
+ static void hooked_send_event(id self, SEL _cmd, NSEvent *event) {
++    // Native plugins start with the game's event loop, as bg3le starts them in its SDL_PollEvent hook:
++    // Mac BG3's loop hands its events to this method from the main menu on (WOW-BG3 patch 0010).
++    plugins_load();
+     CGEventRef cg = event ? [event CGEvent] : NULL;
+     if (cg) {
+         event_tap_callback(NULL, CGEventGetType(cg), cg, NULL);
+diff --git a/src/plugins/plugin_host.cpp b/src/plugins/plugin_host.cpp
+index 247ef57..3acdb81 100644
+--- a/src/plugins/plugin_host.cpp
++++ b/src/plugins/plugin_host.cpp
+@@ -436,10 +436,12 @@ int l_set(lua_State* L) {
+ extern "C" void plugins_set_client_hooks(int bits) { g_client_hooks.store(bits); }
+ 
+ extern "C" void plugins_load(void) {
+-    static bool done = false;
+-    if (done) return;
+-    done = true;
++    // Called from the game's event loop (main thread) and its first Osiris event (a game thread): once.
++    static std::atomic<bool> done{false};
++    if (done.load(std::memory_order_acquire)) return;
+     std::lock_guard<std::mutex> loading(g_load_mutex);
++    if (done.load(std::memory_order_relaxed)) return;
++    done.store(true, std::memory_order_release);
+     for (std::string const& file : plugin_files()) load_one(file);
+     g_frames_ready.store(true, std::memory_order_release);
+     plog(LOG_LEVEL_INFO, "plugins: %zu loaded (folder %s, mods %s)", g_plugins.size(), plugins_dir().c_str(), mods_dir().c_str());

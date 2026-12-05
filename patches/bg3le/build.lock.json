@@ -8,7 +8,7 @@
   "llvm_commit": "392dfff97d29b59d77e5cac6d4b6ef2585fe7117",
   "max_glibc": "2.29",
   "upstream_library_sha256": "6dab1ae91720d63826dbe494a6168d80f41500766812b13d24cbf5c90dbea895",
-  "library_sha256": "3c61128c78dc2662725770480567d15870f241b2c3e4c70c1ab59855f73a6817",
+  "library_sha256": "7515e7c4b3ae58e1915aad880837ffae747258367703d69b141b1b9686a55820",
   "library_build": "a full build by build.sh, every object (libc++, abseil, protobuf, bg3le) through repro-cc.sh: -ffile-prefix-map for the source and build folders, SOURCE_DATE_EPOCH = the bg3le commit time",
   "runtime_patches": [
     {
@@ -297,9 +297,43 @@
           "after_sha256": "4ab7c22c1ed8f9a9f7effbb43cfe926294abf894ca2dc9d832843ca670814210"
         }
       ]
+    },
+    {
+      "file": "patches/0017-boot-overrides-before-the-module-load.patch",
+      "sha256": "2a6ca69303cd4f20d85629747035ef334ebc373a8a2b73660a9592788eb0e3ac",
+      "purpose": "boot-path-overrides.txt also read as it is on the game's first SDL_PollEvent, once the plugins are in: BG3 loads its icon atlases in the same batch of jobs as its stats, so 0006's read at RPGStats::Load can come after WOW-BG3's atlas (through BG3's own boot load) was read",
+      "targets": [
+        {
+          "path": "src/sdl_forward.cpp",
+          "before_sha256": "30f664a0fdfb070500935d90fa985d38aff346a1a10fa40c5cf0ba84ef899648",
+          "after_sha256": "229ebcf82750e88d2df54b26eb2f26c1c4cff32b9f8ea3438e33c67e117dc356"
+        },
+        {
+          "path": "src/vendor/path_override.cpp",
+          "before_sha256": "a9630cabbe202a92ad3e59d005a99e1b64340cfea4e6a36a2d1fb10e59c4839b",
+          "after_sha256": "9769f41eb18823cf60a63c94dce686733fe2eeaecea7c0764baab54965d1e940"
+        }
+      ]
+    },
+    {
+      "file": "patches/0018-lua-strings-compare-by-bytes.patch",
+      "sha256": "60bf346b65027f3252b3a2600430517efd6ea292afcf42f0eeb93b871d68ff11",
+      "purpose": "Lua's string order (<, <=, table.sort) by bytes, not by strcoll: the game calls setlocale(LC_ALL, \"\") at start, so the order followed the player's locale (Steam's LC_ALL=en_US.UTF-8 on the Mac) and on macOS each compare cost about 700 times a byte compare; each state's build logs that it compares by bytes and the process's collation",
+      "targets": [
+        {
+          "path": "external/lua/lvm.c",
+          "before_sha256": "52130071cf8e1e2c3a2b7d92322f925e4b48f749ab6c3043728bf3e4de920a57",
+          "after_sha256": "f5b3a596d3c24f1ce9b21fa56fdbecf970cacf42d352b7f8fe41a3622b2af64b"
+        },
+        {
+          "path": "src/lua_host.cpp",
+          "before_sha256": "452f4b8abda78ae4f17f6981e29baf28ad9b63fe44584ec01921fdbf18b2bb81",
+          "after_sha256": "d45c4d47e9991a5d172b067c885e861f354320a8e1388eac1d4d8d1a0dbd56d3"
+        }
+      ]
     }
   ],
-  "previous_library_sha256": "6580673baef3cc96704571efadf61745f4195ad0515617bae840fb0f3167c545",
+  "previous_library_sha256": "b7215e7f5c14b8c3bbfe26fc5df03195eea29c25c28255423c01e2172d3bb700",
   "retired_patches": [
     {
       "file": "patches/0003-wow-arena-hooks.patch",

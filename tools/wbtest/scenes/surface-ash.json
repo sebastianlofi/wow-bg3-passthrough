@@ -1,0 +1,59 @@
+{
+ "name": "surface-ash",
+ "title": "Ash: what the fire leaves",
+ "tiers": [
+  1,
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "cast-seq",
+   "spells": [
+    "Target_Grease",
+    "Projectile_FireBolt"
+   ],
+   "wait_s": 30
+  },
+  "settle_s": 3
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "surf",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "surfaces"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "surf",
+   "compose"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Ash: what the fire leaves"
+}

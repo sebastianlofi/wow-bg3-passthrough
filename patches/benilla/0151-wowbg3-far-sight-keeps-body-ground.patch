@@ -1,0 +1,156 @@
+diff --git a/crates/benilla-app/src/player/world_focus.rs b/crates/benilla-app/src/player/world_focus.rs
+index f30de58e..f6328b64 100644
+--- a/crates/benilla-app/src/player/world_focus.rs
++++ b/crates/benilla-app/src/player/world_focus.rs
+@@ -105,8 +105,12 @@ pub(super) fn publish_view_focus(
+         Some(p) if p.active => {
+             let wow = benilla_assets::coords::bevy_to_wow(p.pos);
+             let paced = !p.settling && !p.world_stale;
+-            if p.detached || flying || view_out {
++            if p.detached || flying {
+                 ViewFocus::detached(wow, paced)
++            } else if view_out {
++                // WOW-BG3 (patch 0151): unlike free flight and a cinematic, Far Sight leaves the body
++                // simulated (world mode's body follow walks it), so its ground stays resident too.
++                ViewFocus::far_sight(wow, paced)
+             } else {
+                 ViewFocus::body(wow, paced)
+             }
+diff --git a/crates/benilla-world/src/terrain_stream.rs b/crates/benilla-world/src/terrain_stream.rs
+index 80f2b6dd..4a8cd00f 100644
+--- a/crates/benilla-world/src/terrain_stream.rs
++++ b/crates/benilla-world/src/terrain_stream.rs
+@@ -83,8 +83,15 @@ pub struct TerrainStreamer {
+     settled: bool,
+     /// The off-grid focus tile last warned about, so the warning fires once per tile.
+     off_grid_reported: Option<(i32, i32)>,
++    /// WOW-BG3 (patch 0151): the chunk of the body's own window ([`ViewFocus::far_sight`]) last
++    /// frame, so a body that moved un-skips an unchanged eye.
++    body_chunk: Option<(i32, i32)>,
+ }
+ 
++/// WOW-BG3 (patch 0151): the view distance of the body's own window beside a Far Sight eye: the
++/// floor, so the window sits on the reference's 8-chunk outer floor (266 yd, one to four tiles).
++const BODY_FARCLIP: f32 = 0.0;
++
+ /// The map-global WMO's placement id: a WMO-only map has no ADT uniqueIds to collide with, and
+ /// this is the file's own dead `uniqueId` (the reference overwrites it from a counter, `0xc9a320`).
+ const GLOBAL_WMO_UID: u32 = u32::MAX;
+@@ -235,6 +242,9 @@ pub struct ViewFocus {
+     /// The focus is settled, so spawning is paced; false through entry, a teleport and a world
+     /// swap, while the loading cover or the settle hold absorbs the burst.
+     pub(crate) paced: bool,
++    /// WOW-BG3 (patch 0151): the eye is detached but the body is still simulated (Far Sight), so
++    /// the body's own ground stays resident beside the eye's ([`Self::far_sight`]).
++    keep_body: bool,
+ }
+ 
+ impl ViewFocus {
+@@ -250,6 +260,7 @@ impl ViewFocus {
+             attached: true,
+             entry: None,
+             paced,
++            keep_body: false,
+         }
+     }
+ 
+@@ -267,6 +278,24 @@ impl ViewFocus {
+         }
+     }
+ 
++    /// WOW-BG3 (patch 0151): the eye detached onto another character (Far Sight) while the body
++    /// keeps its place and is still simulated: the stream follows the camera, as [`Self::detached`],
++    /// and also keeps the ground round the body ([`BODY_FARCLIP`]). Without it the body's tiles
++    /// unloaded once the eye was far off, and gravity took the body through where they had been
++    /// (world mode's move while a companion was controlled: BG3's camera went home for the move,
++    /// WoW's body fell under Northshire and vmangos' undermap check teleported it back).
++    pub fn far_sight(wow: [f32; 3], paced: bool) -> Self {
++        Self {
++            keep_body: true,
++            ..Self::detached(wow, paced)
++        }
++    }
++
++    /// WOW-BG3 (patch 0151): the body whose ground stays resident beside a detached eye's.
++    pub(crate) fn kept_body(&self) -> Option<[f32; 3]> {
++        self.body.filter(|_| self.keep_body && !self.attached)
++    }
++
+     /// No avatar yet: stream the picked character's map and position, not the parked camera's.
+     pub fn entry(map: u32, wow: [f32; 3]) -> Self {
+         Self {
+@@ -556,7 +585,12 @@ fn stream_terrain(
+     let center = focus.resolve(camera.single().ok().map(|c| c.translation));
+     let window = StreamWindow::at(view.farclip, center[0], center[1]);
+     let (cx, cy) = window.focus_tile();
+-    let same_window = state.focus == (cx, cy) && state.reach == Some((window.inner, window.outer));
++    // WOW-BG3 (patch 0151): a Far Sight eye keeps the body's own ground too.
++    let body_window = focus.kept_body().map(|b| StreamWindow::at(BODY_FARCLIP, b[0], b[1]));
++    let body_chunk = body_window.map(|w| w.focus);
++    let same_window = state.focus == (cx, cy)
++        && state.reach == Some((window.inner, window.outer))
++        && state.body_chunk == body_chunk;
+     // Skip an unchanged frame only in a paced, complete, presentable world, since the tail it
+     // bypasses releases a load; even then the undrawn count stays fresh, so a rebake un-skips it.
+     if same_window
+@@ -574,6 +608,7 @@ fn stream_terrain(
+         return;
+     }
+     state.focus = (cx, cy);
++    state.body_chunk = body_chunk;
+     if state.reach != Some((window.inner, window.outer)) {
+         state.reach = Some((window.inner, window.outer));
+         info!(
+@@ -588,6 +623,13 @@ fn stream_terrain(
+     // Every tile the outer window touches on the 64×64 grid, less those the WDT's `MAIN` bit 0
+     // says do not exist, as the reference tests (`0x69863c`).
+     let mut desired = window.wanted_tiles();
++    if let Some(b) = body_window {
++        for t in b.wanted_tiles() {
++            if !desired.contains(&t) {
++                desired.push(t);
++            }
++        }
++    }
+     if let Some(w) = wdt_index {
+         desired.retain(|&(tx, ty)| w.has_tile(tx as u32, ty as u32));
+     }
+@@ -625,7 +667,7 @@ fn stream_terrain(
+             .tiles
+             .keys()
+             .copied()
+-            .filter(|&tile| !window.keeps(tile))
++            .filter(|&tile| !window.keeps(tile) && !body_window.is_some_and(|b| b.keeps(tile)))
+             .collect()
+     };
+     let stale_empty = stale.is_empty();
+@@ -1300,6 +1342,29 @@ mod focus_tests {
+             [SPAWN_XY.0, SPAWN_XY.1, 0.0]
+         );
+     }
++
++    /// WOW-BG3 (patch 0151): a Far Sight eye streams round the camera as free flight does, and the
++    /// body's own ground stays wanted and kept however far the eye went; free flight and a body
++    /// with the eye on it keep no second window.
++    #[test]
++    fn far_sight_keeps_the_body_s_ground() {
++        // The New Game spot in Northshire, and BG3's camera gone home for a move (WoW 450 -50).
++        let body = [-8950.2, -132.7, 83.5];
++        let eye = Some(wow_to_bevy([450.0, -50.0, -1083.0]));
++        let far = ViewFocus::far_sight(body, true);
++        assert!((far.resolve(eye)[0] - 450.0).abs() < 0.01, "the stream still follows the eye");
++        assert_eq!(far.kept_body(), Some(body));
++        assert_eq!(ViewFocus::detached(body, true).kept_body(), None);
++        assert_eq!(ViewFocus::body(body, true).kept_body(), None);
++        let eye_window = StreamWindow::at(350.0, 450.0, -50.0);
++        let body_window = StreamWindow::at(BODY_FARCLIP, body[0], body[1]);
++        let (tx, ty) = benilla_formats::world_to_tile(body[0], body[1]);
++        let tile = (tx as i32, ty as i32);
++        assert!(!eye_window.keeps(tile), "the eye's window alone drops the body's tile");
++        assert!(body_window.wanted_tiles().contains(&tile) && body_window.keeps(tile));
++        // At the floor: one to four tiles round the body, never a whole view.
++        assert!((1..=4).contains(&body_window.wanted_tiles().len()));
++    }
+ }
+ 
+ #[cfg(test)]

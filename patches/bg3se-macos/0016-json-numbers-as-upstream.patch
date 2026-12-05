@@ -1,0 +1,117 @@
+diff --git a/src/lua/lua_json.c b/src/lua/lua_json.c
+index 42d45d5..ba5c0fd 100644
+--- a/src/lua/lua_json.c
++++ b/src/lua/lua_json.c
+@@ -10,6 +10,9 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <errno.h>
++#include <math.h>
++#include <stdbool.h>
+ 
+ // ============================================================================
+ // Internal Helpers
+@@ -68,6 +71,22 @@ static const char *json_parse_number(lua_State *L, const char *json) {
+         while (*json >= '0' && *json <= '9') json++;
+     }
+ 
++    // WOW-BG3 patch 0016: a literal without fraction or exponent is an integer, as upstream BG3SE's
++    // parser gives it (Lua 5.4: math.type "integer"); mods test it (math.type(c.Sequence) == "integer").
++    // One too large for 64 bits stays a float.
++    bool integral = true;
++    for (const char *p = start; p < json; p++) {
++        if (*p == '.' || *p == 'e' || *p == 'E') { integral = false; break; }
++    }
++    if (integral && json > start) {
++        errno = 0;
++        char *iend;
++        long long value = strtoll(start, &iend, 10);
++        if (errno == 0 && iend == json) {
++            lua_pushinteger(L, (lua_Integer)value);
++            return json;
++        }
++    }
+     char *endptr;
+     double num = strtod(start, &endptr);
+     lua_pushnumber(L, num);
+@@ -377,8 +396,25 @@ static void json_sb_value(lua_State *L, int index, JsonBuf *jb, int depth) {
+             break;
+         }
+         case LUA_TNUMBER: {
++            // WOW-BG3 patch 0016: every digit of the value. "%g" kept six (1794382991 was written
++            // 1.79438e+09). An integer in full; a float in the fewest digits that read back equal;
++            // NaN and infinity, which JSON has no spelling for, as null.
+             char buf[64];
+-            snprintf(buf, sizeof(buf), "%g", lua_tonumber(L, index));
++            if (lua_isinteger(L, index)) {
++                snprintf(buf, sizeof(buf), "%lld", (long long)lua_tointeger(L, index));
++            } else {
++                double num = lua_tonumber(L, index);
++                if (isnan(num) || isinf(num)) {
++                    snprintf(buf, sizeof(buf), "null");
++                } else {
++                    for (int digits = 15; digits <= 17; digits++) {
++                        snprintf(buf, sizeof(buf), "%.*g", digits, num);
++                        if (strtod(buf, NULL) == num) break;
++                    }
++                    // A float stays a float when read back.
++                    if (!strpbrk(buf, ".eE")) strncat(buf, ".0", sizeof(buf) - strlen(buf) - 1);
++                }
++            }
+             jb_addstring(jb, buf);
+             break;
+         }
+diff --git a/tests/tier0/test_json_proxies.c b/tests/tier0/test_json_proxies.c
+index f6fb4a4..332877c 100644
+--- a/tests/tier0/test_json_proxies.c
++++ b/tests/tier0/test_json_proxies.c
+@@ -127,6 +127,39 @@ TEST(json_stringify_plain_table_golden) {
+     lua_close(L);
+ }
+ 
++/* WOW-BG3 patch 0016: numbers as upstream BG3SE writes and reads them. An integer in
++ * full, a float in the fewest digits that read back equal and still a float, NaN and
++ * infinity as null ("%g" kept six digits: 1794382991 was written 1.79438e+09). */
++TEST(json_stringify_numbers_keep_every_digit) {
++    lua_State *L = luaL_newstate();
++    ASSERT_NOT_NULL(L);
++    luaL_openlibs(L);
++
++    char json[512];
++    stringify_chunk(L, "return {1794382991, -9007199254740993, 2.0, 0.1, 1.350000023841858, 0/0, 1/0}",
++                    json, sizeof(json));
++    ASSERT_STR_EQ(json, "[1794382991,-9007199254740993,2.0,0.1,1.350000023841858,null,null]");
++    lua_close(L);
++}
++
++/* A literal without fraction or exponent parses as a Lua integer (mods test
++ * math.type(c.Sequence) == "integer"); one with either, or too large for 64 bits, a float. */
++TEST(json_parse_integer_literals_are_integers) {
++    lua_State *L = luaL_newstate();
++    ASSERT_NOT_NULL(L);
++    luaL_openlibs(L);
++
++    ASSERT_NOT_NULL(json_parse_value(L, "[1, -7, 1794382991, 1.0, 1e3, 2.5, 99999999999999999999]"));
++    lua_setglobal(L, "v");
++    ASSERT_EQ(luaL_dostring(L,
++        "local t = {}\n"
++        "for i = 1, #v do t[i] = math.type(v[i]) end\n"
++        "local got = table.concat(t, ' ')\n"
++        "assert(got == 'integer integer integer float float float float', got)\n"
++        "assert(v[3] == 1794382991 and v[2] == -7)\n"), LUA_OK);
++    lua_close(L);
++}
++
+ /* A self-referential table terminates with a null back-edge. */
+ TEST(json_stringify_linear_cycle_is_null_backedge) {
+     lua_State *L = luaL_newstate();
+@@ -471,6 +504,8 @@ void register_json_proxy_tests(void) {
+     RUN_TEST(json_stringify_pairs_proxy_has_fields);
+     RUN_TEST(json_stringify_proxy_nested_in_table);
+     RUN_TEST(json_stringify_plain_table_golden);
++    RUN_TEST(json_stringify_numbers_keep_every_digit);
++    RUN_TEST(json_parse_integer_literals_are_integers);
+     RUN_TEST(json_stringify_linear_cycle_is_null_backedge);
+     RUN_TEST(json_stringify_branching_cycle_terminates);
+     RUN_TEST(json_stringify_shared_reference_is_not_a_cycle);

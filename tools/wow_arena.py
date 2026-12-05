@@ -416,48 +416,125 @@ class Surfaces:
                 out.append((z, self.tilt[k]))
         return out
 
+def busy_toucher():
+    """A callable that keeps <data>/run/tiles.busy fresh (at most once a second): wowbg3-coord.py reports Busy while it
+    is, so a held loading screen waits for the movement map past its timeout. None without a data folder."""
+    data = os.environ.get('WOWBG3_DATA')
+    if not data:
+        return None
+    mark = Path(data) / 'run' / 'tiles.busy'
+    last = [0.0]
+
+    def touch():
+        if time.time() - last[0] >= 1.0:
+            last[0] = time.time()
+            try:
+                mark.parent.mkdir(parents=True, exist_ok=True)
+                mark.touch()
+            except OSError:
+                pass
+    return touch
+
+
 def ensure_mmtiles(mmaps, maps, map_id, wx, wy, reach, busy=True):
-    """The movement tiles the square needs. The release's portable server
+    """Movement map ground over WoW (wx, wy) +- reach: the whole tiles there, built if missing (ensure_whole_tiles).
+    With WOWBG3_TILE_PARTS=1 and needed now (`busy`): each tile's whole tile or its part round the rectangle
+    (tile_parts.py); returns [(tx, ty)] of the tiles that are still parts (the caller that lives on starts their whole
+    build: tile_parts.Whole). Ahead of need (busy False, wow_waypoints.py prewarm): whole tiles always."""
+    import tile_parts   # beside this file
+    if not busy or not tile_parts.PARTS:
+        ensure_whole_tiles(mmaps, maps, map_id, wx, wy, reach, busy=busy)
+        return []
+    return tile_parts.ensure_parts(mmaps, map_id, (wx - reach, wx + reach, wy - reach, wy + reach),
+                                   lambda tx, ty: (Path(maps) / f'{map_id:03}{tx:02}{ty:02}.map').exists() or bare(maps, map_id),
+                                   on_wait=busy_toucher())
+
+
+def tile_file(mmaps, map_id, tx, ty):
+    """The file holding tile tx, ty's movement map polygons: the whole tile, else its part (tile_parts.py), else None."""
+    import tile_parts   # beside this file
+    return tile_parts.Tiles(mmaps).path(map_id, tx, ty)
+
+
+def ensure_whole_tiles(mmaps, maps, map_id, wx, wy, reach, busy=True):
+    """The movement tiles the square needs, whole. The release's portable server
     makes maps and vmaps at its first start but no movement maps (data/mmaps stays empty), and a tile
     is walkable here only on a movement map polygon: without them every tile was blocked, BG3 found no
     valid position in world mode's ground and refused every CreateAt (no stand-ins, no fights). With a
     portable server (WOW_BG3_SERVER) each missing tile the square reaches is built once with its
-    `wowbg3-server.sh mmtile` (MoveMapGenerator --tile, 6 to 10 s each, in parallel) and kept in the
+    `wowbg3-server.sh mmtile` (MoveMapGenerator --tile, in parallel; with vmangos patch 0036 a few seconds each,
+    a WMO-heavy tile such as Northshire's 75 to 85 s before it) and kept in the
     server's data; the running server loads it too. The Docker test server has every tile. `busy` False for
     work ahead of need (wow_waypoints.py prewarm), which must not stretch a held loading screen."""
     server = os.environ.get('WOW_BG3_SERVER')
-    script = Path(server) / 'wowbg3-server.sh' if server else None
+    script = (Path(server) / ('wowbg3_server.py' if os.name == 'nt' else 'wowbg3-server.sh')) if server else None
     if script is None or not script.is_file():
         return
     want = {(int(32 - x / GRID), int(32 - y / GRID)) for x in (wx - reach, wx + reach) for y in (wy - reach, wy + reach)}
-    jobs = []
+    jobs, theirs, marks = [], [], []
     for tx, ty in sorted(want):
         name = f'{map_id:03}{tx:02}{ty:02}'
         if (Path(mmaps) / f'{name}.mmtile').exists() or (Path(mmaps) / f'{name}.none').exists():
             continue
         if not (Path(maps) / f'{name}.map').exists() and not bare(maps, map_id):
             continue   # no ADT there: nothing to walk on (a map of buildings only has none anywhere)
+        # One builder a tile: a new game's first place is started ahead by lifecycle.py the moment the hero's race
+        # is known, and the bridge asks for the same tile seconds later. Whoever makes NAME.building builds it;
+        # the other waits for it below. A mark older than 3 minutes is a dead builder's.
+        mark_file = Path(mmaps) / f'{name}.building'
+        try:
+            if mark_file.exists() and time.time() - mark_file.stat().st_mtime > 180:
+                mark_file.unlink()
+            os.close(os.open(mark_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            theirs.append((name, mark_file))
+            continue
+        except OSError:
+            mark_file = None   # no mark could be made: built as before
+        if mark_file is not None:
+            marks.append(mark_file)
         # wowbg3-server.sh mmtile MAP X Y writes MAP Y X: its X is our ty, its Y our tx.
-        jobs.append((name, subprocess.Popen(['bash', str(script), 'mmtile', str(map_id), str(ty), str(tx)],
+        import wowserver   # beside this file
+        jobs.append((name, subprocess.Popen(wowserver.server_command(server, 'mmtile', map_id, ty, tx),
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)))
     # <data>/run/tiles.busy stays fresh while they build: wowbg3-coord.py reports Busy, so a held loading
     # screen waits for them past its timeout (nothing is built ahead of the square that needs it).
     data = os.environ.get('WOWBG3_DATA')
     mark = Path(data) / 'run' / 'tiles.busy' if busy and data and jobs else None
-    while mark is not None and any(p.poll() is None for _, p in jobs):
-        try:
-            mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.touch()
-        except OSError:
-            pass
-        time.sleep(2.0)
+    # Looked at ten times a second (the mark touched once a second): a look every 2 s added a second on average to
+    # the first visit of a place, under its loading screen or its move's cover.
+    touched = 0.0
+    mark = mark or (Path(data) / 'run' / 'tiles.busy' if busy and data and theirs else None)
+
+    def building():
+        return any(p.poll() is None for _, p in jobs) or any(
+            m.exists() and time.time() - m.stat().st_mtime <= 180 for _, m in theirs)
+    while mark is not None and building():
+        if time.time() - touched >= 1.0:
+            touched = time.time()
+            try:
+                mark.parent.mkdir(parents=True, exist_ok=True)
+                mark.touch()
+            except OSError:
+                pass
+        time.sleep(0.1)
+    import tile_parts   # beside this file
     for name, p in jobs:
         p.wait()
-        if not (Path(mmaps) / f'{name}.mmtile').exists():
+        if (Path(mmaps) / f'{name}.mmtile').exists():
+            tile_parts.Tiles(mmaps).tidy(name)   # a part built earlier is not needed any more (the server swapped it)
+        elif not (Path(mmaps) / f'{name}.part.mmtile').exists():
             try:
                 (Path(mmaps) / f'{name}.none').touch()   # the generator made nothing: do not try again
             except OSError:
                 pass
+    for m in marks:
+        try:
+            m.unlink()
+        except OSError:
+            pass
+    while building():   # without a busy mark to keep fresh: just the other builder's tiles
+        time.sleep(0.1)
 
 
 def main():
@@ -517,12 +594,17 @@ def main():
 
     gx, gy = int(32 - wx / GRID), int(32 - wy / GRID)
     ensure_mmtiles(a.mmaps, a.maps, a.map, wx, wy, half / YD + 3)
-    polys = []
+    polys, partial = [], []
     for tx in range(gx - 1, gx + 2):
         for ty in range(gy - 1, gy + 2):
-            f = Path(a.mmaps) / f'{a.map:03}{tx:02}{ty:02}.mmtile'
-            if f.exists():
+            f = tile_file(a.mmaps, a.map, tx, ty)
+            if f is not None:
                 polys.extend(detour_polys(f))
+            if f is None or f.name.endswith('.part.mmtile'):
+                import tile_parts   # beside this file
+                if tile_parts.window(tx, ty, wx - half / YD - 3, wx + half / YD + 3, wy - half / YD - 3, wy + half / YD + 3) \
+                        and tile_parts.Tiles(a.mmaps).partial(a.map, tx, ty):
+                    partial.append([tx, ty])   # cut from a part: the bridge cuts this square again from the whole tile
     reach = half / YD + 3
     near = [pts for pts in polys
             if min(q[0] for q in pts) < wx + reach and max(q[0] for q in pts) > wx - reach
@@ -1054,6 +1136,7 @@ def main():
     blocked = sum(1 for r in range(n) for c in range(n) if not walk[r][c])
     meta = {'wow_centre': [wx, wy, wz], 'bg3_centre': [bx, by, bz], 'size_m': n * TILE, 'tiles_per_side': n,
             'tile_m': TILE, 'min_corner_bg3': [bx - half, bz - half], 'blocked_tiles': blocked,
+            'partial_tiles': partial,   # movement tiles read as parts (tile_parts.py): [tx, ty]
             'island_tiles_blocked': islands, 'triangles': len(tris), 'wall_quads': walls,'detour_polys_near': len(near),
             'terrain_triangles': terrain_tris, 'wall_triangles': wall_tris, 'model_triangles': len(model),
             'model_m2_triangles': sum(1 for s in sizes if s < 0), 'model_triangles_dropped': model_dropped,

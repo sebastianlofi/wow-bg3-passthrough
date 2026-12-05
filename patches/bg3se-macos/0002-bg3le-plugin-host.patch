@@ -1,0 +1,704 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6e89a39..4bb609f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -197,6 +197,7 @@ include_directories(
+     ${CMAKE_SOURCE_DIR}/src/osiris
+     ${CMAKE_SOURCE_DIR}/src/overlay
+     ${CMAKE_SOURCE_DIR}/src/pak
++    ${CMAKE_SOURCE_DIR}/src/plugins
+     ${CMAKE_SOURCE_DIR}/src/stats
+     ${CMAKE_SOURCE_DIR}/src/resource
+     ${CMAKE_SOURCE_DIR}/src/staticdata
+@@ -225,6 +226,7 @@ add_library(bg3se SHARED
+     src/core/mach_exception.c
+     src/core/mach_exc_stubs/mach_excServer.c
+     src/lua/lua_gate.c
++    src/plugins/plugin_host.cpp
+     src/lua/lua_runtime.c
+     src/lua/lua_ext.c
+     src/lua/lua_ide_helpers.c
+diff --git a/src/injector/main.c b/src/injector/main.c
+index c876809..4fbdb29 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -5,6 +5,7 @@
+  * The constructor runs automatically when the library is loaded.
+  */
+ 
++#include "plugin_host.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <stdarg.h>
+@@ -942,6 +943,9 @@ static void register_ext_api(lua_State *L) {
+     // Ext.Memory namespace (for interactive memory probing)
+     lua_ext_register_memory(L, -1);
+ 
++    // Ext.Plugins (native plugins on the bg3le ABI: src/plugins/plugin_host.cpp)
++    plugins_register_lua(L, -1);
++
+     // Ext.Json namespace (via lua_json module)
+     lua_json_register(L, -1);
+ 
+@@ -3848,6 +3852,10 @@ static uint64_t fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args
+     uint64_t orig_ret = 0;
+     event_call_count++;
+ 
++    // Native plugins start on the first engine tick this extender sees (the engine and its allocator are
++    // up). bg3le starts them with the game's event loop; the macOS equivalent is not hooked yet.
++    plugins_load();
++
+     // Poll for console commands and run tick systems
+     lua_State *L = lua_runtime_server()->L;
+     if (L) {
+diff --git a/src/plugins/bg3le_plugin.h b/src/plugins/bg3le_plugin.h
+new file mode 100644
+index 0000000..a48d1c7
+--- /dev/null
++++ b/src/plugins/bg3le_plugin.h
+@@ -0,0 +1,140 @@
++/* bg3le native plugin API.
++ *
++ * A plugin is a shared library in ~/.local/share/bg3le/plugins (or
++ * $BG3LE_PLUGINS_DIR). bg3le dlopen()s each one when the game's event loop
++ * starts, once the engine and its allocator are up, and calls its
++ * bg3le_plugin_init(). No LD_PRELOAD and no launch option is involved.
++ *
++ * A mod can also ship its plugins beside its archive: for Mods/<Name>.pak
++ * with a folder Mods/<Name>/ next to it, the files the archive's
++ * Mods/<Folder>/ScriptExtender/Config.json lists as "NativePlugins" (plain
++ * .so file names) load from Mods/<Name>/, after the plugins folder. They
++ * load whether or not the mod is enabled, since the mod manager can enable
++ * it later in the same session; such a plugin checks that for itself.
++ *
++ * Plugins build against this header alone: everything bg3le offers comes
++ * through the host table, so a plugin links against nothing of bg3le's.
++ */
++#ifndef BG3LE_PLUGIN_H
++#define BG3LE_PLUGIN_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define BG3LE_PLUGIN_ABI 1
++
++/* Marks bg3le_plugin_init exported when building with -fvisibility=hidden. */
++#define BG3LE_PLUGIN_EXPORT __attribute__((visibility("default")))
++
++typedef union SDL_Event SDL_Event;
++
++/* Opaque: identifies the calling plugin to the host. */
++typedef struct bg3le_plugin bg3le_plugin;
++
++typedef enum bg3le_setting_type {
++    BG3LE_SETTING_BOOL = 0,  /* value points to an int: 0 or 1 */
++    BG3LE_SETTING_INT = 1,   /* value points to an int */
++    BG3LE_SETTING_FLOAT = 2, /* value points to a float */
++} bg3le_setting_type;
++
++/* An event the game is about to receive, after bg3le's overlay has had it.
++ * Return nonzero to keep it from the game. Runs on the game's main thread. */
++typedef int (*bg3le_event_handler)(void* user, SDL_Event* event);
++
++/* Once per client frame, on the client's game thread (not the main thread),
++ * after the engine's update and the client's Lua Tick. dt is the seconds since
++ * the previous frame. */
++typedef void (*bg3le_frame_handler)(void* user, double dt);
++
++/* Asked on the client's game thread when the engine queues the client game
++ * state `to` while it is in `from` (state names as Ext.Utils.GetGameState()
++ * gives them, e.g. "SwapLevel" -> "StopLoading"), and again once a frame
++ * while that switch is held. Also asked as "PrepareRunning" -> "Running"
++ * once a frame while the client is ready to leave PrepareRunning (that switch
++ * is never queued; state_gate_can_hold says whether this build can hold it):
++ * holding it keeps the client in PrepareRunning, its loading screen up,
++ * while the server runs the level. Return nonzero to hold it: the switch, and any
++ * queued after it, wait in order until no gate holds the first one. The
++ * loading screen a switch would end stays up meanwhile. Keep it cheap. */
++typedef int (*bg3le_state_gate)(void* user, const char* from, const char* to);
++
++typedef struct bg3le_host {
++    uint32_t abi;          /* BG3LE_PLUGIN_ABI of this bg3le */
++    uint32_t size;         /* sizeof(bg3le_host): fields past it don't exist */
++    const char* version;   /* bg3le's version, e.g. "v0.1.0" */
++
++    /* Name and version shown in Ext.Plugins.List(); the file name until set. */
++    void (*describe)(bg3le_plugin* self, const char* name, const char* version);
++
++    /* A line in bg3le's log; warn also shows it on the debug console. */
++    void (*log)(bg3le_plugin* self, const char* fmt, ...)
++        __attribute__((format(printf, 2, 3)));
++    void (*warn)(bg3le_plugin* self, const char* fmt, ...)
++        __attribute__((format(printf, 2, 3)));
++
++    /* Called for every event the game is about to receive. 0 on success. */
++    int (*add_event_handler)(bg3le_plugin* self, bg3le_event_handler handler, void* user);
++
++    /* SDL's own function by name, past bg3le's hooks, or NULL. A dlopen()ed
++     * library can't reach it with dlsym(RTLD_NEXT). */
++    void* (*sdl_function)(const char* name);
++
++    /* A variable of the plugin's, readable and writable from Lua as
++     * Ext.Plugins.Get/Set(<plugin name>, id). bg3le writes *value directly,
++     * clamped to [min, max] for numbers when min < max. 0 on success. */
++    int (*add_setting)(bg3le_plugin* self, const char* id, bg3le_setting_type type,
++                       void* value, double min, double max);
++
++    /* Called once per client frame. Only from bg3le_plugin_init; 0 on success.
++     * Added after v0.3.4: check host->size covers it before calling. */
++    int (*add_frame_handler)(bg3le_plugin* self, bg3le_frame_handler handler, void* user);
++
++    /* A gate on the client's game-state switches. Only from
++     * bg3le_plugin_init; 0 on success, nonzero if the switch is not hooked
++     * in this build. Newer than add_frame_handler: check host->size. */
++    int (*add_state_gate)(bg3le_plugin* self, bg3le_state_gate gate, void* user);
++
++    /* The current game state of the client (server = 0) or the server
++     * (server = 1), as Ext.Utils.GetGameState() names it, or NULL before
++     * there is one. Any thread. */
++    const char* (*game_state)(int server);
++
++    /* 1 if a state gate can hold the client's switch `from` -> `to` in this
++     * build, else 0 (any queued switch with add_state_gate; "PrepareRunning"
++     * -> "Running" only where bg3le hooks that state). Any thread. Newer than
++     * game_state: check host->size. */
++    int (*state_gate_can_hold)(const char* from, const char* to);
++
++    /* The game's VkDevice (the first one made through bg3le's vkCreateDevice),
++     * or NULL before it exists. Any thread. Newer than state_gate_can_hold:
++     * check host->size.
++     *
++     * Early plugins: a plugin a mod lists under "EarlyNativePlugins" in its
++     * Config.json (besides "NativePlugins"), or one in the plugins folder with
++     * a file <name>.early beside it, is initialised before the game makes its
++     * Vulkan objects: on the game's first vkCreatePipelineCache or
++     * vkCreateSwapchainKHR (its device table is complete then), on that
++     * thread, before the engine's event loop. Every other plugin still starts
++     * with the event loop. */
++    void* (*vk_device)(void);
++} bg3le_host;
++
++/* Exported by every plugin. Return 0 on success. Anything else reports it as
++ * failed in Ext.Plugins.List() and drops its handlers and settings; it stays
++ * loaded, since it may already have patched code to jump into it. The host
++ * table outlives the plugin, so it may keep the pointer.
++ *
++ * Settings persist in <plugin file name>.settings.json beside it, which bg3le
++ * rewrites after a successful init and whenever Lua changes one; it can also
++ * be edited by hand with the game closed. add_setting() applies the saved
++ * value before it returns. */
++BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* self);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* BG3LE_PLUGIN_H */
+diff --git a/src/plugins/plugin_host.cpp b/src/plugins/plugin_host.cpp
+new file mode 100644
+index 0000000..247ef57
+--- /dev/null
++++ b/src/plugins/plugin_host.cpp
+@@ -0,0 +1,477 @@
++// plugin_host.cpp: native plugins on the bg3le plugin ABI (include/bg3le_plugin.h), so the same plugin
++// source builds for Linux (bg3le) and macOS (this extender). WOW-BG3 patch on bg3se-macos; ported from
++// bg3le's src/plugins.cpp (MIT, Lenon Kitchens) with WOW-BG3's patches 0003/0005 there.
++//
++// macOS differences:
++//   * plugins are .dylib files; the folder is $BG3LE_PLUGINS_DIR or
++//     ~/Library/Application Support/bg3le/plugins; mods ship theirs beside their archives in
++//     ~/Documents/Larian Studios/Baldur's Gate 3/Mods/<Name>/ (Config.json "NativePlugins").
++//   * Mac BG3 draws with Metal: vk_device is always NULL, and there are no early (Vulkan) plugins.
++//   * add_frame_handler and add_state_gate answer "not hooked in this build" (nonzero) until this
++//     extender hooks the client's game thread and its state switches (plugins_set_client_hooks);
++//     game_state(0) is NULL until then; game_state(1) is the server state this extender tracks.
++#include <dirent.h>
++#include <dlfcn.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++extern "C" {
++#include "bg3le_plugin.h"
++#include "lauxlib.h"
++#include "lua.h"
++#include "logging.h"
++#include "game_state.h"
++#include "pak_reader.h"
++#include "plugin_host.h"
++}
++
++#ifndef BG3SE_PLUGIN_HOST_VERSION
++#define BG3SE_PLUGIN_HOST_VERSION "bg3se-macos+wowbg3"
++#endif
++
++struct bg3le_plugin {
++    std::string file, name, version, error, settings_path;
++    bool loaded = false;
++    struct Setting {
++        std::string id;
++        bg3le_setting_type type;
++        void* value;
++        double min, max;
++    };
++    std::vector<Setting> settings;
++    std::map<std::string, double> saved;
++};
++
++namespace {
++
++std::recursive_mutex g_mutex;
++std::vector<std::unique_ptr<bg3le_plugin>> g_plugins;
++std::mutex g_load_mutex;
++struct Handler { bg3le_plugin* owner; bg3le_event_handler fn; void* user; };
++struct FrameHandler { bg3le_plugin* owner; bg3le_frame_handler fn; void* user; };
++struct StateGate { bg3le_plugin* owner; bg3le_state_gate fn; void* user; };
++std::vector<Handler> g_handlers;
++std::vector<FrameHandler> g_frame_handlers;
++std::vector<StateGate> g_state_gates;
++std::atomic<bool> g_frames_ready{false};
++std::atomic<int> g_client_hooks{0};  // bit 0: client frame hook, bit 1: client state-switch gate
++
++void plog(LogLevel level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
++void plog(LogLevel level, const char* fmt, ...) {
++    va_list a;
++    va_start(a, fmt);
++    log_write_v(level, LOG_MODULE_MOD, __FILE__, __LINE__, fmt, a);
++    va_end(a);
++}
++
++std::string home_path(const char* rest) {
++    const char* home = std::getenv("HOME");
++    return home ? std::string(home) + rest : std::string();
++}
++std::string plugins_dir() {
++    if (const char* dir = std::getenv("BG3LE_PLUGINS_DIR")) return dir;
++    return home_path("/Library/Application Support/bg3le/plugins");
++}
++std::string mods_dir() { return home_path("/Documents/Larian Studios/Baldur's Gate 3/Mods"); }
++std::string base_name(std::string const& path) {
++    auto slash = path.rfind('/');
++    return slash == std::string::npos ? path : path.substr(slash + 1);
++}
++bool ends_with(std::string const& s, char const* tail) {
++    const std::size_t n = std::strlen(tail);
++    return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
++}
++const char* const kExt = ".dylib";
++
++// The settings file: one flat JSON object of numbers and booleans.
++std::map<std::string, double> read_settings(std::string const& path) {
++    std::map<std::string, double> out;
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) return out;
++    std::string text;
++    char block[4096];
++    for (size_t got; (got = std::fread(block, 1, sizeof(block), f)) > 0;) text.append(block, got);
++    std::fclose(f);
++    size_t at = 0;
++    while ((at = text.find('"', at)) != std::string::npos) {
++        size_t end = text.find('"', at + 1);
++        if (end == std::string::npos) break;
++        std::string key = text.substr(at + 1, end - at - 1);
++        size_t colon = text.find(':', end);
++        if (colon == std::string::npos) break;
++        const char* v = text.c_str() + colon + 1;
++        while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r') v++;
++        char* stop = nullptr;
++        if (std::strncmp(v, "true", 4) == 0) out[key] = 1;
++        else if (std::strncmp(v, "false", 5) == 0) out[key] = 0;
++        else { double d = std::strtod(v, &stop); if (stop != v) out[key] = d; }
++        at = colon + 1;
++    }
++    return out;
++}
++double read_value(bg3le_plugin::Setting const& s) {
++    switch (s.type) {
++    case BG3LE_SETTING_BOOL: return *static_cast<int*>(s.value) ? 1 : 0;
++    case BG3LE_SETTING_INT: return *static_cast<int*>(s.value);
++    default: return *static_cast<float*>(s.value);
++    }
++}
++void write_value(bg3le_plugin::Setting const& s, double v) {
++    if (s.min < s.max) v = std::fmin(std::fmax(v, s.min), s.max);
++    switch (s.type) {
++    case BG3LE_SETTING_BOOL: *static_cast<int*>(s.value) = v != 0; break;
++    case BG3LE_SETTING_INT: *static_cast<int*>(s.value) = (int)std::lround(v); break;
++    default: *static_cast<float*>(s.value) = (float)v; break;
++    }
++}
++void save_settings(bg3le_plugin const& p) {
++    const std::string tmp = p.settings_path + ".tmp";
++    std::FILE* f = std::fopen(tmp.c_str(), "wb");
++    if (f == nullptr) return;
++    std::fprintf(f, "{\n");
++    for (size_t i = 0; i < p.settings.size(); i++) {
++        auto const& s = p.settings[i];
++        double v = read_value(s);
++        if (s.type == BG3LE_SETTING_BOOL) std::fprintf(f, "  \"%s\": %s", s.id.c_str(), v != 0 ? "true" : "false");
++        else if (s.type == BG3LE_SETTING_INT) std::fprintf(f, "  \"%s\": %d", s.id.c_str(), (int)v);
++        else std::fprintf(f, "  \"%s\": %.9g", s.id.c_str(), v);
++        std::fprintf(f, i + 1 < p.settings.size() ? ",\n" : "\n");
++    }
++    std::fprintf(f, "}\n");
++    std::fclose(f);
++    std::rename(tmp.c_str(), p.settings_path.c_str());
++}
++
++void host_describe(bg3le_plugin* self, const char* name, const char* version) {
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    if (name && *name) self->name = name;
++    if (version) self->version = version;
++}
++void host_vlog(bg3le_plugin* self, bool warn, const char* fmt, va_list args) {
++    char line[1024];
++    std::vsnprintf(line, sizeof(line), fmt, args);
++    plog(warn ? LOG_LEVEL_WARN : LOG_LEVEL_INFO, "plugin %s: %s", self->name.c_str(), line);
++}
++void host_log(bg3le_plugin* self, const char* fmt, ...) { va_list a; va_start(a, fmt); host_vlog(self, false, fmt, a); va_end(a); }
++void host_warn(bg3le_plugin* self, const char* fmt, ...) { va_list a; va_start(a, fmt); host_vlog(self, true, fmt, a); va_end(a); }
++int host_add_event_handler(bg3le_plugin* self, bg3le_event_handler fn, void* user) {
++    if (fn == nullptr) return -1;
++    g_handlers.push_back({self, fn, user});
++    return 0;
++}
++int host_add_frame_handler(bg3le_plugin* self, bg3le_frame_handler fn, void* user) {
++    if (fn == nullptr || g_frames_ready.load(std::memory_order_acquire)) return -1;
++    if (!(g_client_hooks.load() & 1)) return -2;  // the client's game thread is not hooked in this build
++    g_frame_handlers.push_back({self, fn, user});
++    return 0;
++}
++int host_add_state_gate(bg3le_plugin* self, bg3le_state_gate fn, void* user) {
++    if (fn == nullptr || g_frames_ready.load(std::memory_order_acquire)) return -1;
++    if (!(g_client_hooks.load() & 2)) return -2;  // the client's state switches are not hooked in this build
++    g_state_gates.push_back({self, fn, user});
++    return 0;
++}
++const char* host_game_state(int server) {
++    if (!server) return nullptr;  // the client's state is not read in this build
++    ServerGameState s = game_state_get_current();
++    return s == SERVER_STATE_UNKNOWN ? nullptr : game_state_get_name(s);
++}
++int host_state_gate_can_hold(const char*, const char*) { return (g_client_hooks.load() & 2) ? 1 : 0; }
++void* host_sdl_function(const char* name) { return ::dlsym(RTLD_DEFAULT, name); }
++void* host_vk_device() { return nullptr; }  // Mac BG3 draws with Metal
++int host_add_setting(bg3le_plugin* self, const char* id, bg3le_setting_type type, void* value, double min, double max) {
++    if (id == nullptr || *id == '\0' || value == nullptr || type < BG3LE_SETTING_BOOL || type > BG3LE_SETTING_FLOAT) return -1;
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    for (auto const& s : self->settings) if (s.id == id) return -1;
++    self->settings.push_back({id, type, value, min, max});
++    auto saved = self->saved.find(id);
++    if (saved != self->saved.end()) write_value(self->settings.back(), saved->second);
++    return 0;
++}
++
++const bg3le_host g_host = {
++    BG3LE_PLUGIN_ABI, sizeof(bg3le_host), BG3SE_PLUGIN_HOST_VERSION,
++    host_describe, host_log, host_warn, host_add_event_handler, host_sdl_function, host_add_setting,
++    host_add_frame_handler, host_add_state_gate, host_game_state, host_state_gate_can_hold, host_vk_device,
++};
++
++bg3le_plugin* find_plugin(const char* name) {
++    for (auto& p : g_plugins) if (p->name == name) return p.get();
++    return nullptr;
++}
++bg3le_plugin::Setting* find_setting(bg3le_plugin* p, const char* id) {
++    for (auto& s : p->settings) if (s.id == id) return &s;
++    return nullptr;
++}
++
++// The string items of the JSON array "key": [...] in text (Config.json is small and flat).
++std::vector<std::string> json_string_array(std::string const& text, char const* key) {
++    std::vector<std::string> out;
++    const std::string quoted = std::string("\"") + key + "\"";
++    std::size_t at = text.find(quoted);
++    if (at == std::string::npos) return out;
++    at = text.find_first_not_of(" \t\r\n", at + quoted.size());
++    if (at == std::string::npos || text[at] != ':') return out;
++    at = text.find_first_not_of(" \t\r\n", at + 1);
++    if (at == std::string::npos || text[at] != '[') return out;
++    const std::size_t end = text.find(']', at);
++    if (end == std::string::npos) return out;
++    for (std::size_t i = at + 1; i < end;) {
++        const std::size_t open = text.find('"', i);
++        if (open == std::string::npos || open > end) break;
++        const std::size_t close = text.find('"', open + 1);
++        if (close == std::string::npos || close > end) break;
++        out.push_back(text.substr(open + 1, close - open - 1));
++        i = close + 1;
++    }
++    return out;
++}
++
++// Plugins mods ship beside their archives: for Mods/<Name>.pak with a folder Mods/<Name>/, each plain
++// .dylib file name the archive's Mods/<Folder>/ScriptExtender/Config.json lists under "NativePlugins".
++// Only names the archive itself declares load, so a stray library dropped in the folder does not.
++std::vector<std::string> mod_plugin_files() {
++    std::vector<std::string> out;
++    const std::string mods = mods_dir();
++    DIR* d = mods.empty() ? nullptr : ::opendir(mods.c_str());
++    if (d == nullptr) return out;
++    std::vector<std::string> paks;
++    while (dirent* e = ::readdir(d)) {
++        std::string name = e->d_name;
++        if (name.size() > 4 && ends_with(name, ".pak")) paks.push_back(name);
++    }
++    ::closedir(d);
++    std::sort(paks.begin(), paks.end());
++    const std::string tail = "/ScriptExtender/Config.json";
++    for (std::string const& pak : paks) {
++        const std::string folder = mods + "/" + pak.substr(0, pak.size() - 4);
++        struct stat st{};
++        if (::stat(folder.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
++        PakFile* pf = pak_open((mods + "/" + pak).c_str());
++        if (pf == nullptr) continue;
++        std::vector<std::string> names;
++        for (uint32_t i = 0, n = pak_get_file_count(pf); i < n; i++) {
++            const PakEntry* e = pak_get_entry(pf, i);
++            if (e == nullptr) continue;
++            const std::string en = e->name;
++            if (en.rfind("Mods/", 0) != 0 || !ends_with(en, tail.c_str()) || en.find('/', 5) != en.size() - tail.size()) continue;
++            size_t size = 0;
++            char* data = pak_read_file(pf, (int)i, &size);
++            if (data == nullptr) continue;
++            for (std::string const& nm : json_string_array(std::string(data, size), "NativePlugins")) names.push_back(nm);
++            std::free(data);
++        }
++        pak_close(pf);
++        for (std::string const& nm : names) {
++            if (nm.empty() || nm.find('/') != std::string::npos || nm[0] == '.' || !ends_with(nm, kExt)) {
++                // A Linux mod lists .so files: not a macOS plugin, said once per name.
++                plog(LOG_LEVEL_INFO, "plugins: %s lists native plugin \"%s\", not a %s file name; skipped", pak.c_str(), nm.c_str(), kExt);
++                continue;
++            }
++            const std::string file = folder + "/" + nm;
++            if (::stat(file.c_str(), &st) != 0) {
++                plog(LOG_LEVEL_WARN, "plugins: %s lists native plugin %s, which is not in %s", pak.c_str(), nm.c_str(), folder.c_str());
++                continue;
++            }
++            plog(LOG_LEVEL_INFO, "plugins: %s ships %s", pak.c_str(), file.c_str());
++            out.push_back(file);
++        }
++    }
++    return out;
++}
++
++std::vector<std::string> plugin_files() {
++    const std::string dir = plugins_dir();
++    DIR* d = dir.empty() ? nullptr : ::opendir(dir.c_str());
++    std::vector<std::string> files;
++    if (d != nullptr) {
++        while (dirent* e = ::readdir(d)) {
++            std::string name = e->d_name;
++            if (name.size() > std::strlen(kExt) && ends_with(name, kExt)) files.push_back(dir + "/" + name);
++        }
++        ::closedir(d);
++    }
++    std::sort(files.begin(), files.end());
++    for (std::string const& file : mod_plugin_files()) {
++        bool twice = false;
++        for (std::string const& have : files) twice = twice || base_name(have) == base_name(file);
++        if (twice) {
++            plog(LOG_LEVEL_WARN, "plugins: %s is in the plugins folder too; the mod's copy %s is not loaded", base_name(file).c_str(), file.c_str());
++            continue;
++        }
++        files.push_back(file);
++    }
++    return files;
++}
++
++void load_one(std::string const& file) {
++    auto plugin = std::make_unique<bg3le_plugin>();
++    bg3le_plugin* p = plugin.get();
++    p->file = file;
++    p->name = base_name(file);
++    p->settings_path = file.substr(0, file.size() - std::strlen(kExt)) + ".settings.json";
++    p->saved = read_settings(p->settings_path);
++    {
++        std::lock_guard<std::recursive_mutex> held(g_mutex);
++        g_plugins.push_back(std::move(plugin));
++    }
++    void* handle = ::dlopen(file.c_str(), RTLD_NOW | RTLD_LOCAL);
++    if (handle == nullptr) {
++        p->error = ::dlerror();
++        plog(LOG_LEVEL_WARN, "plugin %s did not load: %s", p->name.c_str(), p->error.c_str());
++        return;
++    }
++    using Init = int (*)(const bg3le_host*, bg3le_plugin*);
++    auto init = reinterpret_cast<Init>(::dlsym(handle, "bg3le_plugin_init"));
++    if (init == nullptr) {
++        p->error = "no bg3le_plugin_init";
++        plog(LOG_LEVEL_WARN, "plugin %s has no bg3le_plugin_init; ignored", p->name.c_str());
++        return;
++    }
++    int rc = init(&g_host, p);
++    if (rc != 0) {
++        // Left loaded: it may have patched code that jumps into it.
++        std::lock_guard<std::recursive_mutex> held(g_mutex);
++        p->error = "bg3le_plugin_init returned " + std::to_string(rc);
++        p->settings.clear();
++        g_handlers.erase(std::remove_if(g_handlers.begin(), g_handlers.end(), [p](Handler const& h) { return h.owner == p; }), g_handlers.end());
++        g_frame_handlers.erase(std::remove_if(g_frame_handlers.begin(), g_frame_handlers.end(), [p](FrameHandler const& h) { return h.owner == p; }), g_frame_handlers.end());
++        g_state_gates.erase(std::remove_if(g_state_gates.begin(), g_state_gates.end(), [p](StateGate const& h) { return h.owner == p; }), g_state_gates.end());
++        plog(LOG_LEVEL_WARN, "plugin %s failed to start (%s)", p->name.c_str(), p->error.c_str());
++        return;
++    }
++    p->loaded = true;
++    for (auto const& kv : p->saved)
++        if (find_setting(p, kv.first.c_str()) == nullptr)
++            plog(LOG_LEVEL_WARN, "plugin %s has no setting %s (in %s)", p->name.c_str(), kv.first.c_str(), p->settings_path.c_str());
++    if (!p->settings.empty()) save_settings(*p);
++    plog(LOG_LEVEL_INFO, "plugin %s %s loaded from %s (%zu settings)", p->name.c_str(), p->version.c_str(), file.c_str(), p->settings.size());
++}
++
++void push_value(lua_State* L, bg3le_plugin::Setting const& s) {
++    double v = read_value(s);
++    if (s.type == BG3LE_SETTING_BOOL) lua_pushboolean(L, v != 0);
++    else if (s.type == BG3LE_SETTING_INT) lua_pushinteger(L, (lua_Integer)v);
++    else lua_pushnumber(L, v);
++}
++
++int l_list(lua_State* L) {
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    lua_createtable(L, (int)g_plugins.size(), 0);
++    int i = 1;
++    for (auto const& p : g_plugins) {
++        lua_createtable(L, 0, 5);
++        lua_pushstring(L, p->name.c_str()); lua_setfield(L, -2, "Name");
++        lua_pushstring(L, p->version.c_str()); lua_setfield(L, -2, "Version");
++        lua_pushstring(L, p->file.c_str()); lua_setfield(L, -2, "File");
++        lua_pushboolean(L, p->loaded); lua_setfield(L, -2, "Loaded");
++        lua_pushstring(L, p->error.c_str()); lua_setfield(L, -2, "Error");
++        lua_rawseti(L, -2, i++);
++    }
++    return 1;
++}
++int l_settings(lua_State* L) {
++    const char* name = luaL_checkstring(L, 1);
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    bg3le_plugin* p = find_plugin(name);
++    if (p == nullptr) return 0;
++    lua_createtable(L, (int)p->settings.size(), 0);
++    int i = 1;
++    for (auto const& s : p->settings) {
++        static const char* const kTypes[] = {"bool", "int", "float"};
++        lua_createtable(L, 0, 5);
++        lua_pushstring(L, s.id.c_str()); lua_setfield(L, -2, "Id");
++        lua_pushstring(L, kTypes[s.type]); lua_setfield(L, -2, "Type");
++        push_value(L, s); lua_setfield(L, -2, "Value");
++        lua_pushnumber(L, s.min); lua_setfield(L, -2, "Min");
++        lua_pushnumber(L, s.max); lua_setfield(L, -2, "Max");
++        lua_rawseti(L, -2, i++);
++    }
++    return 1;
++}
++int l_get(lua_State* L) {
++    const char* name = luaL_checkstring(L, 1);
++    const char* id = luaL_checkstring(L, 2);
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    bg3le_plugin* p = find_plugin(name);
++    bg3le_plugin::Setting* s = p ? find_setting(p, id) : nullptr;
++    if (s == nullptr) return 0;
++    push_value(L, *s);
++    return 1;
++}
++int l_set(lua_State* L) {
++    const char* name = luaL_checkstring(L, 1);
++    const char* id = luaL_checkstring(L, 2);
++    double v;
++    if (lua_isboolean(L, 3)) v = lua_toboolean(L, 3) ? 1 : 0;
++    else if (lua_isnumber(L, 3)) v = lua_tonumber(L, 3);
++    else return luaL_argerror(L, 3, "expected a number or a boolean");
++    std::lock_guard<std::recursive_mutex> held(g_mutex);
++    bg3le_plugin* p = find_plugin(name);
++    if (p == nullptr) { lua_pushboolean(L, 0); lua_pushstring(L, "no such plugin"); return 2; }
++    bg3le_plugin::Setting* s = find_setting(p, id);
++    if (s == nullptr) { lua_pushboolean(L, 0); lua_pushstring(L, "no such setting"); return 2; }
++    write_value(*s, v);
++    save_settings(*p);
++    lua_pushboolean(L, 1);
++    return 1;
++}
++
++}  // namespace
++
++extern "C" void plugins_set_client_hooks(int bits) { g_client_hooks.store(bits); }
++
++extern "C" void plugins_load(void) {
++    static bool done = false;
++    if (done) return;
++    done = true;
++    std::lock_guard<std::mutex> loading(g_load_mutex);
++    for (std::string const& file : plugin_files()) load_one(file);
++    g_frames_ready.store(true, std::memory_order_release);
++    plog(LOG_LEVEL_INFO, "plugins: %zu loaded (folder %s, mods %s)", g_plugins.size(), plugins_dir().c_str(), mods_dir().c_str());
++}
++
++extern "C" int plugins_dispatch_event(void* sdl_event) {
++    for (Handler const& h : g_handlers) if (h.fn(h.user, static_cast<SDL_Event*>(sdl_event)) != 0) return 1;
++    return 0;
++}
++
++extern "C" void plugins_dispatch_frame(void) {
++    if (!g_frames_ready.load(std::memory_order_acquire) || g_frame_handlers.empty()) return;
++    static auto last = std::chrono::steady_clock::now();
++    const auto now = std::chrono::steady_clock::now();
++    const double dt = std::chrono::duration<double>(now - last).count();
++    last = now;
++    for (FrameHandler const& h : g_frame_handlers) h.fn(h.user, dt);
++}
++
++extern "C" int plugins_state_held(const char* from, const char* to) {
++    if (!g_frames_ready.load(std::memory_order_acquire)) return 0;
++    for (StateGate const& g : g_state_gates) if (g.fn(g.user, from ? from : "", to ? to : "") != 0) return 1;
++    return 0;
++}
++
++// Ext.Plugins.List/GetSettings/Get/Set, as bg3le gives them (its prelude wraps the same four functions).
++extern "C" void plugins_register_lua(lua_State* L, int ext_index) {
++    if (ext_index < 0) ext_index = lua_gettop(L) + ext_index + 1;
++    lua_newtable(L);
++    lua_pushcfunction(L, l_list); lua_setfield(L, -2, "List");
++    lua_pushcfunction(L, l_settings); lua_setfield(L, -2, "GetSettings");
++    lua_pushcfunction(L, l_get); lua_setfield(L, -2, "Get");
++    lua_pushcfunction(L, l_set); lua_setfield(L, -2, "Set");
++    lua_setfield(L, ext_index, "Plugins");
++}
+diff --git a/src/plugins/plugin_host.h b/src/plugins/plugin_host.h
+new file mode 100644
+index 0000000..a2f5249
+--- /dev/null
++++ b/src/plugins/plugin_host.h
+@@ -0,0 +1,16 @@
++// plugin_host.h: native plugins on the bg3le plugin ABI (WOW-BG3 patch on bg3se-macos).
++#pragma once
++#include "lua.h"
++
++// Load every plugin once (the plugins folder's, then the ones mods ship beside their archives).
++void plugins_load(void);
++// What this extender hooks on the client side: bit 0 its game thread's frame, bit 1 its state switches.
++// Until set, add_frame_handler/add_state_gate answer "not hooked in this build".
++void plugins_set_client_hooks(int bits);
++// For the hooks once they exist: once per client frame; an input event (nonzero: kept from the game);
++// a state switch (nonzero: held).
++void plugins_dispatch_frame(void);
++int plugins_dispatch_event(void* sdl_event);
++int plugins_state_held(const char* from, const char* to);
++// Ext.Plugins.List/GetSettings/Get/Set into the Ext table at ext_index.
++void plugins_register_lua(lua_State* L, int ext_index);

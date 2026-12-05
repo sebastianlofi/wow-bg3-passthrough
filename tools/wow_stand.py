@@ -82,8 +82,8 @@ def column(mmaps, map_id, x, y):
     tiles = {}
     for i in range(tx - 1, tx + 2):
         for j in range(ty - 1, ty + 2):
-            p = Path(mmaps) / ('%03d%02d%02d.mmtile' % (map_id, i, j))
-            if p.exists():
+            p = wow_arena.tile_file(mmaps, map_id, i, j)
+            if p is not None:
                 tiles[(i, j)] = read_tile(p)
     if (tx, ty) not in tiles:
         return [], 0

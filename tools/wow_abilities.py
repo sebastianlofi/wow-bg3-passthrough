@@ -999,7 +999,8 @@ def main():
     a.add_argument('--key', help='make, localseed: written to OUT.key once OUT is made (wowbg3-coord.py: rules, database)')
     a.add_argument('--full', action='store_true', help='seed: every spawned mob and every spell')
     args = a.parse_args()
-    db = ['sh', '-c', args.db] if args.db else None
+    import wowserver
+    db = wowserver.db_command(args.db) if args.db else None   # sh -c, or mariadb.exe through the pipe on Windows
     if args.cmd == 'make':
         # From this PC's seed (wowbg3-coord.py), or from the database with the world file next to the table.
         if not (args.bg3 and (args.seed or args.data)):

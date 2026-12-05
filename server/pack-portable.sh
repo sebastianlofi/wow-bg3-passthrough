@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # pack-portable.sh [DEST]: the portable server folder from build-portable.sh's output, the pinned
-# MariaDB bintar (only what a server needs), wowbg3-server.sh and fetch-sql.py with sql.lock. No game
-# data: vmangos' database SQL is downloaded on the player's PC at the first start (fetch-sql.py). DEST defaults to $WOWBG3_SERVER_BUILD/wowbg3-server. Libraries the programs
+# MariaDB bintar (only what a server needs), wowbg3-server.sh and fetch-sql.py with sql.lock. No database
+# here: vmangos' database SQL is the release's own pack (release/make-sqlpack.py; build-release.py puts it in server/sqlpack). DEST defaults to $WOWBG3_SERVER_BUILD/wowbg3-server. Libraries the programs
 # need beyond glibc and the sniper runtime's basics are copied next to them (lib/), from the same SDK
 # image they were built in. Needs Docker.
 set -euo pipefail
@@ -47,6 +47,7 @@ docker run --rm --network none -v "$dest:/p:Z" "$SNIPER_SDK" bash -c '
     cp -L "$src" /p/lib/
   done
   chown -R '"$(id -u):$(id -g)"' /p/lib'
-cp "$WOWBG3_REPO/server/wowbg3-server.sh" "$WOWBG3_REPO/server/fetch-sql.py" "$WOWBG3_REPO/server/sql.lock" "$dest/"
+cp "$WOWBG3_REPO/server/wowbg3-server.sh" "$WOWBG3_REPO/server/fetch-sql.py" "$WOWBG3_REPO/server/sql.lock" \
+    "$WOWBG3_REPO/server/dbpack.py" "$dest/"
 chmod 755 "$dest/wowbg3-server.sh" "$dest/fetch-sql.py" "$dest"/bin/* "$dest"/bin/Extractors/*
 du -sh "$dest"; du -sh "$dest"/*

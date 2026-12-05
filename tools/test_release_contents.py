@@ -163,7 +163,7 @@ class Docs(unittest.TestCase):
             self.assertTrue(cut and part.index('--uninstall') < cut.start(), doc + ': --uninstall comes first')
 
     def test_the_zip_ships_the_readme_and_the_pages_it_links(self):
-        """One README for GitHub and the zip (the maintainer, 2026-11-14): build-release.py copies the repository's README.md,
+        """One README for GitHub and the zip (the maintainer's choice): build-release.py copies the repository's README.md,
         docs/ and LICENSE, and every local link in the README points at a file that is there."""
         build = (ROOT / 'release/build-release.py').read_text()
         self.assertIn('(ROOT / "README.md")', build)

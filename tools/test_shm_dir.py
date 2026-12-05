@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     char out[800];
     if (argc != 5) return 2;
     if (!strcmp(argv[1], "key")) { char k[13]; wowbg3_install_key(k, argv[2]); printf("0 %s\n", k); return 0; }
+    if (!strcmp(argv[1], "frames")) { int r = wowbg3_frames_shm(out, sizeof out, argv[2]); printf("%d %s\n", r, out); return 0; }
     int r = wowbg3_shm_dir(out, sizeof out, argv[1], argv[2][0] ? argv[2] : NULL, argv[3], (uid_t)atoi(argv[4]));
     printf("%d %s\n", r, out);
     return 0;
@@ -126,11 +127,35 @@ class ShmDir(unittest.TestCase):
         self.assertEqual(self.ask(runtime=False), (2, self.data / 'shm'))
 
     def test_both_plugins_use_the_one_rule(self):
-        for src in ('plugins/launcher/wowbg3_launcher.c', 'plugins/capture/wowbg3_capture.c'):
+        for src in ('plugins/launcher/wowbg3_launcher.c', 'plugins/capture/wowbg3_base.inc.c'):  # base: the render plugin's folder rules
             text = (ROOT / src).read_text()
             self.assertIn('#include "../wowbg3_shm.h"', text, src)
             self.assertIn('wowbg3_shm_dir(', text, src)
             self.assertNotIn('"/dev/shm/wow-bg3-%d"', text, src + ' names the folder itself')
+
+    def frames(self, run_id):
+        out = subprocess.run([str(self.build / 'driver'), 'frames', run_id, '', '0'], capture_output=True, text=True,
+                             check=True).stdout.rstrip('\n')
+        made, name = out.split(' ', 1) if ' ' in out else (out, '')
+        return int(made), name
+
+    def test_windows_frames_shared_memory_is_the_runs_own(self):
+        """Windows: the frames' shared memory is named after the run (benilla 0149's <name>.a, .b, .<id>), in the logon
+        session's namespace; what is not a plain id character never reaches the name, and no run id names nothing."""
+        self.assertEqual(self.frames('3f9a0c'), (1, 'Local\\wowbg3-frames-3f9a0c'))
+        self.assertNotEqual(self.frames('3f9a0c'), self.frames('3f9a0d'))
+        self.assertEqual(self.frames('a\\..\\Global\\b c'), (1, 'Local\\wowbg3-frames-aGlobalbc'))
+        self.assertEqual(self.frames(''), (0, ''))
+
+    def test_both_plugins_name_the_frames_memory_one_way(self):
+        launcher = (ROOT / 'plugins/launcher/wowbg3_launcher.c').read_text()
+        reader = (ROOT / 'plugins/capture/wowbg3_compose_gpu.inc.c').read_text()
+        for src, text in (('launcher', launcher), ('reader', reader)):
+            self.assertIn('wowbg3_frames_shm(', text, src)
+            self.assertIn('WOWBG3_FRAMES_SHM', text, src)
+            self.assertNotIn('"Local\\\\wowbg3-frames-', text, src + ' names the memory itself')
+        self.assertIn("e['WOW_BG3_FRAMES_SHM'] = os.environ['WOWBG3_FRAMES_SHM']",
+                      (ROOT / 'tools/wowbg3-coord.py').read_text())   # benilla gets the launcher's name
 
     def test_the_servers_socket_fits_when_the_frames_folder_is_deep(self):
         """With the frames in <data>/shm (as deep as var/), MariaDB's socket goes to the next folder where a socket's
@@ -145,6 +170,10 @@ class ShmDir(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         sock = r.stdout.strip()
         self.assertTrue(sock.startswith(str(runtime) + '/mariadb-') and len(sock) <= 100, sock)
+        # The name's digits are md5's of var/ on every system (macOS has md5, not md5sum), as wowbg3_server.py makes
+        # them: one var/, one socket name, never a name without them.
+        import hashlib
+        self.assertEqual(sock, '%s/mariadb-%s.sock' % (runtime, hashlib.md5(str(deep).encode()).hexdigest()[:8]))
 
 
 if __name__ == '__main__':

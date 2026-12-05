@@ -1,0 +1,68 @@
+{
+ "name": "hud-in-fight",
+ "title": "The whole HUD in a fight",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "arathi 55.6 44.2",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero",
+   "follower1",
+   "follower2",
+   "follower3"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "fight",
+   "target": "Highland Strider",
+   "why_target": "a hostile WoW level 30-31 mob, the party's WoW level (five of them 67-85 m from the spot)",
+   "why_kind": "the player's HUD in a fight needs a character the player controls: the party stays the player's (no AI)"
+  },
+  "settle_s": 3,
+  "why_place": "Arathi Highlands, west of the Dabyrie farm: WoW level 30-32 mobs (the world database's densest level 29-32 spawns on the Alliance side, open daylight ground). The Dabyries are friendly to an Alliance character; the hostile ones here are Highland Striders (30-31) and Plains Creepers (32)",
+  "wow_level": 30
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "hud"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "standins": {
+    "min": 1
+   }
+  },
+  "same": {
+   "hud_px": 2
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "The whole HUD in a fight",
+ "timeout_s": 1500
+}

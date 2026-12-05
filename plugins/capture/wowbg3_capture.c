@@ -14,8 +14,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#ifndef WOWBG3_METAL
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#else  // the Metal plugin (plugins/render/wowbg3_render_mtl.m) includes this file: no Vulkan here
+#include "../gpu/wowbg3_wire.h"
+#endif
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -43,101 +47,11 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// Paths: read once, from the environment the launcher plugin sets
-// (it loads first). WOWBG3_CAPTURE_DIR: this layer's log, requests and dumps, compose words, fx library
-// (default /logs/capture, the dev sandbox's log mount; created if missing). WOWBG3_SHM: benilla's frames
-// wowframe.a.bin/.b.bin (default /wowshm). WOWBG3_IO: the mod's IO folder, the Lua's Ext.IO wow-bg3/
-// (default <data>/io, Mods/WOW-BG3/data/io, as the launcher maps it with bg3le patch 0012).
-// WOWBG3_LINK: the link folder, bg3cam.bin, bg3screen.txt, tavplan.txt (default <io>/link).
-// Unset (a plugin bg3le starts early, before the launcher plugin sets them: bg3le patch 0005), each is found
-// as the launcher's release_env() finds it, so both name the same folders: capture /logs/capture if it exists,
-// else <data>/capture; frames /wowshm if it exists, else /dev/shm/wow-bg3-<uid>/<install key> when it is this user's own, else
-// the runtime folder or <data>/shm (wowbg3_shm.h, the one rule both use); Tav
-// /wowtav beside /wowshm, else <frames>/tav (<data>: $WOWBG3_DATA, else Mods/WOW-BG3/data, as the launcher).
-#include "../wowbg3_shm.h"
-static struct { char out[512], fx[528], wow[2][560], io[1024], link[1040], cam[1060], shm[512], tav[530]; } g_path;
-static pthread_once_t g_path_once = PTHREAD_ONCE_INIT;
-static int path_is_dir(const char* p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
-static void path_mkdirs(const char* dir) {
-    char b[600];
-    snprintf(b, sizeof b, "%s", dir);
-    for (char* p = b + 1; *p; p++)
-        if (*p == '/') { *p = 0; mkdir(b, 0700); *p = '/'; }
-    mkdir(b, 0700);
-}
-static void path_init(void) {
-    // <data> is the launcher's: the mod's own folder (this plugin's, beside launcher.conf) /data, else
-    // BG3's Mods/WOW-BG3/data. Nothing the mod makes lives outside its folder.
-    char data[400];
-    const char* hm = getenv("HOME");
-    const char* de = getenv("WOWBG3_DATA");
-    Dl_info di;
-    char conf[460];
-    data[0] = 0;
-    if (de && *de) snprintf(data, sizeof data, "%.390s", de);
-    else if (dladdr((void*)&path_init, &di) && di.dli_fname) {
-        snprintf(data, sizeof data, "%.380s", di.dli_fname);
-        char* sl = strrchr(data, '/');
-        if (sl) *sl = 0;
-        snprintf(conf, sizeof conf, "%s/launcher.conf", data);
-        if (sl && access(conf, R_OK) == 0) strcat(data, "/data");
-        else data[0] = 0;
-    }
-    if (!data[0])
-        snprintf(data, sizeof data, "%.320s/.local/share/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data",
-                 hm && *hm ? hm : "/tmp");
-    const char* e = getenv("WOWBG3_CAPTURE_DIR");
-    if (e && *e) snprintf(g_path.out, sizeof g_path.out, "%s", e);
-    else if (path_is_dir("/logs/capture")) snprintf(g_path.out, sizeof g_path.out, "/logs/capture");
-    else snprintf(g_path.out, sizeof g_path.out, "%s/capture", data);
-    path_mkdirs(g_path.out);
-    snprintf(g_path.fx, sizeof g_path.fx, "%s/fx", g_path.out);
-    e = getenv("WOWBG3_SHM");
-    if (e && *e) snprintf(g_path.shm, sizeof g_path.shm, "%s", e);
-    else if (path_is_dir("/wowshm")) snprintf(g_path.shm, sizeof g_path.shm, "/wowshm");
-    else wowbg3_shm_dir(g_path.shm, sizeof g_path.shm, "/dev/shm", getenv("XDG_RUNTIME_DIR"), data, getuid());  // only a folder of our own, as the launcher
-    e = getenv("WOWBG3_TAV_DIR");
-    if (e && *e) snprintf(g_path.tav, sizeof g_path.tav, "%s", e);
-    else if (!strcmp(g_path.shm, "/wowshm") && path_is_dir("/wowtav")) snprintf(g_path.tav, sizeof g_path.tav, "/wowtav");
-    else snprintf(g_path.tav, sizeof g_path.tav, "%s/tav", g_path.shm);
-    if (strcmp(g_path.shm, "/wowshm")) { path_mkdirs(g_path.shm); path_mkdirs(g_path.tav); }
-    for (int k = 0; k < 2; k++)
-        snprintf(g_path.wow[k], sizeof g_path.wow[k], "%s/wowframe.%c.bin", g_path.shm, "ab"[k]);
-    e = getenv("WOWBG3_IO");  // the mod's IO folder (Ext.IO's wow-bg3/, bg3le patch 0012): <data>/io
-    if (e && *e) snprintf(g_path.io, sizeof g_path.io, "%s", e);
-    else snprintf(g_path.io, sizeof g_path.io, "%s/io", data);
-    e = getenv("WOWBG3_LINK");
-    if (e && *e) snprintf(g_path.link, sizeof g_path.link, "%s", e);
-    else snprintf(g_path.link, sizeof g_path.link, "%s/link", g_path.io);
-    snprintf(g_path.cam, sizeof g_path.cam, "%s/bg3cam.bin", g_path.link);
-}
-static const char* out_dir(void) { pthread_once(&g_path_once, path_init); return g_path.out; }
-static const char* fxc_dir(void) { out_dir(); return g_path.fx; }
-static const char* wow_frame(int k) { out_dir(); return g_path.wow[k & 1]; }
-static const char* bg3cam_path(void) { out_dir(); return g_path.cam; }
-static const char* io_dir(void) { out_dir(); return g_path.io; }
-static const char* link_dir(void) { out_dir(); return g_path.link; }
-static const char* tav_dir(void) { out_dir(); return g_path.tav; }
-// out_dir() + name, in one of eight buffers per thread (for an open, stat or a short list of names).
-static const char* outp(const char* name) {
-    static __thread char ring[8][600];
-    static __thread unsigned i;
-    char* b = ring[i++ & 7];
-    snprintf(b, sizeof ring[0], "%s%s", out_dir(), name);
-    return b;
-}
-
-static void logf_(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-static void logf_(const char* fmt, ...) {
-    FILE* f = fopen(outp("/layer.log"), "a");
-    if (!f) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
-    va_end(ap);
-    fputc('\n', f);
-    fclose(f);
-}
+#include "wowbg3_base.inc.c"
+#include "../gpu/wowbg3_gpu.h"
+// One of BG3's command buffers as the GPU layer's table and the features know it.
+#define WC(cb) ((wb_cmd)(uintptr_t)(cb))
+static wb_format vkb_wb_fmt(VkFormat f);  // ../gpu/wowbg3_gpu_vk.inc.c
 
 // Which side draws: this layer, or the bg3le render plugin (plugins/render), which
 // runs this same code through BG3's own device table. Env WOW_BG3_RENDER, else the first word of
@@ -169,6 +83,7 @@ static int layer_passive(void) {
 __attribute__((visibility("default"))) int wowbg3_layer_passive(void) { return layer_passive(); }
 #endif
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // ---------------------------------------------------------------- dispatch tables
 typedef struct {
     void* key;
@@ -277,7 +192,10 @@ typedef struct {
     PFN_vkCreateQueryPool CreateQueryPool;
     PFN_vkCmdResetQueryPool CmdResetQueryPool;
     PFN_vkCmdWriteTimestamp CmdWriteTimestamp;
+    PFN_vkCmdBeginQuery CmdBeginQuery;
+    PFN_vkCmdEndQuery CmdEndQuery;
     PFN_vkGetQueryPoolResults GetQueryPoolResults;
+    PFN_vkDestroyPipeline DestroyPipeline;            // GPU layer (wowbg3_gpu_vk.inc.c)
 } DeviceData;
 
 typedef struct {
@@ -295,25 +213,10 @@ typedef struct {
     VkImage images[16];
 } SwapchainData;
 
-typedef struct {
-    DeviceData* dev;
-    uint32_t family;
-    VkCommandPool pool;
-    VkCommandBuffer cmd;
-    VkFence fence;
-    VkSemaphore done[3];
-    uint32_t next_done;
-    VkBuffer buffer;
-    VkDeviceMemory memory;
-    VkDeviceSize size;
-    void* mapped;
-} Staging;
-
 static InstanceData g_instances[MAX_ENTRIES];
 static DeviceData g_devices[MAX_ENTRIES];
 static QueueData g_queues[MAX_ENTRIES];
 static SwapchainData g_chains[MAX_ENTRIES];
-static Staging g_staging[MAX_ENTRIES];
 
 static void* key_of(const void* dispatchable) { return *(void* const*)dispatchable; }
 
@@ -340,12 +243,15 @@ static SwapchainData* chain_data(VkSwapchainKHR c) {
     return NULL;
 }
 
+#endif  // !WOWBG3_METAL
 static void trace_arm(const char* tag);
 static int is_depth_format(VkFormat f);
 // Request tag "img<id>l<layout>" (e.g. img4064l5): copy that image (id from a trace, 4 bytes a
 // texel, or the depth aspect of a depth image) once at the next present, from the given layout.
 static struct { int armed; uint32_t id; int layout; char tag[48]; } g_dump;
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static void trace_present(SwapchainData* c, uint32_t index);
+#endif  // !WOWBG3_METAL
 static volatile int g_fx_dump_request;  // request tag "fxdump": the effects copies, once
 // Buffer research (geometry copy): every buffer with its size, usage and memory binding.
 // Request "bufs" writes the table to OUT_DIR/bufs.txt; "rb<handle>-<offset>-<size>" (hex) copies
@@ -373,16 +279,18 @@ static inline uint32_t tav_hash(uint64_t h) {
 }
 static volatile int g_tav_hide;
 // wdbloom (patch28): every render pass's first attachment (any size), the prefilter pass seen, the composite seen.
-static __thread VkCommandBuffer t_any_cb, t_blc_cb, t_blm_cb;
+static __thread wb_cmd t_any_cb, t_blc_cb, t_blm_cb;
 static __thread uint64_t t_any_img0, t_blc_img, t_blm_img, t_blm_b1;
 static __thread int32_t t_any_fin0, t_blc_lay, t_blm_lay, t_blm_b1lay;
 static uint64_t g_gb_nrm;  // BG3's G-buffer normal image (ground_pass); read through a view of the plugin's own (gbv_view, wowbg3_fxbg.inc.c)
 static volatile int g_fxl_frames;  // effects research log (see fxl_pass)
 static volatile int g_fxw_frames;  // draw decisions research log (request "fxwhy<N>", see fxw_draw)
 static volatile int g_sight_lines;  // BG3's sight overlay research log (request "sight<N>", see sight_note)
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static void fxw_secondary(VkCommandBuffer cb, const VkCommandBufferBeginInfo* info);
+#endif  // !WOWBG3_METAL
 static volatile uint64_t g_tav_dropped;  // a count for the log (racy, roughly right)
-static __thread VkCommandBuffer t_ib_cb;
+static __thread wb_cmd t_ib_cb;
 static __thread uint64_t t_ib;
 // The pass on this thread renders into BG3's scene depth: only there does WoW draw the
 // figures instead. BG3 also draws them elsewhere: its character portraits (ecl::CharacterIconRenderSystem,
@@ -390,7 +298,7 @@ static __thread uint64_t t_ib;
 // those draws too made the new portraits black (a party at level 4). In normal frames every
 // hidden draw was in a scene-depth pass (fxwhy, 1937 each: the depth prepass, the G-buffer, the
 // forward pass), so this keeps world mode's own picture as it was.
-static __thread VkCommandBuffer t_tav_cb;
+static __thread wb_cmd t_tav_cb;
 static volatile int g_tavlog;  // presents left to log BG3's Tav draws (request "tavlog", research)
 static volatile int g_shwlog;  // wowbg3_fxcap.inc.c
 static void tav_log_draw(VkCommandBuffer cb);
@@ -410,7 +318,7 @@ static volatile int g_screen;
 // frame, drawn from the dialog's camera (the lead source), is composited as in play.
 static volatile int g_screen_dialog;
 static int tav_hidden_draw(VkCommandBuffer cb) {
-    if (!g_tav_hide || g_screen || t_ib_cb != cb || !t_ib || t_tav_cb != cb) return 0;
+    if (!g_tav_hide || g_screen || t_ib_cb != WC(cb) || !t_ib || t_tav_cb != WC(cb)) return 0;
     for (uint32_t i = tav_hash(t_ib), k = 0; k < TAV_HIDE_CAP; k++, i = (i + 1) & (TAV_HIDE_CAP - 1)) {
         uint64_t v = g_tav_ib[i];
         if (!v) return 0;
@@ -423,41 +331,54 @@ static int tav_hidden_draw(VkCommandBuffer cb) {
     return 0;
 }
 // Frame pacing (wowbg3_pace.inc.c, included at the end).
-static void pace_gbuffer(VkCommandBuffer cb);
-static void pace_bind(VkCommandBuffer cb);
-static void pace_submit(uint32_t n, const VkCommandBuffer* cbs);
+static void pace_gbuffer(wb_cmd cb);
+static void pace_bind(wb_cmd cb);
+static void pace_submit(uint32_t n, const wb_cmd* cbs);
 // WoW's ground in BG3's G-buffer (wowbg3_ground.inc.c, included at the end).
-static void ground_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const uint8_t* load, const int32_t* fin, uint32_t w, uint32_t h);
-static void ground_bind(VkCommandBuffer cb);
+static void ground_pass(wb_cmd cb, uint32_t n, const uint64_t* imgs, const uint8_t* load, const int32_t* fin, uint32_t w, uint32_t h);
+static void ground_bind(wb_cmd cb);
 static void ground_view_seen(void);
-static void ground_end(DeviceData* d, VkCommandBuffer cb);
-static void late_pass_begin(DeviceData* d, VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const uint8_t* load, const int32_t* ini, const int32_t* fin);  // wowbg3_fxbg.inc.c
-static void late_log_draw(VkCommandBuffer cb);
-static void shade_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const uint32_t* layers, const int32_t* fin, uint32_t w, uint32_t h);  // wowbg3_shade.inc.c
-static void shade_view(VkCommandBuffer cb);
-static void shade_end(DeviceData* d, VkCommandBuffer cb);
-static void ground_submit(uint32_t n, const VkCommandBuffer* cbs);
-static void ground_forget_image(DeviceData* d, VkImage img);
-static void shade_forget_image(DeviceData* d, VkImage img);
-static void ground_note_viewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v);
-static void ground_note_scissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r);
-static void ground_note_pipeline(const VkGraphicsPipelineCreateInfo* ci);
+static void ground_end(wb_cmd cb);
+static void late_pass_begin(wb_cmd cb, uint32_t n, const uint64_t* imgs, const uint8_t* load, const int32_t* ini, const int32_t* fin);  // wowbg3_fxbg.inc.c
+static void late_log_draw(wb_cmd cb);
+static void shade_pass(uint64_t cb, uint32_t n, const uint64_t* imgs, const uint32_t* layers, const int32_t* fin, uint32_t w, uint32_t h);  // wowbg3_shade.inc.c (cb: a wb_cmd)
+static void shade_view(uint64_t cb);
+static void shade_end(uint64_t cb);
+static void ground_submit(uint32_t n, const wb_cmd* cbs);
+static void ground_forget_image(uint64_t img);
+static void shade_forget_image(uint64_t img);
+// Viewport and scissor BG3 set last on this thread's command buffer (host_restore puts them back after our draws).
+static __thread wb_cmd t_vs_cb;
+static __thread VkViewport t_vs_vp;
+static __thread VkRect2D t_vs_sc;
+static __thread int t_vs_have;  // 1 viewport, 2 scissor
+static void host_note_viewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v) {
+    if (t_vs_cb != WC(cb)) { t_vs_cb = WC(cb); t_vs_have = 0; }
+    if (first == 0 && n >= 1) { t_vs_vp = v[0]; t_vs_have |= 1; }
+}
+static void host_note_scissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r) {
+    if (t_vs_cb != WC(cb)) { t_vs_cb = WC(cb); t_vs_have = 0; }
+    if (first == 0 && n >= 1) { t_vs_sc = r[0]; t_vs_have |= 2; }
+}
+static void ground_note_dynamic(uint32_t state);
 static void ground_present(void);
 // BG3's ground surfaces shown on WoW's ground (wowbg3_surf.inc.c, included at the end).
-static void surf_pass_begin(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const int32_t* ini, const uint8_t* load, const int32_t* fin);
-static int surf_draw(VkCommandBuffer cb);
-static void surf_pass_end(DeviceData* d, VkCommandBuffer cb);
-static void surf_end_cb(DeviceData* d, VkCommandBuffer cb);
+static void surf_pass_begin(wb_cmd cb, uint32_t n, const uint64_t* imgs, const int32_t* ini, const uint8_t* load, const int32_t* fin);
+static int surf_draw(wb_cmd cb);
+static void surf_pass_end(wb_cmd cb);
+static void surf_end_cb(wb_cmd cb);
 static void surf_present(void);
-static void surf_forget_image(DeviceData* d, VkImage img);
-static void surf_note_barrier(VkCommandBuffer cb, uint64_t img, int32_t layout);
+static void surf_forget_image(uint64_t img);
+static void surf_note_barrier(wb_cmd cb, uint64_t img, int32_t layout);
 static void surf_kept(void);
+static void surf_out_dropped(void);
 static void surf_log_request(int n);
+static void wbrec_arm(const char* name);  // ../gpu/wowbg3_gpu_rec.inc.c
 // The WoW body over BG3's examine and trade previews of a stand-in (wowbg3_preview.inc.c, at the end).
-static void pv_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const int32_t* fin);
-static void pv_draw(VkCommandBuffer cb);
-static void pv_pass_end(DeviceData* d, VkCommandBuffer cb);
-static void pv_present(QueueData* q);
+static void pv_pass(wb_cmd cb, uint32_t n, const uint64_t* imgs, const int32_t* fin);
+static void pv_draw(wb_cmd cb);
+static void pv_pass_end(wb_cmd cb);
+static void pv_present(uint64_t hq);
 static void pace_request(int n);
 static void pace_trailer(uint8_t* p, uint32_t frame);
 static void pace_before_compose(void);
@@ -502,6 +423,7 @@ static void check_request(void) {
         trace_arm(tag);
         return;
     }
+    if (!strncmp(tag, "wbrec", 5)) { wbrec_arm(tag + 5); return; }   // one frame of the layer's GPU work, for wbreplay
     if (!strcmp(tag, "fxdump")) { g_fx_dump_request = 1; logf_("fx: dump armed"); return; }
     if (!strcmp(tag, "bufs")) { g_bufs_request = 1; return; }
     if (!strcmp(tag, "tavlog")) { g_tavlog = 2; logf_("tavlog: armed"); return; }
@@ -539,7 +461,7 @@ static void check_request(void) {
 }
 
 // ---------------------------------------------------------------- frame trace (research)
-// Request tag "trace..." arms a trace for the next TRACE_PRESENTS presents: every render pass
+// Request tag "trace..." arms a trace for the next TRACE_PRESENTS presents ("tracen<N>...": N): every render pass
 // (attachments with format and size), draw and dispatch counts, copies and blits, in queue
 // submission order, written to OUT_DIR/<tag>.txt. Resources are tracked all the time (cheap
 // tables); command recording is only logged while armed.
@@ -550,7 +472,8 @@ static void check_request(void) {
 #define RP_CAP (1u << 13)
 #define CB_CAP (1u << 13)
 
-typedef struct { uint64_t h; uint32_t id; VkFormat fmt; uint32_t w, hgt, depth, layers, mips; VkImageUsageFlags usage; VkSampleCountFlagBits samples; VkImageType type; uint64_t copy_src; } ImgInfo;
+typedef struct { uint64_t h; uint32_t id; VkFormat fmt; uint32_t w, hgt, depth, layers, mips; VkImageUsageFlags usage; VkSampleCountFlagBits samples; VkImageType type; uint64_t copy_src;
+                 uint32_t api_fmt;  /* the host API's own value for the format, where the host is not Vulkan */ } ImgInfo;
 typedef struct { uint64_t h; uint64_t image; uint32_t layer; } ViewInfo;  // layer: the view's first array layer
 typedef struct { uint64_t h; uint32_t n; uint64_t views[8]; } FbInfo;
 typedef struct { uint64_t h; uint32_t n; VkFormat fmts[8]; uint8_t load[8], store[8]; int32_t final[8], init[8]; } RpInfo;
@@ -558,7 +481,7 @@ typedef struct {
     uint64_t h;
     char* buf; size_t len, cap;
     int in_pass; char pass[640];
-    uint32_t draws, dispatches; uint64_t prims;
+    uint32_t draws, dispatches, calls; uint64_t prims;  // calls: BG3's indexed draws before the layer's own skips
     uint64_t reads[12]; uint32_t nreads;  // render targets the pass's draws sample (research: the post chain)
     uint64_t frag[4]; uint32_t nfrag;     // the first fragment shaders (spv keys) the pass draws with
 } CbLog;
@@ -574,10 +497,6 @@ static volatile int g_trace_armed;  // presents left to trace
 static FILE* g_trace_out;
 static uint64_t g_trace_submits;
 
-static uint32_t hslot(uint64_t h, uint32_t cap) {
-    h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
-    return (uint32_t)h & (cap - 1);
-}
 #define TABLE_FIND(tab, cap, key, create) ({ \
     __typeof__(&(tab)[0]) _r = NULL; uint32_t _i = hslot((key), (cap)); \
     for (uint32_t _n = 0; _n < (cap); _n++, _i = (_i + 1) & ((cap) - 1)) { \
@@ -614,7 +533,7 @@ typedef struct { uint64_t h; uint32_t seq, valid; uint64_t bits[TAVD_W]; } TavdC
 static TavdCb g_tavdcb[TAVDCB_CAP];           // per command buffer (g_trace_lock)
 static struct { uint32_t seq, n, bad; uint64_t bits[TAVD_W]; } g_tavd_acc;  // since the last final pass (g_trace_lock)
 static struct { pthread_mutex_t m; uint32_t seq, valid; uint64_t bits[TAVD_W]; uint64_t frames; } g_tavd_frame = {PTHREAD_MUTEX_INITIALIZER, 0, 0, {0}, 0};
-static __thread VkCommandBuffer t_tavd_cb;    // a G-buffer pass is being recorded into this, on this thread
+static __thread wb_cmd t_tavd_cb;    // a G-buffer pass is being recorded into this, on this thread
 static __thread int t_tavd_tab;
 static __thread uint64_t t_tavd_bits[TAVD_W];
 static void tavd_flush_locked(void) {
@@ -626,19 +545,19 @@ static void tavd_flush_locked(void) {
         if (e->seq != seq) e->valid = 2;  // two plans in one command buffer: no frame from it
         for (int w = 0; w < TAVD_W; w++) e->bits[w] |= t_tavd_bits[w];
     }
-    t_tavd_cb = VK_NULL_HANDLE;
+    t_tavd_cb = 0;
 }
 // A G-buffer pass begins on cb (g_trace_lock held).
 static void tavd_begin(VkCommandBuffer cb) {
-    if (t_tavd_cb && t_tavd_cb != cb) tavd_flush_locked();
+    if (t_tavd_cb && t_tavd_cb != WC(cb)) tavd_flush_locked();
     int k = __atomic_load_n(&g_tavd_cur, __ATOMIC_ACQUIRE);
     if (k < 0) return;
-    if (t_tavd_cb != cb) memset(t_tavd_bits, 0, sizeof t_tavd_bits);
-    t_tavd_cb = cb;
+    if (t_tavd_cb != WC(cb)) memset(t_tavd_bits, 0, sizeof t_tavd_bits);
+    t_tavd_cb = WC(cb);
     t_tavd_tab = k;
 }
 static void tavd_end(VkCommandBuffer cb) {
-    if (t_tavd_cb != cb || !cb) return;
+    if (t_tavd_cb != WC(cb) || !cb) return;
     pthread_mutex_lock(&g_trace_lock);
     tavd_flush_locked();
     pthread_mutex_unlock(&g_trace_lock);
@@ -646,7 +565,7 @@ static void tavd_end(VkCommandBuffer cb) {
 static void tavd_note_shared(VkCommandBuffer cb, uint32_t first, uint32_t n, uint32_t fi);
 // An indexed draw on cb with index buffer ib, first instance fi (recording thread, no lock).
 static inline void tavd_note(VkCommandBuffer cb, uint64_t ib, uint32_t fi) {
-    if (t_tavd_cb != cb || !ib) return;
+    if (t_tavd_cb != WC(cb) || !ib) return;
     const TavdEnt* tab = g_tavd_tab[t_tavd_tab];
     for (uint32_t i = tav_hash(ib) & (TAVD_CAP - 1), k = 0; k < TAVD_CAP; k++, i = (i + 1) & (TAVD_CAP - 1)) {
         uint64_t v = tab[i].ib;
@@ -699,21 +618,29 @@ static void img_desc(char* out, size_t cap, uint64_t image) {
              i->samples > 1 ? ":ms" : "", (i->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ? ":s" : "",
              (i->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ? ":t" : "");
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static uint64_t view_image(uint64_t view) {
     ViewInfo* v = view ? TABLE_FIND(g_view, VIEW_CAP, view, 0) : NULL;
     return v ? v->image : 0;
 }
+#else
+static uint64_t view_image(uint64_t view);  // the Metal host's: a view is its texture, or the texture it was made of
+#endif
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static uint32_t view_layer(uint64_t view) {
     ViewInfo* v = view ? TABLE_FIND(g_view, VIEW_CAP, view, 0) : NULL;
     return v ? v->layer : 0;
 }
+#else
+static uint32_t view_layer(uint64_t view);
+#endif
 
 static CbLog* cb_log(VkCommandBuffer cb, int create) {
     return TABLE_FIND(g_cb, CB_CAP, (uint64_t)(uintptr_t)cb, create);
 }
 static void cb_flush_pass(CbLog* c) {
     if (c->in_pass) {
-        cb_printf(c, "  %s draws=%u prims=%llu\n", c->pass, c->draws, (unsigned long long)c->prims);
+        cb_printf(c, "  %s draws=%u prims=%llu calls=%u\n", c->pass, c->draws, (unsigned long long)c->prims, c->calls);
         for (uint32_t k = 0; k < c->nreads; k++) {
             char d[96];
             img_desc(d, sizeof d, c->reads[k]);
@@ -724,7 +651,7 @@ static void cb_flush_pass(CbLog* c) {
         cb_printf(c, "  (outside) draws=%u dispatches=%u\n", c->draws, c->dispatches);
     }
     if (c->in_pass && c->dispatches) cb_printf(c, "  (in pass) dispatches=%u\n", c->dispatches);
-    c->draws = 0; c->dispatches = 0; c->prims = 0; c->in_pass = 0; c->nreads = 0; c->nfrag = 0;
+    c->draws = 0; c->dispatches = 0; c->calls = 0; c->prims = 0; c->in_pass = 0; c->nreads = 0; c->nfrag = 0;
 }
 
 // Returns the log to append to, with g_trace_lock held, or NULL (lock not held).
@@ -736,133 +663,10 @@ static CbLog* trace_cb(VkCommandBuffer cb) {
     return c;
 }
 
-static int32_t memory_type(DeviceData* d, uint32_t bits, VkMemoryPropertyFlags want) {
-    VkPhysicalDeviceMemoryProperties props;
-    d->inst->GetPhysicalDeviceMemoryProperties(d->physical, &props);
-    for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
-        if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want) return (int32_t)i;
-    }
-    return -1;
-}
-
-static Staging* staging_for(DeviceData* d, uint32_t family, VkDeviceSize size) {
-    Staging* s = NULL;
-    for (int i = 0; i < MAX_ENTRIES; i++) {
-        if (g_staging[i].dev == d && g_staging[i].family == family) { s = &g_staging[i]; break; }
-    }
-    if (!s) {
-        for (int i = 0; i < MAX_ENTRIES; i++) if (!g_staging[i].dev) { s = &g_staging[i]; break; }
-        if (!s) return NULL;
-        memset(s, 0, sizeof *s);
-        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
-            VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
-        if (d->CreateCommandPool(d->device, &pci, NULL, &s->pool) != VK_SUCCESS) return NULL;
-        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, s->pool,
-            VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-        if (d->AllocateCommandBuffers(d->device, &ai, &s->cmd) != VK_SUCCESS) return NULL;
-        // Command buffers made by a layer are dispatchable and need the loader's table.
-        if (d->setLoaderData && d->setLoaderData(d->device, s->cmd) != VK_SUCCESS) return NULL;
-        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
-        if (d->CreateFence(d->device, &fci, NULL, &s->fence) != VK_SUCCESS) return NULL;
-        VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
-        // Rotated so a semaphore is never signalled again before the present that waits on it ran.
-        for (int k = 0; k < 3; k++) {
-            if (d->CreateSemaphore(d->device, &sci, NULL, &s->done[k]) != VK_SUCCESS) return NULL;
-        }
-        s->dev = d;
-        s->family = family;
-    }
-    if (s->size < size) {
-        if (s->buffer) { d->DestroyBuffer(d->device, s->buffer, NULL); s->buffer = VK_NULL_HANDLE; }
-        if (s->memory) { d->FreeMemory(d->device, s->memory, NULL); s->memory = VK_NULL_HANDLE; }
-        s->mapped = NULL;
-        s->size = 0;
-        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
-        if (d->CreateBuffer(d->device, &bci, NULL, &s->buffer) != VK_SUCCESS) return NULL;
-        VkMemoryRequirements req;
-        d->GetBufferMemoryRequirements(d->device, s->buffer, &req);
-        int32_t type = memory_type(d, req.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-        if (type < 0) type = memory_type(d, req.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (type < 0) return NULL;
-        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, (uint32_t)type};
-        if (d->AllocateMemory(d->device, &mai, NULL, &s->memory) != VK_SUCCESS) return NULL;
-        if (d->BindBufferMemory(d->device, s->buffer, s->memory, 0) != VK_SUCCESS) return NULL;
-        if (d->MapMemory(d->device, s->memory, 0, VK_WHOLE_SIZE, 0, &s->mapped) != VK_SUCCESS) return NULL;
-        s->size = size;
-    }
-    return s;
-}
-
-static void image_barrier(DeviceData* d, VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout to,
-                          VkAccessFlags srcAccess, VkAccessFlags dstAccess) {
-    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, srcAccess, dstAccess, from, to,
-        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
-                          0, NULL, 0, NULL, 1, &b);
-}
-
 static double now_s(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
-}
-
-// Copies one presented image; returns a semaphore the real present must wait on, or null.
-static VkSemaphore capture_image(QueueData* q, SwapchainData* c, uint32_t index,
-                                 const VkPresentInfoKHR* info, VkSemaphore* waitOut) {
-    (void)waitOut;
-    DeviceData* d = q->dev;
-    VkDeviceSize size = (VkDeviceSize)c->extent.width * c->extent.height * 4;
-    Staging* s = staging_for(d, q->family, size);
-    if (!s) { logf_("capture: staging unavailable"); return VK_NULL_HANDLE; }
-    d->ResetCommandBuffer(s->cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL,
-        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    d->BeginCommandBuffer(s->cmd, &bi);
-    VkImage img = c->images[index];
-    image_barrier(d, s->cmd, img, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    VkBufferImageCopy region = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-        {c->extent.width, c->extent.height, 1}};
-    d->CmdCopyImageToBuffer(s->cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->buffer, 1, &region);
-    image_barrier(d, s->cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                  VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_MEMORY_READ_BIT);
-    d->EndCommandBuffer(s->cmd);
-    VkPipelineStageFlags* stages = NULL;
-    VkPipelineStageFlags stageBuf[16];
-    uint32_t waits = info->waitSemaphoreCount > 16 ? 16 : info->waitSemaphoreCount;
-    for (uint32_t i = 0; i < waits; i++) stageBuf[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    stages = stageBuf;
-    VkSemaphore done = s->done[s->next_done++ % 3];
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, waits, info->pWaitSemaphores, stages,
-        1, &s->cmd, 1, &done};
-    d->ResetFences(d->device, 1, &s->fence);
-    if (d->QueueSubmit(q->queue, 1, &si, s->fence) != VK_SUCCESS) {
-        logf_("capture: submit failed");
-        return VK_NULL_HANDLE;
-    }
-    // Stall only while capturing: the copy is read back before the frame is shown.
-    d->WaitForFences(d->device, 1, &s->fence, VK_TRUE, 2000000000ull);
-    char path[160];
-    snprintf(path, sizeof path, "%s/%s-%04d.raw", out_dir(), g_req.tag, g_req.frames_written);
-    FILE* f = fopen(path, "wb");
-    if (f) {
-        fwrite(s->mapped, 1, (size_t)size, f);
-        fclose(f);
-    }
-    snprintf(path, sizeof path, "%s/%s.json", out_dir(), g_req.tag);
-    FILE* j = fopen(path, g_req.frames_written == 0 ? "w" : "a");
-    if (j) {
-        fprintf(j, "{\"frame\":%d,\"present\":%llu,\"time\":%.6f,\"width\":%u,\"height\":%u,\"format\":%d}\n",
-                g_req.frames_written, (unsigned long long)g_req.presents, now_s(), c->extent.width,
-                c->extent.height, (int)c->format);
-        fclose(j);
-    }
-    g_req.frames_written++;
-    return done;
 }
 
 // ---------------------------------------------------------------- compositor
@@ -896,7 +700,7 @@ static struct {
     UiCand cand[8]; uint32_t ncand;
     uint64_t bad[8]; uint32_t nbad;  // HUD-sized targets that are not the HUD (see compose_frame)
     uint32_t ew, eh;               // swapchain extent
-    VkFormat dfmt, ufmt;
+    wb_format dfmt, ufmt;
     int fin_seen;                  // a final pass sampling a UI target was submitted: main UI from it
     uint64_t hud[8]; uint32_t nhud;  // RGBA8+S8 targets seen (a final pass sampling two prefers these)
     uint64_t logged[4]; uint32_t nlogged;  // UI targets already logged (BG3 alternates two at times)
@@ -909,10 +713,11 @@ static struct {
 } g_role = {0, 0, -1, -1, {{0, 0}}, 0, {0}, 0, 0, 0, 0, 0, 0, {0}, 0, {0}, 0, 0, 0, 0, 0};
 #define SCENE_W (g_role.sw ? g_role.sw : g_role.ew)
 #define SCENE_H (g_role.sh ? g_role.sh : g_role.eh)
-static __thread VkCommandBuffer t_ui_cb;
+static __thread wb_cmd t_ui_cb;
 static __thread uint64_t t_ui_img;
 static __thread uint32_t t_ui_draws;
-static __thread VkCommandBuffer t_sc_cb;  // the pass on this thread draws into a swapchain image
+static __thread wb_cmd t_sc_cb;  // the pass on this thread draws into a swapchain image
+static __thread uint32_t t_sc_w, t_sc_h;  // that pass's size: the size of the picture its frame presents
 // Per command buffer: last layouts of the depth and UI roles (ul is uimg's), and the UI target its
 // final pass sampled (fin_ui, in descriptor layout fin_ul).
 typedef struct { uint64_t h; int dl, ul, init; uint64_t uimg, fin_ui; int fin_ul; } CbRole;
@@ -922,12 +727,17 @@ static CbRole g_cbrole[CBROLE_CAP];
 static int is_ui_color(VkFormat f) {
     return f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM;
 }
+#ifdef WOWBG3_METAL
+static int is_swapchain_image(uint64_t img);  // the Metal host's: one of the layer's drawables
+#endif
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static int is_swapchain_image(uint64_t img) {
     for (int i = 0; i < MAX_ENTRIES; i++)
         for (uint32_t k = 0; g_chains[i].chain && k < g_chains[i].count && k < 16; k++)
             if ((uint64_t)g_chains[i].images[k] == img) return 1;
     return 0;
 }
+#endif  // !WOWBG3_METAL
 static void role_cb_clear(CbRole* r) { r->dl = r->ul = -1; r->init = 1; r->uimg = r->fin_ui = 0; r->fin_ul = -1; }
 // g_trace_lock held.
 static void role_set_layout(VkCommandBuffer cb, uint64_t img, int layout) {
@@ -965,25 +775,25 @@ static void role_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, cons
             if (screen) { scolors++; if (is_ui_color(i->fmt)) { ui = imgs[k]; ufin = fin[k]; uf = i->fmt; } }
         }
     }
-    t_sc_cb = sc ? cb : VK_NULL_HANDLE;
-    if (depth && colors >= 3) pace_gbuffer(cb);
+    t_sc_cb = sc ? WC(cb) : 0;
+    if (depth && colors >= 3) pace_gbuffer(WC(cb));
     if (depth && colors >= 3) tavd_begin(cb);
-    else if (t_tavd_cb == cb) tavd_flush_locked();
+    else if (t_tavd_cb == WC(cb)) tavd_flush_locked();
     // The scene depth is named by BG3's G-buffer pass and by its forward pass (the scene's B10G11R11 target cleared, on the
     // scene depth), whichever is recorded first. BG3 records a frame's passes on several threads at once, and when it makes
     // its targets again (each Shift press, an armed ability) the forward pass was at times recorded before the G-buffer pass:
     // on the old depth's role, so that frame had no feed (a black world, then red ground while TAA forgot it; Nvidia).
     if (depth && (colors >= 3 || (colors == 1 && fwd == 1)) && g_role.depth != depth) {
-        g_role.depth = depth; g_role.dfmt = df; g_role.dlayout = -1;
+        g_role.depth = depth; g_role.dfmt = vkb_wb_fmt(df); g_role.dlayout = -1;
         char s[96]; img_desc(s, sizeof s, depth);
         logf_("roles: scene depth %s (named by its %s pass, present %llu)", s, colors >= 3 ? "G-buffer" : "forward", (unsigned long long)__atomic_load_n(&g_req.presents, __ATOMIC_RELAXED));
     }
-    if (stencil && scolors == 1 && ui) { t_ui_cb = cb; t_ui_img = ui; t_ui_draws = 0; if (!g_role.ufmt) g_role.ufmt = uf; }
+    if (stencil && scolors == 1 && ui) { t_ui_cb = WC(cb); t_ui_img = ui; t_ui_draws = 0; if (!g_role.ufmt) g_role.ufmt = vkb_wb_fmt(uf); }
     for (uint32_t k = 0; k < n; k++) if (fin[k] >= 0) role_set_layout(cb, imgs[k], fin[k]);
     (void)dfin; (void)ufin;
 }
 static void role_end_pass(VkCommandBuffer cb) {
-    if (t_ui_cb != cb || !t_ui_img) { t_ui_cb = VK_NULL_HANDLE; return; }
+    if (t_ui_cb != WC(cb) || !t_ui_img) { t_ui_cb = 0; return; }
     pthread_mutex_lock(&g_trace_lock);
     uint32_t k = 0;
     while (k < g_role.ncand && g_role.cand[k].img != t_ui_img) k++;
@@ -996,7 +806,7 @@ static void role_end_pass(VkCommandBuffer cb) {
         else { memmove(g_role.hud, g_role.hud + 1, 7 * sizeof g_role.hud[0]); g_role.hud[7] = t_ui_img; }
     }
     pthread_mutex_unlock(&g_trace_lock);
-    t_ui_cb = VK_NULL_HANDLE; t_ui_img = 0;
+    t_ui_cb = 0; t_ui_img = 0;
 }
 // Submission order is execution order: carry each command buffer's last role layouts, and take
 // the main UI from the last submitted final pass. g_trace_lock held.
@@ -1009,15 +819,22 @@ static void role_submit(uint32_t n, const VkCommandBuffer* cbs) {
             if (r->fin_ui != g_role.ui) {
                 g_role.ui = r->fin_ui; g_role.ulayout = -1; g_role.switches++;
                 ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, r->fin_ui, 0);
-                if (i) g_role.ufmt = i->fmt;
+                if (i) g_role.ufmt = vkb_wb_fmt(i->fmt);
             }
             if (r->fin_ul > 0) g_role.ulayout = r->fin_ul;
             g_role.fin_seen = 1;
         }
         if (r->ul >= 0 && r->uimg && r->uimg == g_role.ui) g_role.ulayout = r->ul;
     }
-    pace_submit(n, cbs);
-    ground_submit(n, cbs);
+    {   // the features know command buffers as the table's handles
+        wb_cmd wc[64];
+        for (uint32_t at = 0; at < n; at += 64) {
+            const uint32_t m = n - at < 64 ? n - at : 64;
+            for (uint32_t k = 0; k < m; k++) wc[k] = WC(cbs[at + k]);
+            pace_submit(m, wc);
+            ground_submit(m, wc);
+        }
+    }
     for (uint32_t k = 0; k < n; k++) {
         TavdCb* e = TABLE_FIND(g_tavdcb, TAVDCB_CAP, (uint64_t)(uintptr_t)cbs[k], 0);
         if (e && e->valid) {
@@ -1041,9 +858,10 @@ static void role_submit(uint32_t n, const VkCommandBuffer* cbs) {
 }
 // At present: once BG3's final pass has been seen the main UI is already set (role_submit);
 // before that, the UI target is the candidate with most draws since the last present.
-static void role_present(SwapchainData* c) {
+// w, h: the size of the picture being presented (0: not known).
+static void role_present(uint32_t w, uint32_t h) {
     pthread_mutex_lock(&g_trace_lock);
-    if (c) { g_role.ew = c->extent.width; g_role.eh = c->extent.height; }
+    if (w && h) { g_role.ew = w; g_role.eh = h; }
     if (g_role.fin_seen) {
         uint32_t k = 0;
         while (k < g_role.nlogged && g_role.logged[k] != g_role.ui) k++;
@@ -1070,7 +888,7 @@ static void role_present(SwapchainData* c) {
     if (img && img != g_role.ui) {
         g_role.ui = img; g_role.ulayout = -1;
         ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, img, 0);
-        if (i) g_role.ufmt = i->fmt;
+        if (i) g_role.ufmt = vkb_wb_fmt(i->fmt);
         char s[96]; img_desc(s, sizeof s, img); logf_("roles: main UI %s (%u draws)", s, best);
     }
     g_role.ncand = 0;
@@ -1086,430 +904,8 @@ static void role_forget(VkImage img) {  // g_trace_lock held
     for (uint32_t h = 0; h < g_role.nlogged; h++) if (g_role.logged[h] == (uint64_t)img) g_role.logged[h] = 0;
 }
 
-typedef struct {
-    int on, ui, light, fx, bg3tav, fxcopy, void_, raw, cpu, fxsync, wowbar, fxdecals, fxsight, ground, fxwhole;
-    int camp, camp_hold;           // camp_hold: 1 asked, 2 running (compose_gpu)
-    uint32_t camp_hold_seq;        // bg3cam.bin's record when the hold began
-    uint64_t camp_hold_ns;
-    int fxsolid;   // a spell's unblended pieces in the effects pass captured too (word "fxsolid")
-    int fxsolidlog;  // ... and their recipes and textures logged (research, word "fxsolidlog")
-    // Research: "fxsolidonly=<hex>[,<hex>]" takes only those recipes as solid, "fxsolidskip=" leaves
-    // those out, so one piece of a spell can be looked at on its own without a restart.
-    uint64_t solid_only[8], solid_skip[8];
-    uint32_t n_solid_only, n_solid_skip;
-    int fxhl;      // a figure's hover highlight captured instead of dropped with her (word "fxhl")
-    int surf, surfdbg, surfpix;  // BG3's ground surfaces on WoW's ground (wowbg3_surf.inc.c)
-    int wdepth, wdfeed, wdlog, wdlock, wdgcam, wdeyelog, wdfog, wdfogdbg, wdfogst, wdlightlog, wdbare, wdbloomlog, wdbloom, wdjit, wdpost, wdpostcas, wdtable, wdpcdbg, noshade, fbstale, wdtime, wdpostdbg, wdexplog, wdexprd, wdlatelog; float wdexp, wdocc, wdevref, wdshade, wdzdbg, wdfloorout, wdbackfill; uint64_t wdskip; int fxbg, fxcal, fxbgmax, fxbgpass;  // BG3 draws its effects over WoW (wowbg3_fxbg.inc.c)
-    float wdamb; int wdwfog, wdwlit;
-    int fxdrop, fxkeep, fxbgfwd;  // fx-route prototypes: "fxdrop" capture all but a drop list; "fxkeep" the void drops by distance only
-    int surfscene;  // ... their look taken from BG3's lit scene, not its pre-lighting layer (word "surfscene")
-    int surfpost;   // ... taken AFTER BG3's effects pass instead of before it (word "surfpost", research)
-    int fxwib;      // fxwhy groups a draw by its index buffer too, so each mesh is its own group (word "fxwib")
-    int fxprops;    // a spell's 3D props kept in the void (word "fxprops"; see void_skip)
-    int fxglow;     // a spell's glow on a figure captured, not dropped with her (word "fxglow"; see fxc_figure_extra)
-    uint32_t fxpropage;  // ... while their mesh is younger than this many presents ("fxpropage=", 900)
-    float sdec, sfwd, sfloor, stol;
-    int fxtav;     // Effects kept only near Tav, as before (default: near Tav or BG3's eye)
-    int screenvoid;  // BG3's own 3D screens: the character over one dark colour (word "screenvoid")
-    int screenlevel; // BG3's own 3D screens: BG3's level drawn behind the character (word "noscreenlevel")
-    int slight;    // BG3's surface decals lit by WoW's ground light (word "noslight": unlit, as before)
-    int newest, lag, wait_us;  // frame pacing (wowbg3_pace.inc.c): newest WoW frame; fixed lag (-1 auto); wait bound
-    float far;  // BG3 surfaces farther than this (metres) never win: Avernus far below the arena
-    int wowraw;    // WoW's code-2 bytes used as they are (the old, washed-out look)
-    float wgamma;  // benilla's `gamma` CVar ramp applied with the decode (1: none)
-    struct timespec seen;
-    uint64_t frames, skipped, why[8];
-} ComposeCfg;
-static ComposeCfg g_cc;
-
-// OUT_DIR/compose present = on. Optional words: "noui" (keep BG3's final picture where WoW shows
-// instead of rebuilding it from the UI target), "light" (add BG3's picture over WoW: effects in
-// front of a dark void), "far=<metres>" (default 60: BG3 surfaces beyond it never cover WoW),
-// "fx" (BG3's effects over WoW, experimental: BG3's level haze comes along; see the effects pass),
-// "bg3tav" (BG3 keeps drawing Tav, instead of leaving her to WoW: see the Tav geometry copy),
-// "fxcopy" (BG3's effects recorded for replay inside WoW: see wowbg3_fxcap.inc.c),
-// "void" (BG3's map off: only characters, effects near Tav and the UI are drawn; see void_pass),
-// "raw" (everything above stays on but BG3's own picture is presented: parity captures),
-// "cpu" (the CPU compositor instead of the GPU one, for comparisons; wowbg3_compose_gpu.inc.c),
-// "fxsync" (the effects readbacks wait at the present, as before; see fxj_main),
-// "wowbar" (WoW's frame kept in video memory, written through the BAR; see wr_main).
-// "camp" (a trip to BG3's camp, world_bridge.py: BG3's own picture with only WoW's interface over it,
-// from frames benilla draws without the world, WBF1 flag 2; see compose_gpu). When the word goes,
-// the backdrop stays until a WoW frame drawn for BG3's camera again arrives (camp_hold).
-// "fxdecals" (BG3's deferred decal draws recorded too; see fxc_draw).
-// "fxsolid" (a spell's unblended pieces in the effects pass captured too; see fxc_solid; "fxsolidlog"
-// logs each recipe and texture it takes, research only), with
-// "fxsolidonly=<hex>[,<hex>]" and "fxsolidskip=" naming recipes by a shader key for research.
-// "fxhl" (a figure's hover highlight captured instead of dropped with her; see fxc_figure_extra. Off
-// by default: BG3 draws that highlight on the character's own skinned meshes, which this does not
-// cover, and a stand-in's BG3 body is the wrong shape for WoW's model anyway).
-// "fxglow" (a spell's glow on a figure captured instead of dropped with her; see glow_draw).
-// "fxwhole" (the effects capture as before: BG3's skinned vertex stream and light index
-// lists copied whole instead of the parts a draw reads, see spv_meta, and draws benilla cannot
-// replay kept, see fxc_unsup_draw).
-// "ground" (WoW's ground drawn into BG3's G-buffer every frame, so BG3's sight overlay, surfaces and
-// decals have ground to work on; see wowbg3_ground.inc.c).
-// "wowraw" (WoW's frame bytes as they are: an earlier version encoded its sRGB target twice,
-// the old look), "wowgamma=<g>" (benilla's `gamma` CVar, default 1; see put_pixel_from_wow).
-// "surf" (with "ground": BG3's ground surfaces, water, grease, fire..., laid onto WoW's ground in the
-// composite with BG3's own look; "surfdbg", "surfpix", "sdec=", "sfwd=", "sfloor=", "stol=", "surfscene", "surfpost", "fxprops", "fxpropage=": see
-// wowbg3_surf.inc.c).
-// "noscreenlevel" (BG3's own 3D screens keep the world mode's voiding, which is what 0.1.0 did: the
-// character stands in an empty void with whatever of the host level the voiding does not reach, his
-// waterfall among it. Without the word the voiding is off while such a screen is open, so BG3 draws
-// the level's own scenery behind the character as stock BG3 does), "screenvoid" (neither: the
-// compositor fills every pixel the character does not cover with one dark colour, see compose_gpu).
-// Whether `line` has `w` as a whole word ("fx" is not in "fxcopy").
-static int has_word(const char* line, const char* w) {
-    size_t n = strlen(w);
-    for (const char* p = strstr(line, w); p; p = strstr(p + 1, w)) {
-        int start = p == line || p[-1] == ' ' || p[-1] == '\t';
-        int end = p[n] == 0 || p[n] == ' ' || p[n] == '\t' || p[n] == '\n' || p[n] == '\r';
-        if (start && end) return 1;
-    }
-    return 0;
-}
-static void compose_config(void) {
-    struct stat st;
-    char line[256] = {0};
-    // No file: off, and every word off with it (an empty line is read). The words used to stay as they were, and
-    // the passes that ask only for their own word (WoW's ground, WoW's depth and picture in BG3's scene) went on
-    // drawing WoW's last frame into BG3's picture: seen in a BG3 level entered from world mode (the camp's level).
-    const int off = stat(outp("/compose"), &st) != 0;
-    if (off) {
-        if (!g_cc.on) return;
-        logf_("compose off");
-        memset(&g_cc.seen, 0, sizeof g_cc.seen);
-    } else {
-        if (st.st_mtim.tv_sec == g_cc.seen.tv_sec && st.st_mtim.tv_nsec == g_cc.seen.tv_nsec) return;
-        g_cc.seen = st.st_mtim;
-        FILE* f = fopen(outp("/compose"), "r");
-        if (!f) return;
-        if (!fgets(line, sizeof line, f)) line[0] = 0;
-        fclose(f);
-    }
-    {
-        const int camp = has_word(line, "camp");
-        if (g_cc.camp && !camp) g_cc.camp_hold = 1;
-        if (camp) g_cc.camp_hold = 0;
-        g_cc.camp = camp;
-    }
-    g_cc.ui = !has_word(line, "noui");
-    g_cc.light = has_word(line, "light");
-    g_cc.fx = has_word(line, "fx");
-    g_cc.bg3tav = has_word(line, "bg3tav");
-    g_cc.fxcopy = has_word(line, "fxcopy");
-    g_cc.void_ = has_word(line, "void");
-    g_cc.raw = has_word(line, "raw");
-    g_cc.cpu = has_word(line, "cpu");
-    g_cc.fxsync = has_word(line, "fxsync");
-    g_cc.fxwhole = has_word(line, "fxwhole");
-    g_cc.wowbar = has_word(line, "wowbar");
-    g_cc.fxdecals = has_word(line, "fxdecals");
-    g_cc.fxsight = has_word(line, "fxsight");
-    g_cc.fxsolid = has_word(line, "fxsolid");
-    g_cc.fxsolidlog = has_word(line, "fxsolidlog");
-    for (int which = 0; which < 2; which++) {
-        const char* w = strstr(line, which ? "fxsolidskip=" : "fxsolidonly=");
-        uint64_t* out = which ? g_cc.solid_skip : g_cc.solid_only;
-        uint32_t* n = which ? &g_cc.n_solid_skip : &g_cc.n_solid_only;
-        *n = 0;
-        for (const char* q = w ? w + 12 : NULL; q && *n < 8; ) {
-            char* end = NULL;
-            uint64_t v = strtoull(q, &end, 16);
-            if (end == q) break;
-            out[(*n)++] = v;
-            q = *end == ',' ? end + 1 : NULL;
-        }
-    }
-    g_cc.fxhl = has_word(line, "fxhl");
-    g_cc.ground = has_word(line, "ground");
-    g_cc.surf = g_cc.ground && has_word(line, "surf");
-    g_cc.surfdbg = has_word(line, "surfdbg");
-    g_cc.surfpix = has_word(line, "surfpix");
-    g_cc.surfscene = has_word(line, "surfscene");
-    g_cc.fxbg = has_word(line, "fxbg");
-    g_cc.fxcal = has_word(line, "fxcal");
-    g_cc.fxbgmax = has_word(line, "fxbgmax");
-    g_cc.fxbgpass = has_word(line, "fxbgraw");  // BG3's final picture as it is, not only what its effects changed
-    g_cc.fxdrop = has_word(line, "fxdrop");
-    g_cc.fxkeep = (has_word(line, "fxkeep") || g_cc.fxdrop || g_cc.fxbg) && !has_word(line, "fxnokeep");
-    g_cc.fxbgfwd = has_word(line, "fxbgfwd");
-    g_cc.wdepth = has_word(line, "wdepth");
-    g_cc.wdfeed = has_word(line, "wdfeed");
-    g_cc.wdfog = has_word(line, "wdfog");
-    g_cc.wdfogst = has_word(line, "wdfogst");
-    g_cc.wdlightlog = has_word(line, "wdlightlog");
-    g_cc.wdbloomlog = has_word(line, "wdbloomlog");
-    g_cc.wdbloom = has_word(line, "wdbloom");
-    g_cc.wdbare = has_word(line, "wdbare");
-    g_cc.fbstale = has_word(line, "fbstale");
-    g_cc.wdjit = has_word(line, "wdjit");
-    g_cc.wdpost = has_word(line, "wdpost");
-    g_cc.wdwlit = has_word(line, "wdwlit");  // WoW's point lights on BG3's own pixels
-    g_cc.wdwfog = has_word(line, "wdwfog");  // WoW's fog on BG3's own pixels (wowbg3_fxbg.inc.c)
-    g_cc.noshade = has_word(line, "noshade");  // WoW's ground shade on BG3's figures off (wowbg3_shade.inc.c)
-    g_cc.wdtable = has_word(line, "wdtable");  // research: WoW's pixels only through the feed's table, never their own colour after BG3's display transform
-    g_cc.wdpostcas = has_word(line, "wdpostcas");
-    g_cc.wdpostdbg = has_word(line, "wdpostdbg");
-    g_cc.wdlatelog = has_word(line, "wdlatelog");  // research: BG3's effects passes and the attack preview's figure (wowbg3_fxbg.inc.c)
-    g_cc.wdpcdbg = has_word(line, "wdpcdbg");  // wdpostcas shows the mask's classes as colours
-    { const char* oc = strstr(line, "wdocc="); g_cc.wdocc = oc ? strtof(oc + 6, NULL) : 1.0f; if (!(g_cc.wdocc >= 0.0f && g_cc.wdocc <= 1.0f)) g_cc.wdocc = 1.0f; }
-    { const char* fd = strstr(line, "wdfogdbg="); g_cc.wdfogdbg = fd ? atoi(fd + 9) : 0; }
-    g_cc.wdlog = has_word(line, "wdlog");
-    g_cc.wdlock = has_word(line, "wdlock");
-    g_cc.wdgcam = has_word(line, "wdgcam");
-    g_cc.wdeyelog = has_word(line, "wdeyelog");
-    g_cc.wdtime = has_word(line, "wdtime");
-    g_cc.wdexplog = has_word(line, "wdexplog");  // patch60
-    g_cc.wdexprd = has_word(line, "wdexprd");
-    { const char* ws = strstr(line, "wdskip="); g_cc.wdskip = ws ? strtoull(ws + 7, NULL, 16) : 0; }
-    { const char* we = strstr(line, "wdexp="); g_cc.wdexp = we ? (float)atof(we + 6) : 0.0f; }
-    { const char* wv = strstr(line, "wdevref="); g_cc.wdevref = wv ? strtof(wv + 8, NULL) : 0.0f; }  // patch61
-    { const char* wv = strstr(line, "wdshade="); g_cc.wdshade = wv ? strtof(wv + 8, NULL) : 0.0f; }  // a test dial
-    // Test dials for the look of a figure's side turned from the sun where WoW's outdoor law gives it the ambient alone
-    // (a question for the maintainer, 2026-11-12; off unless given): wdfloorout=K a neutral floor of light on BG3's character
-    // pixels under the outdoor law as well (the room law has ROOM_FLOOR); wdbackfill=K a fill from the side away from
-    // the sun, K of the sun's diffuse, through the room lobes' shape (wowbg3_fxbg2.frag).
-    { const char* wv = strstr(line, "wdfloorout="); g_cc.wdfloorout = wv ? strtof(wv + 11, NULL) : 0.0f; }
-    { const char* wv = strstr(line, "wdbackfill="); g_cc.wdbackfill = wv ? strtof(wv + 11, NULL) : 0.0f; }
-    { const char* wv = strstr(line, "wdzdbg="); g_cc.wdzdbg = wv ? strtof(wv + 7, NULL) : 0.0f; }  // a test view: BG3's pixels by the eye depth the feed reads for them  // a test dial: the sun's share for a figure in WoW's shade (0: the built-in one)
-    { const char* wa = strstr(line, "wdamb="); g_cc.wdamb = wa ? strtof(wa + 6, NULL) : 0.0f; if (!(g_cc.wdamb >= 0.0f && g_cc.wdamb <= 4.0f)) g_cc.wdamb = 0.0f; }  // WoW's ambient on BG3's pixels
-    if (g_cc.wdepth) { g_cc.fxbg = 1; g_cc.fxbgpass = 1; g_cc.fxbgfwd = 1; }
-    g_cc.surfpost = has_word(line, "surfpost");
-    g_cc.fxwib = has_word(line, "fxwib");
-    g_cc.fxprops = has_word(line, "fxprops");
-    g_cc.fxglow = has_word(line, "fxglow");
-    g_cc.fxpropage = 900;
-    { const char* w = strstr(line, "fxpropage="); if (w) { unsigned long v = strtoul(w + 10, NULL, 10); if (v) g_cc.fxpropage = (uint32_t)v; } }
-    g_cc.slight = !has_word(line, "noslight");
-    g_cc.screenlevel = !has_word(line, "noscreenlevel");
-    g_cc.screenvoid = has_word(line, "screenvoid");
-    g_cc.fxtav = has_word(line, "fxtav");
-    const char* sd = strstr(line, "sdec=");
-    g_cc.sdec = sd ? strtof(sd + 5, NULL) : 1.0f;
-    const char* sf = strstr(line, "sfwd=");
-    g_cc.sfwd = sf ? strtof(sf + 5, NULL) : 1.0f;
-    const char* sl = strstr(line, "sfloor=");
-    g_cc.sfloor = sl ? strtof(sl + 7, NULL) : 0.004f;
-    const char* tl = strstr(line, "stol=");
-    g_cc.stol = tl ? strtof(tl + 5, NULL) : 0.15f;
-    if (!(g_cc.sdec >= 0.0f && g_cc.sdec <= 4.0f)) g_cc.sdec = 1.0f;
-    if (!(g_cc.sfwd >= 0.0f && g_cc.sfwd <= 4.0f)) g_cc.sfwd = 1.0f;
-    if (!(g_cc.sfloor >= 0.0f && g_cc.sfloor <= 1.0f)) g_cc.sfloor = 0.004f;
-    if (!(g_cc.stol > 0.0f && g_cc.stol <= 10.0f)) g_cc.stol = 0.15f;
-    g_cc.newest = has_word(line, "newest");
-    const char* lg = strstr(line, "lag=");
-    g_cc.lag = lg ? atoi(lg + 4) : -1;
-    if (g_cc.lag > 3) g_cc.lag = 3;
-    const char* wt = strstr(line, "wait=");
-    // Default 1 ms (frame rates up to 165: a 6 ms frame cannot wait 3).
-    g_cc.wait_us = wt ? (int)(strtof(wt + 5, NULL) * 1000.0f) : 1000;
-    if (g_cc.wait_us < 0 || g_cc.wait_us > 20000) g_cc.wait_us = 1000;
-    const char* fa = strstr(line, "far=");
-    g_cc.far = fa ? strtof(fa + 4, NULL) : 60.0f;
-    if (!(g_cc.far > 1.0f)) g_cc.far = 60.0f;
-    g_cc.wowraw = has_word(line, "wowraw");
-    const char* wg = strstr(line, "wowgamma=");
-    g_cc.wgamma = wg ? strtof(wg + 9, NULL) : 1.0f;
-    if (!(g_cc.wgamma >= 0.3f && g_cc.wgamma <= 3.0f)) g_cc.wgamma = 1.0f;
-    g_cc.on = !off;
-    if (off) return;
-    logf_("compose: WoW colour %s (gamma %.2f)", g_cc.wowraw ? "raw bytes (wowraw)" : "decoded once (code 2)", g_cc.wgamma);
-    logf_("compose on: ui %d light %d fx %d bg3tav %d fxcopy %d (whole %d) void %d raw %d cpu %d fxsync %d wowbar %d fxsight %d ground %d surf %d (dbg %d pix %d"
-          " decal %.2f forward %.2f floor %.4f tol %.2f m light %d) far %.0f m; pacing %s lag %d wait %.1f ms; screen backdrop %d",
-          g_cc.ui, g_cc.light, g_cc.fx, g_cc.bg3tav, g_cc.fxcopy, g_cc.fxwhole, g_cc.void_, g_cc.raw, g_cc.cpu, g_cc.fxsync, g_cc.wowbar, g_cc.fxsight, g_cc.ground,
-          g_cc.surf, g_cc.surfdbg, g_cc.surfpix, g_cc.sdec, g_cc.sfwd, g_cc.sfloor, g_cc.stol, g_cc.slight, g_cc.far,
-          g_cc.newest ? "off (newest)" : "on", g_cc.lag, g_cc.wait_us / 1000.0, g_cc.screenlevel ? 2 : g_cc.screenvoid);
-}
-
-// ---------------------------------------------------------------- effects pass
-// BG3 draws its transparent effects (spells, particles, glows) into its HDR target in one render
-// pass after lighting, with the scene depth loaded. Copies of that target just before and just
-// after the pass (injected into BG3's own command buffer, outside the pass) tell, per pixel, how
-// much of BG3's picture the effects made; the compositor adds that share over WoW. The pass is
-// the HDR-plus-scene-depth pass with LOAD and the most draws in the last frame, by framebuffer.
-// BG3 keeps a ring of framebuffers (one per frame in flight), so the pass is any of them that
-// drew at least FX_MIN_DRAWS last time (the other HDR-plus-depth passes draw one to five).
-#define FX_MIN_DRAWS 10
-typedef struct { uint64_t fb; uint32_t draws, last; VkFormat fmt; } FxCand;
-static struct {
-    VkImage img[2]; VkDeviceMemory mem[2];
-    VkFormat fmt; uint32_t w, h; int ready, failed;
-    uint64_t fb;                      // set once any pass qualifies
-    FxCand cand[32]; uint32_t ncand;
-    uint64_t copies;
-} g_fx;
-static __thread VkCommandBuffer t_fx_cb;
-static __thread uint64_t t_fx_fb, t_fx_img;
-static __thread uint32_t t_fx_draws;
-static __thread int32_t t_fx_final;
-static __thread int t_fx_copy;
-
-static void barrier_aspect(DeviceData* d, VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
-                           VkImageLayout from, VkImageLayout to);
-static int fx_format(VkFormat f) { return f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_R16G16B16A16_SFLOAT; }
-
-// A pass begins (g_trace_lock held): note the candidate; for the chosen one copy "before".
-static void fx_pass(DeviceData* d, VkCommandBuffer cb, uint64_t fb, uint32_t n, const uint64_t* imgs,
-                    const uint8_t* load, const int32_t* ini, const int32_t* fin) {
-    t_fx_cb = VK_NULL_HANDLE;
-    if (!g_cc.fx || !g_role.depth || !d) return;
-    int depth = 0, colors = 0, at = -1;
-    for (uint32_t k = 0; k < n; k++) {
-        if (imgs[k] == g_role.depth) { depth = 1; continue; }
-        ImgInfo* i = imgs[k] ? TABLE_FIND(g_img, IMG_CAP, imgs[k], 0) : NULL;
-        if (!i) return;
-        colors++;
-        if (fx_format(i->fmt) && i->w == SCENE_W && i->hgt == SCENE_H) at = (int)k;
-    }
-    if (!depth || colors != 1 || at < 0 || load[at] != VK_ATTACHMENT_LOAD_OP_LOAD) return;
-    t_fx_cb = cb; t_fx_fb = fb; t_fx_img = imgs[at]; t_fx_draws = 0; t_fx_final = fin[at]; t_fx_copy = 0;
-    uint32_t last = 0;
-    for (uint32_t k = 0; k < g_fx.ncand; k++) if (g_fx.cand[k].fb == fb) { last = g_fx.cand[k].last; break; }
-    if (last < FX_MIN_DRAWS || !g_fx.ready || ini[at] < 0 || fin[at] < 0) return;
-    ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, imgs[at], 0);
-    if (!i || i->fmt != g_fx.fmt) return;
-    VkImageCopy r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-                     {g_fx.w, g_fx.h, 1}};
-    barrier_aspect(d, cb, (VkImage)imgs[at], VK_IMAGE_ASPECT_COLOR_BIT, (VkImageLayout)ini[at], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    d->CmdCopyImage(cb, (VkImage)imgs[at], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_fx.img[0], VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    barrier_aspect(d, cb, (VkImage)imgs[at], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImageLayout)ini[at]);
-    t_fx_copy = 1;
-}
-// The pass ended (after the driver's end): count its draws; for the chosen one copy "after".
-static void fx_end(DeviceData* d, VkCommandBuffer cb) {
-    if (t_fx_cb != cb) return;
-    t_fx_cb = VK_NULL_HANDLE;
-    pthread_mutex_lock(&g_trace_lock);
-    uint32_t k = 0;
-    while (k < g_fx.ncand && g_fx.cand[k].fb != t_fx_fb) k++;
-    if (k == g_fx.ncand && k < 32) {
-        ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, t_fx_img, 0);
-        g_fx.cand[k] = (FxCand){t_fx_fb, 0, 0, i ? i->fmt : VK_FORMAT_UNDEFINED};
-        g_fx.ncand++;
-    }
-    if (k < 32) g_fx.cand[k].draws += t_fx_draws;
-    pthread_mutex_unlock(&g_trace_lock);
-    if (!t_fx_copy || !d) return;
-    t_fx_copy = 0;
-    VkImageCopy r = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
-                     {g_fx.w, g_fx.h, 1}};
-    barrier_aspect(d, cb, (VkImage)t_fx_img, VK_IMAGE_ASPECT_COLOR_BIT, (VkImageLayout)t_fx_final, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    d->CmdCopyImage(cb, (VkImage)t_fx_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_fx.img[1], VK_IMAGE_LAYOUT_GENERAL, 1, &r);
-    barrier_aspect(d, cb, (VkImage)t_fx_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImageLayout)t_fx_final);
-    g_fx.copies++;
-}
-// At present: the draws each pass made since the last present become its "last" count (a ring
-// framebuffer not drawn this time keeps its count).
-static void fx_present(void) {
-    pthread_mutex_lock(&g_trace_lock);
-    for (uint32_t k = 0; k < g_fx.ncand; k++) {
-        FxCand* c = &g_fx.cand[k];
-        if (c->draws) {
-            c->last = c->draws;
-            if (c->last >= FX_MIN_DRAWS && !g_fx.fb) {
-                g_fx.fb = c->fb; g_fx.fmt = c->fmt;
-                logf_("roles: effects pass format %d (%u draws)", (int)c->fmt, c->last);
-            }
-        }
-        c->draws = 0;
-    }
-    pthread_mutex_unlock(&g_trace_lock);
-}
-
-typedef struct {
-    DeviceData* dev; uint32_t family;
-    VkCommandPool pool; VkCommandBuffer cmd[2]; VkFence fence; VkSemaphore done[3]; uint32_t next_done;
-    VkBuffer buf[5]; VkDeviceMemory mem[5]; void* map[5]; VkDeviceSize size[5];
-} ComposeRes;
-static ComposeRes g_cr;
-
-static int cr_buffer(DeviceData* d, int k, VkDeviceSize size) {
-    if (g_cr.size[k] >= size) return 1;
-    if (g_cr.buf[k]) { d->DestroyBuffer(d->device, g_cr.buf[k], NULL); g_cr.buf[k] = VK_NULL_HANDLE; }
-    if (g_cr.mem[k]) { d->FreeMemory(d->device, g_cr.mem[k], NULL); g_cr.mem[k] = VK_NULL_HANDLE; }
-    g_cr.size[k] = 0;
-    VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL};
-    if (d->CreateBuffer(d->device, &bci, NULL, &g_cr.buf[k]) != VK_SUCCESS) return 0;
-    VkMemoryRequirements req;
-    d->GetBufferMemoryRequirements(d->device, g_cr.buf[k], &req);
-    int32_t type = memory_type(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    if (type < 0) type = memory_type(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (type < 0) return 0;
-    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, (uint32_t)type};
-    if (d->AllocateMemory(d->device, &mai, NULL, &g_cr.mem[k]) != VK_SUCCESS) return 0;
-    if (d->BindBufferMemory(d->device, g_cr.buf[k], g_cr.mem[k], 0) != VK_SUCCESS) return 0;
-    if (d->MapMemory(d->device, g_cr.mem[k], 0, VK_WHOLE_SIZE, 0, &g_cr.map[k]) != VK_SUCCESS) return 0;
-    g_cr.size[k] = size;
-    return 1;
-}
-static int cr_init(DeviceData* d, uint32_t family) {
-    if (g_cr.dev == d && g_cr.family == family) return 1;
-    if (g_cr.dev) return 0;  // one device/queue family only
-    VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL,
-        VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, family};
-    if (d->CreateCommandPool(d->device, &pci, NULL, &g_cr.pool) != VK_SUCCESS) return 0;
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_cr.pool,
-        VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
-    if (d->AllocateCommandBuffers(d->device, &ai, g_cr.cmd) != VK_SUCCESS) return 0;
-    for (int k = 0; k < 2; k++) if (d->setLoaderData && d->setLoaderData(d->device, g_cr.cmd[k]) != VK_SUCCESS) return 0;
-    VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
-    if (d->CreateFence(d->device, &fci, NULL, &g_cr.fence) != VK_SUCCESS) return 0;
-    VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, NULL, 0};
-    for (int k = 0; k < 3; k++) if (d->CreateSemaphore(d->device, &sci, NULL, &g_cr.done[k]) != VK_SUCCESS) return 0;
-    g_cr.dev = d;
-    g_cr.family = family;
-    return 1;
-}
-
-static void barrier_aspect(DeviceData* d, VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
-                           VkImageLayout from, VkImageLayout to) {
-    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT,
-        VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-        img, {aspect, 0, 1, 0, 1}};
-    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-}
-
-// The aspects a layout change of a depth image takes: both of a depth-stencil image (without
-// separateDepthStencilLayouts a barrier must name them together). BG3's depth is D32S8 on AMD, D24S8 on Nvidia: a
-// barrier on the depth aspect alone of the latter lost the device there.
-static VkImageAspectFlags depth_layout_aspects(VkFormat f) {
-    return f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT
-               ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT
-               : VK_IMAGE_ASPECT_DEPTH_BIT;
-}
-static int depth_bytes(VkFormat f) {
-    return (f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT) ? 2 : 4;
-}
-static float depth_value(VkFormat f, const uint8_t* p) {
-    if (f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D32_SFLOAT_S8_UINT) { float v; memcpy(&v, p, 4); return v; }
-    if (f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_D16_UNORM_S8_UINT) { uint16_t v; memcpy(&v, p, 2); return v / 65535.0f; }
-    uint32_t v; memcpy(&v, p, 4); return (float)(v & 0xffffffu) / 16777215.0f;  // D24 in the low bits
-}
-
-// A whole record from a seq-framed file: header at 0, seq at `seqAt`, seq2 at `seq2At`.
-static int read_framed(const char* path, void* out, size_t bytes, int seqAt, int seq2At) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return 0;
-    int ok = 0;
-    for (int tries = 0; tries < 3 && !ok; tries++) {
-        if (fseek(f, 0, SEEK_SET) || fread(out, 1, bytes, f) != bytes) break;
-        uint32_t a, b, c;
-        memcpy(&a, (uint8_t*)out + seqAt, 4);
-        memcpy(&b, (uint8_t*)out + seq2At, 4);
-        if (a == 0 || a != b) continue;
-        if (fseek(f, 0, SEEK_SET) || fread(&c, 1, 4, f) != 4) break;
-        uint32_t hdr[2];
-        if (fseek(f, 0, SEEK_SET) || fread(hdr, 1, 8, f) != 8) break;
-        ok = hdr[1] == a;  // unchanged while we read
-    }
-    fclose(f);
-    return ok;
-}
-
+// The CPU compositor's own: two command contexts (the readback, the write back), a fence and five mapped buffers
+// (BG3's picture, its depth, its HUD, the two effects copies). Made after the GPU layer's table (cr_init below).
 static uint8_t* g_wow;      // WoW frame file contents
 static size_t g_wow_cap;
 
@@ -1565,27 +961,6 @@ static void put_pixel_from_wow(uint8_t* bgra, const uint8_t* wow, uint32_t code)
     else { bgra[0] = wow[2]; bgra[1] = wow[1]; bgra[2] = wow[0]; }
 }
 
-// The two effects copies, device-local, kept in GENERAL (made at the present that chose the pass;
-// BG3's command buffers start copying into them from the next frame).
-static int fx_create(DeviceData* d) {
-    if (!d->GetImageMemoryRequirements || !d->BindImageMemory) return 0;
-    g_fx.w = SCENE_W; g_fx.h = SCENE_H;
-    for (int k = 0; k < 2; k++) {
-        VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, g_fx.fmt,
-            {g_fx.w, g_fx.h, 1}, 1, 1, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, NULL,
-            VK_IMAGE_LAYOUT_UNDEFINED};
-        if (d->CreateImage(d->device, &ci, NULL, &g_fx.img[k]) != VK_SUCCESS) return 0;
-        VkMemoryRequirements req;
-        d->GetImageMemoryRequirements(d->device, g_fx.img[k], &req);
-        int32_t type = memory_type(d, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (type < 0) return 0;
-        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, (uint32_t)type};
-        if (d->AllocateMemory(d->device, &mai, NULL, &g_fx.mem[k]) != VK_SUCCESS) return 0;
-        if (d->BindImageMemory(d->device, g_fx.img[k], g_fx.mem[k], 0) != VK_SUCCESS) return 0;
-    }
-    return 1;
-}
 static float uf11(uint32_t v) {
     uint32_t e = (v >> 6) & 31, m = v & 63;
     return e == 0 ? ldexpf((float)m / 64.0f, -14) : ldexpf(1.0f + (float)m / 64.0f, (int)e - 15);
@@ -1604,37 +979,247 @@ static float hdr_sum(VkFormat f, const uint8_t* p) {
     return half_to_float(h[0]) + half_to_float(h[1]) + half_to_float(h[2]);
 }
 
-// Skips are counted by reason (1 roles, 2 camera, 3 WoW header, 4 WoW size, 5 WoW frame, 6-7 resources).
-#define SKIP(r) { g_cc.skipped++; g_cc.why[(r) & 7]++; \
+// Why WoW's picture is not composited, in words: one line each time the reason changes (a stop before the reader or
+// before a frame used to be silent, or "reason 2" alone: on Windows every present stopped at the camera record for a
+// whole run and nothing said so). NULL: a frame was composited, so the next stop is logged again. `why` is a literal.
+static void compose_why(const char* why) {
+    static const char* last;
+    if (why == last) return;
+    last = why;
+    if (why) logf_("compose: WoW's picture not composited: %s", why);
+    else logf_("compose: WoW's picture composited again");
+}
+// The skip reasons' words (1 roles, 2 camera, 3 WoW header, 4 WoW size, 5 WoW frame, 6-7 resources).
+static const char* const g_skip_why[8] = {
+    "?",
+    "BG3's scene depth or HUD is not known yet (no G-buffer pass at the screen's size, no submit using it yet), or the "
+    "picture is not the size they were found at",
+    "no camera record from the main plugin (link/bg3cam.bin: it is written while the mod's Lua leads the camera; "
+    "host.log says lead: on, or why the camera was refused)",
+    "no whole WoW frame (benilla's frames: none written yet, or every one older than a second)",
+    "WoW's frame is not the size of BG3's picture",
+    "WoW's frame changed while it was read",
+    "the compositor's command buffers or fence could not be made",
+    "the compositor's buffers could not be made"};
+// Skips are counted by reason (g_skip_why).
+#define SKIP(r) { g_cc.skipped++; g_cc.why[(r) & 7]++; compose_why(g_skip_why[(r) & 7]); \
     if (g_cc.skipped % 300 == 1) logf_("compose: skipping (reason %d; %llu skipped, %llu frames; depth %llx l%d ui %llx l%d ext %ux%u)", (r), \
         (unsigned long long)g_cc.skipped, (unsigned long long)g_cc.frames, (unsigned long long)g_role.depth, g_role.dlayout, \
         (unsigned long long)g_role.ui, g_role.ulayout, g_role.ew, g_role.eh); \
-    return VK_NULL_HANDLE; }
+    return; }
 
+#ifndef WOWBG3_METAL
+#include "../gpu/wowbg3_gpu_vk.inc.c"
+#else
+#include "../gpu/wowbg3_gpu_mtl.inc.m"  // the table on Metal
+#endif
+#include "../gpu/wowbg3_gpu_rec.inc.c"  // the test bench's frame recorder in front of the table (off unless WOWBG3_WBREC is set)
+#include "../gpu/wowbg3_gpu_util.inc.c"
+
+// A buffer that GPU work already submitted or recorded may still read (bound in BG3's frames, the source of a copy of
+// ours) grows by a new one; the old one is freed WBUF_RETIRE presents later (wbuf_retire_sweep), never at once. wbuf_fit
+// freed it at once: a resolution raised in BG3's options makes WoW's frames larger (benilla follows BG3's size), and the
+// frames BG3 had in flight still read the destroyed buffer (WoW's frame for the feed and the depth, the surfaces' copy).
+// The new buffer is made while the old one lives, so it never takes the old one's handle and a set that names the old
+// one is always written again.
+#define WBUF_RETIRE 8
+static struct { wb_buf b; uint64_t at; } g_wbuf_old[32];
+static pthread_mutex_t g_wbuf_old_m = PTHREAD_MUTEX_INITIALIZER;
+// A buffer of ours that GPU work may still read, handed over to be freed WBUF_RETIRE presents from now.
+static void wbuf_retire(wb_buf b) {
+    if (!b) return;
+    pthread_mutex_lock(&g_wbuf_old_m);
+    int k = -1;
+    for (int j = 0; j < 32 && k < 0; j++) if (!g_wbuf_old[j].b) k = j;
+    if (k >= 0) { g_wbuf_old[k].b = b; g_wbuf_old[k].at = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED); }
+    pthread_mutex_unlock(&g_wbuf_old_m);
+    if (k < 0) logf_("wbuf: no room to retire a buffer that grew: it is kept (a leak, not a fault)");
+}
+static int wbuf_grow(WBuf* w, uint64_t bytes, uint32_t use) {
+    if (w->b && w->size >= bytes) return 1;
+    const wb_buf nb = GPU->buf_make(bytes, use);
+    if (!nb) return 0;
+    wbuf_retire(w->b);
+    w->b = nb;
+    w->size = bytes;
+    return 1;
+}
+static void wbuf_retire_sweep(void) {  // at a present
+    const uint64_t pr = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_wbuf_old_m);
+    for (int j = 0; j < 32; j++)
+        if (g_wbuf_old[j].b && pr - g_wbuf_old[j].at > WBUF_RETIRE) { GPU->buf_free(g_wbuf_old[j].b); g_wbuf_old[j].b = 0; }
+    pthread_mutex_unlock(&g_wbuf_old_m);
+}
+
+// ---------------------------------------------------------------- effects pass
+// BG3 draws its transparent effects (spells, particles, glows) into its HDR target in one render
+// pass after lighting, with the scene depth loaded. Copies of that target just before and just
+// after the pass (injected into BG3's own command buffer, outside the pass) tell, per pixel, how
+// much of BG3's picture the effects made; the compositor adds that share over WoW. The pass is
+// the HDR-plus-scene-depth pass with LOAD and the most draws in the last frame, by framebuffer.
+// BG3 keeps a ring of framebuffers (one per frame in flight), so the pass is any of them that
+// drew at least FX_MIN_DRAWS last time (the other HDR-plus-depth passes draw one to five).
+#define FX_MIN_DRAWS 10
+typedef struct { uint64_t fb; uint32_t draws, last; VkFormat fmt; } FxCand;
+static struct {
+    wb_img img[2];
+    VkFormat fmt; uint32_t w, h; int ready, failed;
+    uint64_t fb;                      // set once any pass qualifies
+    FxCand cand[32]; uint32_t ncand;
+    uint64_t copies;
+} g_fx;
+static __thread wb_cmd t_fx_cb;
+static __thread uint64_t t_fx_fb, t_fx_img;
+static __thread uint32_t t_fx_draws;
+static __thread int32_t t_fx_final;
+static __thread int t_fx_copy;
+
+static int fx_format(VkFormat f) { return f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || f == VK_FORMAT_R16G16B16A16_SFLOAT; }
+
+// A pass begins (g_trace_lock held): note the candidate; for the chosen one copy "before".
+static void fx_pass(wb_cmd cb, uint64_t fb, uint32_t n, const uint64_t* imgs,
+                    const uint8_t* load, const int32_t* ini, const int32_t* fin) {
+    t_fx_cb = 0;
+    if (!g_cc.fx || !g_role.depth) return;
+    int depth = 0, colors = 0, at = -1;
+    for (uint32_t k = 0; k < n; k++) {
+        if (imgs[k] == g_role.depth) { depth = 1; continue; }
+        ImgInfo* i = imgs[k] ? TABLE_FIND(g_img, IMG_CAP, imgs[k], 0) : NULL;
+        if (!i) return;
+        colors++;
+        if (fx_format(i->fmt) && i->w == SCENE_W && i->hgt == SCENE_H) at = (int)k;
+    }
+    if (!depth || colors != 1 || at < 0 || load[at] != VK_ATTACHMENT_LOAD_OP_LOAD) return;
+    t_fx_cb = cb; t_fx_fb = fb; t_fx_img = imgs[at]; t_fx_draws = 0; t_fx_final = fin[at]; t_fx_copy = 0;
+    uint32_t last = 0;
+    for (uint32_t k = 0; k < g_fx.ncand; k++) if (g_fx.cand[k].fb == fb) { last = g_fx.cand[k].last; break; }
+    if (last < FX_MIN_DRAWS || !g_fx.ready || ini[at] < 0 || fin[at] < 0) return;
+    ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, imgs[at], 0);
+    if (!i || i->fmt != g_fx.fmt) return;
+    GPU->copy_host_img(cb, imgs[at], (uint32_t)ini[at] + 1, g_fx.img[0], g_fx.w, g_fx.h);
+    t_fx_copy = 1;
+}
+// The pass ended (after the driver's end): count its draws; for the chosen one copy "after".
+static void fx_end(wb_cmd cb) {
+    if (t_fx_cb != cb) return;
+    t_fx_cb = 0;
+    pthread_mutex_lock(&g_trace_lock);
+    uint32_t k = 0;
+    while (k < g_fx.ncand && g_fx.cand[k].fb != t_fx_fb) k++;
+    if (k == g_fx.ncand && k < 32) {
+        ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, t_fx_img, 0);
+        g_fx.cand[k] = (FxCand){t_fx_fb, 0, 0, i ? i->fmt : VK_FORMAT_UNDEFINED};
+        g_fx.ncand++;
+    }
+    if (k < 32) g_fx.cand[k].draws += t_fx_draws;
+    pthread_mutex_unlock(&g_trace_lock);
+    if (!t_fx_copy) return;
+    t_fx_copy = 0;
+    GPU->copy_host_img(cb, t_fx_img, (uint32_t)t_fx_final + 1, g_fx.img[1], g_fx.w, g_fx.h);
+    g_fx.copies++;
+}
+// At present: the draws each pass made since the last present become its "last" count (a ring
+// framebuffer not drawn this time keeps its count).
+static void fx_present(void) {
+    pthread_mutex_lock(&g_trace_lock);
+    for (uint32_t k = 0; k < g_fx.ncand; k++) {
+        FxCand* c = &g_fx.cand[k];
+        if (c->draws) {
+            c->last = c->draws;
+            if (c->last >= FX_MIN_DRAWS && !g_fx.fb) {
+                g_fx.fb = c->fb; g_fx.fmt = c->fmt;
+                logf_("roles: effects pass format %d (%u draws)", (int)c->fmt, c->last);
+            }
+        }
+        c->draws = 0;
+    }
+    pthread_mutex_unlock(&g_trace_lock);
+}
+
+
+#ifndef WOWBG3_METAL  // the Vulkan host's own
+// Copies one presented image to a request's file; returns the semaphore the real present must wait on, or null.
+static VkSemaphore capture_image(QueueData* q, SwapchainData* c, uint32_t index, const VkPresentInfoKHR* info) {
+    const uint64_t size = (uint64_t)c->extent.width * c->extent.height * 4;
+    WStage* s = wstage_for((uint64_t)(uintptr_t)q->queue, size);
+    if (!s) { logf_("capture: staging unavailable"); return VK_NULL_HANDLE; }
+    GPU->cmd_begin(s->cmd);
+    GPU->copy_host_img_buf(s->cmd, (uint64_t)c->images[index], GPU->host_present_state(), s->buf.b, 0, c->extent.width, c->extent.height);
+    VkSemaphore done = VK_NULL_HANDLE;
+    const VkbPresent pres = {q->queue, info, &done};
+    GPU->fence_reset(s->fence);
+    if (!GPU->present_submit((uint64_t)(uintptr_t)&pres, s->cmd, s->fence)) {
+        logf_("capture: submit failed");
+        return VK_NULL_HANDLE;
+    }
+    // Stall only while capturing: the copy is read back before the frame is shown.
+    GPU->fence_wait(s->fence, 2000000000ull);
+    char path[160];
+    snprintf(path, sizeof path, "%s/%s-%04d.raw", out_dir(), g_req.tag, g_req.frames_written);
+    FILE* f = fopen(path, "wb");
+    if (f) {
+        fwrite(wbuf_map(&s->buf), 1, (size_t)size, f);
+        fclose(f);
+    }
+    snprintf(path, sizeof path, "%s/%s.json", out_dir(), g_req.tag);
+    FILE* j = fopen(path, g_req.frames_written == 0 ? "w" : "a");
+    if (j) {
+        fprintf(j, "{\"frame\":%d,\"present\":%llu,\"time\":%.6f,\"width\":%u,\"height\":%u,\"format\":%d}\n",
+                g_req.frames_written, (unsigned long long)g_req.presents, now_s(), c->extent.width,
+                c->extent.height, (int)c->format);
+        fclose(j);
+    }
+    g_req.frames_written++;
+    return done;
+}
+#endif  // !WOWBG3_METAL
 #include "wowbg3_compose_gpu.inc.c"
 
+typedef struct { uint64_t hq; wb_cmd cmd[2]; wb_fence fence; WBuf buf[5]; } ComposeRes;
+static ComposeRes g_cr;
+static int cr_buffer(int k, uint64_t size) { return wbuf_fit(&g_cr.buf[k], size, WB_BUF_COPY_SRC | WB_BUF_COPY_DST | WB_BUF_HOST); }
+static int cr_init(uint64_t hq) {
+    if (g_cr.hq) return g_cr.hq == hq;  // one queue only
+    for (int k = 0; k < 2; k++) if (!g_cr.cmd[k] && !(g_cr.cmd[k] = GPU->cmd_make(hq))) return 0;
+    if (!g_cr.fence && !(g_cr.fence = GPU->fence_make(0))) return 0;
+    g_cr.hq = hq;
+    return 1;
+}
+// The two effects copies, device-local (made at the present that chose the pass; BG3's command buffers start
+// copying into them from the next frame).
+static int fx_create(void) {
+    g_fx.w = SCENE_W; g_fx.h = SCENE_H;
+    const wb_img_desc d = {.w = g_fx.w, .h = g_fx.h, .depth = 1, .mips = 1, .layers = 1, .samples = 1, .fmt = vkb_wb_fmt(g_fx.fmt),
+                           .usage = WB_USE_COPY_SRC | WB_USE_COPY_DST | WB_USE_MIXED};
+    for (int k = 0; k < 2; k++) if (!g_fx.img[k] && !(g_fx.img[k] = GPU->img_make(&d))) return 0;
+    return 1;
+}
+
 // Returns a semaphore the present must wait on, or null (frame untouched).
-static VkSemaphore compose_frame(QueueData* q, SwapchainData* c, uint32_t index, const VkPresentInfoKHR* info) {
-    {  // the GPU compositor, unless it does not apply (wowbg3_compose_gpu.inc.c)
-        VkSemaphore s = VK_NULL_HANDLE;
-        if (compose_gpu(q, c, index, info, &s) >= 0) return s;
-    }
+// A present of BG3's (g_lock and g_trace_lock held): composed in place, or left untouched. The work is tied to the
+// present through pr->present (present_submit).
+static void compose_frame(const wb_present* pr) {
+    if (compose_gpu(pr) >= 0) return;  // the GPU compositor, unless it does not apply (wowbg3_compose_gpu.inc.c)
     // A screen's dark backdrop is the GPU path's work: the CPU path has no rule for it and WoW's
     // frame does not belong on such a screen, so BG3's own picture is presented as it is.
     // The same for a trip to camp and the wait after it: the rule is the GPU path's.
-    if (g_screen || g_cc.camp || g_cc.camp_hold) return VK_NULL_HANDLE;
-    DeviceData* d = q->dev;
-    if (c->format != VK_FORMAT_B8G8R8A8_UNORM && c->format != VK_FORMAT_B8G8R8A8_SRGB) return VK_NULL_HANDLE;
-    VkImage depth = (VkImage)g_role.depth;
-    VkImage ui = g_cc.ui && g_role.ulayout >= 0 ? (VkImage)g_role.ui : VK_NULL_HANDLE;
+    if (g_screen || g_cc.camp || g_cc.camp_hold) { compose_why("a BG3 screen or a trip to camp, and the GPU path did not take it"); return; }
+    if (pr->fmt != WB_FMT_BGRA8 && pr->fmt != WB_FMT_BGRA8_SRGB) { compose_why("BG3 presents a format neither path takes"); return; }
+    if (!GPU->present_waits()) {  // the CPU merge reads BG3's picture back before the present: not where that cannot be waited for
+        compose_why("the GPU path did not take this present and the CPU path cannot wait for BG3's picture on this host");
+        return;
+    }
+    const uint64_t depth = g_role.depth;
+    const uint64_t ui = g_cc.ui && g_role.ulayout >= 0 ? g_role.ui : 0;
     VkImageLayout dlayout = (VkImageLayout)g_role.dlayout, ulayout = (VkImageLayout)g_role.ulayout;
-    VkFormat dfmt = g_role.dfmt, ufmt = g_role.ufmt;
-    if (!depth || g_role.dlayout < 0 || g_role.ew != c->extent.width || g_role.eh != c->extent.height) SKIP(1)
+    const wb_format dfmt = g_role.dfmt, ufmt = g_role.ufmt;
+    if (!depth || g_role.dlayout < 0 || g_role.ew != pr->w || g_role.eh != pr->h) SKIP(1)
     // Inputs from the other processes first: skip the frame if either is missing or torn.
     uint8_t cam[96];
     if (!read_framed(bg3cam_path(), cam, sizeof cam, 4, 64)) SKIP(2)
     uint8_t hdr[64], hb[64];
-    int ok0 = read_framed(wow_frame(0), hdr, sizeof hdr, 4, 56), ok1 = read_framed(wow_frame(1), hb, sizeof hb, 4, 56);
+    int ok0 = wow_slot_header(0, hdr), ok1 = wow_slot_header(1, hb);  // the files, or Windows' shared memory
     int slot = 0;
     if (ok1) {
         uint32_t s0 = 0, s1; memcpy(&s1, hb + 4, 4);
@@ -1647,87 +1232,79 @@ static VkSemaphore compose_frame(QueueData* q, SwapchainData* c, uint32_t index,
     memcpy(&ww, hdr + 8, 4); memcpy(&wh, hdr + 12, 4); memcpy(&code, hdr + 16, 4);
     memcpy(&cbpr, hdr + 20, 4); memcpy(&dbpr, hdr + 24, 4); memcpy(&wnear, hdr + 28, 4); memcpy(&wzoff, hdr + 32, 4);
     if (!(wzoff > -100.0f && wzoff < 100.0f)) wzoff = 0;
-    if (ww != c->extent.width || wh != c->extent.height || code == 0 || code > 5) SKIP(4)
+    if (ww != pr->w || wh != pr->h || code == 0 || code > 5) SKIP(4)
     const uint32_t wbpt = code == 5 ? 8 : 4;
     srgb_lut();
     dec2_lut(g_cc.wgamma);
     size_t wbytes = 64 + (size_t)cbpr * wh + (size_t)dbpr * wh;
     if (g_wow_cap < wbytes) { free(g_wow); g_wow = malloc(wbytes); g_wow_cap = g_wow ? wbytes : 0; }
-    if (!g_wow || !read_framed(wow_frame(slot), g_wow, wbytes, 4, 56)) SKIP(5)
+    if (!g_wow || !wow_slot_read(slot, g_wow, wbytes)) SKIP(5)
     float P22, P32, P23, P33;
     memcpy(&P22, cam + 80, 4); memcpy(&P32, cam + 84, 4); memcpy(&P23, cam + 88, 4); memcpy(&P33, cam + 92, 4);
 
-    if (!cr_init(d, q->family)) SKIP(6)
-    const uint32_t W = c->extent.width, H = c->extent.height;
-    const int db = depth_bytes(dfmt);
-    if (!cr_buffer(d, 0, (VkDeviceSize)W * H * 4) || !cr_buffer(d, 1, (VkDeviceSize)W * H * db) ||
-        (ui && !cr_buffer(d, 2, (VkDeviceSize)W * H * 4))) SKIP(7)
+    if (!cr_init(pr->hq)) SKIP(6)
+    const uint32_t W = pr->w, H = pr->h;
+    // The copies below are W x H and not clamped: an image of another size (an upscaled scene's depth, a HUD role from
+    // before a size change) is never copied (compose_gpu does the same).
+    {
+        wb_host_img si;
+        const int dok = GPU->host_img(depth, &si) && si.w == W && si.hgt == H;
+        const int uok = !ui || (GPU->host_img(ui, &si) && si.w == W && si.hgt == H);
+        if (!dok || !uok) {
+            static uint64_t n;
+            if (++n <= 8 || n % 300 == 0)
+                logf_("compose: the %s image is not the picture's size %ux%u: not copied, the frame left as BG3 drew it (%llu times)", dok ? "HUD" : "scene depth", W, H, (unsigned long long)n);
+            SKIP(1)
+        }
+    }
+    const int db = wb_depth_bytes(dfmt);
+    if (!cr_buffer(0, (uint64_t)W * H * 4) || !cr_buffer(1, (uint64_t)W * H * db) || (ui && !cr_buffer(2, (uint64_t)W * H * 4))) SKIP(7)
     // Effects: make the copies' images once a pass is chosen; read them back once BG3 copies.
     int fx_new = 0;
     if (g_cc.fx && g_fx.fb && !g_fx.ready && !g_fx.failed && fx_format(g_fx.fmt)) {
-        if (fx_create(d)) fx_new = 1;
+        if (fx_create()) fx_new = 1;
         else { g_fx.failed = 1; logf_("fx: cannot make the copy images; effects off"); }
     }
     const int fxbpt = g_fx.fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     int fx = g_cc.fx && g_fx.ready && g_fx.copies > 0 && g_fx.w == W && g_fx.h == H &&
-             cr_buffer(d, 3, (VkDeviceSize)W * H * fxbpt) && cr_buffer(d, 4, (VkDeviceSize)W * H * fxbpt);
+             cr_buffer(3, (uint64_t)W * H * fxbpt) && cr_buffer(4, (uint64_t)W * H * fxbpt);
 
     // Pass 1: read back BG3's final picture, scene depth and UI.
-    VkCommandBuffer cmd = g_cr.cmd[0];
-    d->ResetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    d->BeginCommandBuffer(cmd, &bi);
-    VkImage img = c->images[index];
-    barrier_aspect(d, cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy rc = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
-    d->CmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_cr.buf[0], 1, &rc);
-    barrier_aspect(d, cmd, depth, depth_layout_aspects(dfmt), dlayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy rd = {0, 0, 0, {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
-    d->CmdCopyImageToBuffer(cmd, depth, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_cr.buf[1], 1, &rd);
-    barrier_aspect(d, cmd, depth, depth_layout_aspects(dfmt), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dlayout);
-    if (ui) {
-        barrier_aspect(d, cmd, ui, VK_IMAGE_ASPECT_COLOR_BIT, ulayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        d->CmdCopyImageToBuffer(cmd, ui, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_cr.buf[2], 1, &rc);
-        barrier_aspect(d, cmd, ui, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ulayout);
-    }
-    if (fx_new) {
-        for (int k = 0; k < 2; k++)
-            barrier_aspect(d, cmd, g_fx.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
-    }
+    wb_cmd cmd = g_cr.cmd[0];
+    GPU->cmd_begin_present(cmd, pr->present);
+    const uint64_t img = pr->img;
+    GPU->copy_host_img_buf(cmd, img, GPU->host_present_state(), g_cr.buf[0].b, 0, W, H);
+    GPU->copy_host_img_buf(cmd, depth, (uint32_t)dlayout + 1, g_cr.buf[1].b, 0, W, H);
+    if (ui) GPU->copy_host_img_buf(cmd, ui, (uint32_t)ulayout + 1, g_cr.buf[2].b, 0, W, H);
     if (fx) {
         for (int k = 0; k < 2; k++) {
-            barrier_aspect(d, cmd, g_fx.img[k], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
-            d->CmdCopyImageToBuffer(cmd, g_fx.img[k], VK_IMAGE_LAYOUT_GENERAL, g_cr.buf[3 + k], 1, &rc);
+            GPU->barrier_img(cmd, g_fx.img[k], WB_ST_COPY_DST, WB_ST_COPY_SRC);  // after BG3's copies into it
+            GPU->copy_img_buf(cmd, g_fx.img[k], g_cr.buf[3 + k].b, 0, W, H);
         }
     }
-    barrier_aspect(d, cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    d->EndCommandBuffer(cmd);
-    VkPipelineStageFlags stages[16];
-    uint32_t waits = info->waitSemaphoreCount > 16 ? 16 : info->waitSemaphoreCount;
-    for (uint32_t i = 0; i < waits; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, waits, info->pWaitSemaphores, stages, 1, &cmd, 0, NULL};
-    d->ResetFences(d->device, 1, &g_cr.fence);
-    if (d->QueueSubmit(q->queue, 1, &si, g_cr.fence) != VK_SUCCESS) { logf_("compose: submit 1 failed"); return VK_NULL_HANDLE; }
-    d->WaitForFences(d->device, 1, &g_cr.fence, VK_TRUE, 2000000000ull);
+    // After what BG3 submitted for this picture; the write back below runs after it, and the present after that.
+    GPU->fence_reset(g_cr.fence);
+    if (!GPU->present_submit(pr->present, cmd, g_cr.fence)) { logf_("compose: submit 1 failed"); return; }
+    GPU->fence_wait(g_cr.fence, 2000000000ull);
     if (fx_new) { g_fx.ready = 1; logf_("fx: copy images ready (%ux%u format %d)", W, H, (int)g_fx.fmt); }
     if (fx && g_fx_dump_request) {
         g_fx_dump_request = 0;
         const char* names[2] = {outp("/fxa.raw"), outp("/fxb.raw")};
         for (int k = 0; k < 2; k++) {
             FILE* f = fopen(names[k], "wb");
-            if (f) { fwrite(g_cr.map[3 + k], 1, (size_t)W * H * fxbpt, f); fclose(f); }
+            if (f) { fwrite(wbuf_map(&g_cr.buf[3 + k]), 1, (size_t)W * H * fxbpt, f); fclose(f); }
         }
         FILE* f = fopen(outp("/fxo.raw"), "wb");
-        if (f) { fwrite(g_cr.map[0], 1, (size_t)W * H * 4, f); fclose(f); }
+        if (f) { fwrite(wbuf_map(&g_cr.buf[0]), 1, (size_t)W * H * 4, f); fclose(f); }
         logf_("fx: dumped before/after/final");
     }
 
     // CPU merge. Where BG3's surface (Tav, props) is nearer than WoW's, BG3's final picture stays.
     // Elsewhere: UI over WoW, out = ui.rgb + wow * (1 - ui.a) (the UI target is premultiplied);
     // with "light", BG3's picture minus its UI is added over WoW (effects over a dark void).
-    uint8_t* out = g_cr.map[0];
-    const uint8_t* dep = g_cr.map[1];
-    const uint8_t* up = ui ? g_cr.map[2] : NULL;
+    uint8_t* out = wbuf_map(&g_cr.buf[0]);
+    const uint8_t* dep = wbuf_map(&g_cr.buf[1]);
+    const uint8_t* up = ui ? wbuf_map(&g_cr.buf[2]) : NULL;
     if (up && !g_role.fin_seen) {
         // Only while the UI is still guessed by draw count (no final pass seen yet): BG3 also draws
         // HUD-sized panel caches that are not premultiplied (colour above alpha in most of it); the
@@ -1747,10 +1324,10 @@ static VkSemaphore compose_frame(QueueData* q, SwapchainData* c, uint32_t index,
             up = NULL;
         }
     }
-    const uint8_t* fa = fx ? g_cr.map[3] : NULL;
-    const uint8_t* fb = fx ? g_cr.map[4] : NULL;
+    const uint8_t* fa = fx ? wbuf_map(&g_cr.buf[3]) : NULL;
+    const uint8_t* fb = fx ? wbuf_map(&g_cr.buf[4]) : NULL;
     uint64_t fx_px = 0;
-    const int urgba = ufmt == VK_FORMAT_R8G8B8A8_UNORM;
+    const int urgba = ufmt == WB_FMT_RGBA8;
     const uint8_t* wc = g_wow + 64;
     const uint8_t* wd = g_wow + 64 + (size_t)cbpr * wh;
     const float yd = 0.9144f;
@@ -1759,7 +1336,7 @@ static VkSemaphore compose_frame(QueueData* q, SwapchainData* c, uint32_t index,
         for (uint32_t x = 0; x < W; x++) {
             size_t i = (size_t)y * W + x;
             uint8_t* o = out + i * 4;
-            float dv = depth_value(dfmt, dep + i * db);
+            float dv = wb_depth_value(dfmt, dep + i * db);
             float denom = dv * P23 - P22;
             float bz = fabsf(denom) > 1e-12f ? (P32 - dv * P33) / denom : 1e30f;
             if (!(bz > 0)) bz = 1e30f;
@@ -1805,56 +1382,37 @@ static VkSemaphore compose_frame(QueueData* q, SwapchainData* c, uint32_t index,
 
     // Pass 2: write the merged picture back and present it.
     cmd = g_cr.cmd[1];
-    d->ResetCommandBuffer(cmd, 0);
-    d->BeginCommandBuffer(cmd, &bi);
-    d->CmdCopyBufferToImage(cmd, g_cr.buf[0], img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rc);
-    barrier_aspect(d, cmd, img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    d->EndCommandBuffer(cmd);
-    VkSemaphore done = g_cr.done[g_cr.next_done++ % 3];
-    VkSubmitInfo s2 = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cmd, 1, &done};
-    if (d->QueueSubmit(q->queue, 1, &s2, VK_NULL_HANDLE) != VK_SUCCESS) { logf_("compose: submit 2 failed"); return VK_NULL_HANDLE; }
+    GPU->cmd_begin_present(cmd, pr->present);
+    GPU->copy_buf_host_img(cmd, g_cr.buf[0].b, img, GPU->host_present_state(), W, H);
+    if (!GPU->present_submit(pr->present, cmd, 0)) { logf_("compose: submit 2 failed"); return; }
+    compose_why(NULL);
     if (++g_cc.frames % 300 == 1)
         logf_("compose: %llu frames, %llu skipped, ui %s (%s, %llu changes), wow %.1f%% of pixels, effects %.2f%%, layouts d%d u%d",
               (unsigned long long)g_cc.frames, (unsigned long long)g_cc.skipped, up ? "yes" : "no",
               g_role.fin_seen ? "final pass" : "guessed", (unsigned long long)g_role.switches,
               100.0 * wow_px / ((double)W * H), 100.0 * fx_px / ((double)W * H), (int)dlayout, (int)ulayout);
-    return done;
 }
 
-static void dump_image(QueueData* q, const VkPresentInfoKHR* info) {
-    DeviceData* d = q->dev;
+static void dump_image(uint64_t hq) {
     g_dump.armed = 0;
     ImgInfo* found = NULL;
     for (uint32_t k = 0; k < IMG_CAP && g_img; k++) if (g_img[k].h && g_img[k].id == g_dump.id) { found = &g_img[k]; break; }
     if (!found) { logf_("dump: image %u not known", g_dump.id); return; }
     int depth = is_depth_format(found->fmt);
-    VkImageAspectFlags aspect = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageAspectFlags lay_aspect = depth ? depth_layout_aspects(found->fmt) : aspect;  // the copy reads depth alone
-    VkDeviceSize size = (VkDeviceSize)found->w * found->hgt * 8;
-    Staging* st = staging_for(d, q->family, size);
+    WStage* st = wstage_for(hq, (uint64_t)found->w * found->hgt * 8);
     if (!st) return;
-    d->ResetCommandBuffer(st->cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    d->BeginCommandBuffer(st->cmd, &bi);
-    VkImage img = (VkImage)found->h;
-    barrier_aspect(d, st->cmd, img, lay_aspect, (VkImageLayout)g_dump.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy r = {0, 0, 0, {aspect, 0, 0, 1}, {0, 0, 0}, {found->w, found->hgt, 1}};
-    d->CmdCopyImageToBuffer(st->cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st->buffer, 1, &r);
-    barrier_aspect(d, st->cmd, img, lay_aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (VkImageLayout)g_dump.layout);
-    d->EndCommandBuffer(st->cmd);
-    (void)info;
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &st->cmd, 0, NULL};
-    d->ResetFences(d->device, 1, &st->fence);
-    if (d->QueueSubmit(q->queue, 1, &si, st->fence) != VK_SUCCESS) { logf_("dump: submit failed"); return; }
-    d->WaitForFences(d->device, 1, &st->fence, VK_TRUE, 2000000000ull);
+    GPU->cmd_begin(st->cmd);
+    GPU->copy_host_img_buf(st->cmd, found->h, (uint32_t)g_dump.layout + 1, st->buf.b, 0, found->w, found->hgt);
+    if (!wstage_run(st)) { logf_("dump: submit failed"); return; }
     char path[160];
     snprintf(path, sizeof path, "%s/%s.raw", out_dir(), g_dump.tag);
     FILE* f = fopen(path, "wb");
     size_t bytes = (size_t)found->w * found->hgt * (depth ? 4 : (found->fmt == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4));
-    if (f) { fwrite(st->mapped, 1, bytes, f); fclose(f); }
+    if (f) { fwrite(wbuf_map(&st->buf), 1, bytes, f); fclose(f); }
     logf_("dump: image %u f%d %ux%u -> %s", found->id, (int)found->fmt, found->w, found->hgt, path);
 }
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // ---------------------------------------------------------------- trace intercepts
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
                                                          const VkAllocationCallbacks* alloc, VkBuffer* out) {
@@ -1906,6 +1464,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BindBufferMemory2KHR(VkDevice device
     if (d && !d->BindBufferMemory2) d->BindBufferMemory2 = (PFN_vkBindBufferMemory2)d->gdpa(d->device, "vkBindBufferMemory2KHR");
     return layer_BindBufferMemory2(device, n, infos);
 }
+#endif  // !WOWBG3_METAL
+// BG3 destroys a buffer of its own, after the host marked it gone in its table.
+static void ev_buffer_gone(uint64_t buffer) {
+    fxj_retire_buffer(buffer);  // an effects readback still copying it finishes first
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_DestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* alloc) {
     DeviceData* d = device_for(device);
     if (!d) return;
@@ -1914,13 +1478,13 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyBuffer(VkDevice device, VkBuffer 
         BufInfo* b = TABLE_FIND(g_buf, BUF_CAP, (uint64_t)buffer, 0);
         if (b) b->size = 0;  // kept in the open-addressed table, marked gone
         pthread_mutex_unlock(&g_trace_lock);
-        fxj_retire_buffer((uint64_t)buffer);  // an effects readback still copying it finishes first
+        ev_buffer_gone((uint64_t)buffer);
     }
     d->DestroyBufferNext(device, buffer, alloc);
 }
+#endif  // !WOWBG3_METAL
 // At present (g_lock held): the buffer table and armed readbacks.
-static void buffer_research(QueueData* q) {
-    DeviceData* d = q->dev;
+static void buffer_research(uint64_t hq) {
     if (g_bufs_request && g_buf) {
         g_bufs_request = 0;
         FILE* f = fopen(outp("/bufs.txt"), "w");
@@ -1935,35 +1499,28 @@ static void buffer_research(QueueData* q) {
             logf_("bufs: table written");
         }
     }
-    if (g_rb.armed && d->CmdCopyBuffer) {
+    if (g_rb.armed) {
         g_rb.armed = 0;
         pthread_mutex_lock(&g_trace_lock);
         BufInfo* b = g_buf ? TABLE_FIND(g_buf, BUF_CAP, g_rb.h, 0) : NULL;
         int ok = b && b->size && g_rb.off + g_rb.size <= b->size;
         pthread_mutex_unlock(&g_trace_lock);
         if (!ok) { logf_("readback: %llx +%llx not a live buffer range", (unsigned long long)g_rb.h, (unsigned long long)g_rb.off); return; }
-        Staging* st = staging_for(d, q->family, g_rb.size);
+        WStage* st = wstage_for(hq, g_rb.size);
         if (!st) return;
-        d->ResetCommandBuffer(st->cmd, 0);
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-        d->BeginCommandBuffer(st->cmd, &bi);
-        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-        d->CmdPipelineBarrier(st->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-        VkBufferCopy rg = {g_rb.off, 0, g_rb.size};
-        d->CmdCopyBuffer(st->cmd, (VkBuffer)g_rb.h, st->buffer, 1, &rg);
-        d->EndCommandBuffer(st->cmd);
-        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &st->cmd, 0, NULL};
-        d->ResetFences(d->device, 1, &st->fence);
-        if (d->QueueSubmit(q->queue, 1, &si, st->fence) != VK_SUCCESS) { logf_("readback: submit failed"); return; }
-        d->WaitForFences(d->device, 1, &st->fence, VK_TRUE, 2000000000ull);
+        GPU->cmd_begin(st->cmd);
+        GPU->barrier_all(st->cmd, WB_ST_COPY_SRC);
+        GPU->copy_host_buf(st->cmd, g_rb.h, g_rb.off, st->buf.b, 0, g_rb.size);
+        if (!wstage_run(st)) { logf_("readback: submit failed"); return; }
         char path[160];
         snprintf(path, sizeof path, "%s/%s.raw", out_dir(), g_rb.tag);
         FILE* f = fopen(path, "wb");
-        if (f) { fwrite(st->mapped, 1, g_rb.size, f); fclose(f); }
+        if (f) { fwrite(wbuf_map(&st->buf), 1, g_rb.size, f); fclose(f); }
         logf_("readback: %s", path);
     }
 }
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(VkDevice device, const VkImageCreateInfo* info,
                                                         const VkAllocationCallbacks* alloc, VkImage* out) {
     DeviceData* d = device_for(device);
@@ -1998,18 +1555,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImage(VkDevice device, const V
     }
     return r;
 }
-static void fb_forget_image(DeviceData* d, VkImage img);  // wowbg3_fxbg.inc.c (patch35)
+#endif  // !WOWBG3_METAL
+static void fb_forget_image(uint64_t img);  // wowbg3_fxbg.inc.c (patch35)
+// BG3 destroys an image of its own (before the host API's own destroy): nothing of ours keeps a view of it or
+// reads it afterwards.
+static void ev_image_gone(uint64_t image) {
+    gc_retire_image(image);  // the compositor's copies of it finish first
+    ground_forget_image(image);
+    shade_forget_image(image);
+    surf_forget_image(image);
+    fb_forget_image(image);
+    pthread_mutex_lock(&g_trace_lock);
+    role_forget((VkImage)image);
+    pthread_mutex_unlock(&g_trace_lock);
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_DestroyImage(VkDevice device, VkImage image, const VkAllocationCallbacks* alloc) {
     DeviceData* d = device_for(device);
     if (!d) return;
-    gc_retire_image(image);  // the compositor's copies of it finish first
-    ground_forget_image(d, image);
-    shade_forget_image(d, image);
-    surf_forget_image(d, image);
-    fb_forget_image(d, image);
-    pthread_mutex_lock(&g_trace_lock);
-    role_forget(image);
-    pthread_mutex_unlock(&g_trace_lock);
+    ev_image_gone((uint64_t)image);
     d->DestroyImage(device, image, alloc);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateImageView(VkDevice device, const VkImageViewCreateInfo* info,
@@ -2042,6 +1606,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateFramebuffer(VkDevice device, c
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
 static void remember_rp(VkRenderPass rp, uint32_t n, const VkFormat* fmts, const uint8_t* load, const uint8_t* store,
                         const int32_t* fin, const int32_t* ini) {
     if (!trace_tables()) return;
@@ -2053,6 +1618,7 @@ static void remember_rp(VkRenderPass rp, uint32_t n, const VkFormat* fmts, const
     }
     pthread_mutex_unlock(&g_trace_lock);
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* info,
                                                              const VkAllocationCallbacks* alloc, VkRenderPass* out) {
     DeviceData* d = device_for(device);
@@ -2095,7 +1661,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(VkCommandBuffer c
         pthread_mutex_lock(&g_trace_lock);
         TavdCb* e = TABLE_FIND(g_tavdcb, TAVDCB_CAP, (uint64_t)(uintptr_t)cb, 0);
         if (e) e->valid = 0;
-        if (t_tavd_cb == cb) t_tavd_cb = VK_NULL_HANDLE;
+        if (t_tavd_cb == WC(cb)) t_tavd_cb = 0;
         if (info && info->pInheritanceInfo && (info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) &&
             info->pInheritanceInfo->framebuffer && g_role.ew) {
             FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)info->pInheritanceInfo->framebuffer, 0);
@@ -2121,6 +1687,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_BeginCommandBuffer(VkCommandBuffer c
     }
     return d->BeginCommandBuffer(cb, info);
 }
+#endif  // !WOWBG3_METAL
 // ---------------------------------------------------------------- effects research (VFX option B)
 // Goal: BG3's effects drawn inside WoW like Tav, by copying their geometry. To
 // learn their shape: request "fxlog<N>" logs every draw of BG3's effects pass (the HDR pass that
@@ -2142,16 +1709,16 @@ static FILE* g_fxl;
 static FILE* g_fxd;
 static uint32_t draw_no;  // effects draws logged, for matching fxlog.txt to fxdata.bin
 static pthread_mutex_t g_fxl_lock = PTHREAD_MUTEX_INITIALIZER;
-static __thread VkCommandBuffer t_fxl_cb;
-static __thread VkCommandBuffer t_dec_cb;  // BG3's deferred decal pass on this thread (fxl_pass)
-static __thread VkCommandBuffer t_void_cb;  // the pass on this thread is one BG3's map draws into (void_pass)
+static __thread wb_cmd t_fxl_cb;
+static __thread wb_cmd t_dec_cb;  // BG3's deferred decal pass on this thread (fxl_pass)
+static __thread wb_cmd t_void_cb;  // the pass on this thread is one BG3's map draws into (void_pass)
 static void void_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs);
 static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t first, int32_t vo);
-static __thread VkCommandBuffer t_prop_cb;  // void_skip kept this draw as a spell's prop (fxwhy decision Y)
-static __thread VkCommandBuffer t_bind_cb;
+static __thread wb_cmd t_prop_cb;  // void_skip kept this draw as a spell's prop (fxwhy decision Y)
+static __thread wb_cmd t_bind_cb;
 static __thread uint64_t t_pipe, t_vb[8], t_vbo[8], t_set[8], t_ibo;
 static __thread uint32_t t_ibt, t_pc, t_dyn[8][8], t_ndyn[8];
-static __thread VkCommandBuffer t_cbind_cb;  // compute descriptor sets (research: post-processing)
+static __thread wb_cmd t_cbind_cb;  // compute descriptor sets (research: post-processing)
 static __thread uint64_t t_cset[8];
 static __thread uint64_t t_cpipe;  // bound compute pipeline (with t_cbind_cb)
 static __thread uint64_t t_clayout;  // the layout BG3 last bound compute sets with (wdpostcas binds them again)
@@ -2162,6 +1729,7 @@ static void trace_dispatch_reads(CbLog* c, VkCommandBuffer cb, uint32_t x, uint3
 typedef struct { uint64_t h; uint8_t* ptr; uint64_t off, size; } MemInfo;
 #define MEM_CAP (1u << 14)
 static MemInfo* g_mem;
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_MapMemory(VkDevice device, VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize size,
                                                       VkMemoryMapFlags fl, void** out) {
     DeviceData* d = device_for(device);
@@ -2185,6 +1753,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_UnmapMemory(VkDevice device, VkDeviceMem
     pthread_mutex_unlock(&g_fxl_lock);
     d->UnmapMemory(device, mem);
 }
+#endif  // !WOWBG3_METAL
 // Buffers made before the render plugin: BG3 makes its constant rings at startup
 // (its per-view camera block among them), so the plugin never saw them bound or their memory mapped and
 // the ground injection found no camera ("unmapped"). The plugin asks bg3le, which records every buffer of the game
@@ -2212,6 +1781,7 @@ static const uint8_t* buf_cpu_recovered(uint64_t buffer, uint64_t off, uint64_t*
     return out;
 }
 // A CPU pointer to a buffer's bytes at OFF when its memory is mapped (else NULL), and the size left.
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static const uint8_t* buf_cpu(uint64_t buffer, uint64_t off, uint64_t* left) {
     if (!g_buf || !buffer) return NULL;
     BufInfo* b = TABLE_FIND(g_buf, BUF_CAP, buffer, 0);
@@ -2225,6 +1795,9 @@ static const uint8_t* buf_cpu(uint64_t buffer, uint64_t off, uint64_t* left) {
     if (left) *left = b->size - off;
     return m->ptr + (b->offset + off - m->off);
 }
+#else
+static const uint8_t* buf_cpu(uint64_t buffer, uint64_t off, uint64_t* left);  // the Metal host's: the buffer's contents
+#endif
 
 // Descriptor sets: what each binding points at (buffers with offset and range, image views), from
 // vkUpdateDescriptorSets and update templates. Effects keep their object transforms in uniforms.
@@ -2582,6 +2155,7 @@ static void set_slot(uint64_t set, uint32_t binding, uint32_t type, uint64_t res
     if (!si) return;
     si->slot[binding] = (DescSlot){(uint8_t)type, layout, res, off, range, samp};
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_AllocateDescriptorSets(VkDevice device, const VkDescriptorSetAllocateInfo* ai,
                                                                    VkDescriptorSet* sets) {
     DeviceData* d = device_for(device);
@@ -2695,6 +2269,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_UpdateDescriptorSetWithTemplate(VkDevice
     pthread_mutex_unlock(&g_fxl_lock);
     d->UpdateDescriptorSetWithTemplate(device, set, tmpl, data);
 }
+#endif  // !WOWBG3_METAL
 
 static volatile int g_fxc_on;  // effects capture on (fxc_present keeps it)
 static void fxc_pass_target(uint64_t image);
@@ -2708,25 +2283,27 @@ static void fxw_draw(VkCommandBuffer cb, char kind, uint32_t count, uint32_t ins
 static void fxp_dispatch(VkCommandBuffer cb);
 static int wd_skip_cs(VkCommandBuffer cb);
 static void wd_eye_log(VkCommandBuffer cb);
-static void wd_eye_after(DeviceData* d, VkCommandBuffer cb);
-static void wdx_dispatch_pre(VkCommandBuffer cb);
-static void wdx_dispatch_after(DeviceData* d, VkCommandBuffer cb);  // patch60
-static void wdx_readers(VkCommandBuffer cb, int compute);
-static void post_cas(DeviceData* d, VkCommandBuffer cb);
-static void post_dt(DeviceData* d, VkCommandBuffer cb);
-static void fb_retire_sweep(DeviceData* d);
+static void wd_eye_after(wb_cmd cb);
+static void wdx_dispatch_pre(wb_cmd cb);
+static void wdx_dispatch_after(wb_cmd cb);  // patch60
+static void wdx_readers(wb_cmd cb, int compute);
+static void post_cas(wb_cmd cb);
+static void post_dt(wb_cmd cb);
+static void fb_retire_sweep(void);
 static void fxc_copy(uint64_t src, uint64_t dst);
-static void fb_copy_hook(DeviceData* d, VkCommandBuffer cb, uint64_t s, uint64_t t, VkImageLayout sl);
-static void fog_draw(VkCommandBuffer cb);
+static void fb_copy_hook(wb_cmd cb, uint64_t s, uint64_t t, int32_t sl);
+static void fog_draw(wb_cmd cb);
 static void wd_light_log(VkCommandBuffer cb);
 static void wd_light_ind(VkCommandBuffer cb, VkDeviceSize o);
 static __thread uint32_t t_cdyn[8][8], t_cndyn[8];  // compute dynamic offsets per set
 static __thread uint8_t t_pcb[256];
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static void recipe_record(const VkGraphicsPipelineCreateInfo* ci, VkPipeline out);
+#endif  // !WOWBG3_METAL
 
 static void fxl_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const uint8_t* load) {
-    t_fxl_cb = VK_NULL_HANDLE;
-    t_dec_cb = VK_NULL_HANDLE;
+    t_fxl_cb = 0;
+    t_dec_cb = 0;
     if ((g_fxl_frames <= 0 && !g_fxc_on && !g_cc.fxbg) || !g_role.depth) return;
     int depth = 0, colors = 0, at = -1, gbuf = 0, loaded = 1;
     for (uint32_t k = 0; k < n; k++) {
@@ -2740,9 +2317,9 @@ static void fxl_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const
     }
     // BG3's deferred decal pass: the scene depth and four G-buffer targets (R16G16
     // normal first, then RGBA8), all loaded; the G-buffer pass itself clears five.
-    if (depth && colors == 4 && gbuf && loaded) { t_dec_cb = cb; return; }
+    if (depth && colors == 4 && gbuf && loaded) { t_dec_cb = WC(cb); return; }
     if (!depth || colors != 1 || at < 0 || load[at] != VK_ATTACHMENT_LOAD_OP_LOAD) return;
-    t_fxl_cb = cb;
+    t_fxl_cb = WC(cb);
     fxc_pass_target(imgs[at]);
     pthread_mutex_lock(&g_fxl_lock);
     if (g_fxl) fprintf(g_fxl, "PASS cb %llx target %llx\n", (unsigned long long)(uintptr_t)cb, (unsigned long long)imgs[at]);
@@ -2750,8 +2327,8 @@ static void fxl_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs, const
 }
 
 static void fxl_draw(VkCommandBuffer cb, const char* kind, uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t fi) {
-    if (t_fxl_cb != cb || !g_fxl) return;
-    PipeInfo* p = (g_pipe && t_bind_cb == cb && t_pipe) ? TABLE_FIND(g_pipe, PIPE_CAP, t_pipe, 0) : NULL;
+    if (t_fxl_cb != WC(cb) || !g_fxl) return;
+    PipeInfo* p = (g_pipe && t_bind_cb == WC(cb) && t_pipe) ? TABLE_FIND(g_pipe, PIPE_CAP, t_pipe, 0) : NULL;
     char attrs[400] = {0}, maps[64] = {0};
     int n = 0;
     for (int k = 0; k < 8; k++) {
@@ -2766,7 +2343,7 @@ static void fxl_draw(VkCommandBuffer cb, const char* kind, uint32_t count, uint3
     if (g_fxl) {
         fprintf(g_fxl, "#%u%s %s n%u i%u first%u vo%d fi%u pipe %llx topo %u blend %x zw %u cull %u stages %x strides %u/%u/%u rate %u/%u%s"
                  " vb %llx+%llx %llx+%llx %llx+%llx ib %llx+%llx t%u sets %llx %llx %llx %llx pc %u map %s s4-7 %u/%u/%u/%u r2-7 %u%u%u%u%u%u\n",
-                draw_no + 1, p ? "" : (t_bind_cb != cb ? "?cb" : "?pipe"), kind, count, inst, first, vo, fi, (unsigned long long)t_pipe, p ? p->topo : 99, p ? p->blend : 0,
+                draw_no + 1, p ? "" : (t_bind_cb != WC(cb) ? "?cb" : "?pipe"), kind, count, inst, first, vo, fi, (unsigned long long)t_pipe, p ? p->topo : 99, p ? p->blend : 0,
                 p ? p->zwrite : 0, p ? p->cull : 0, p ? p->stages : 0, p ? p->stride[0] : 0, p ? p->stride[1] : 0,
                 p ? p->stride[2] : 0, p ? p->rate[0] : 0, p ? p->rate[1] : 0, attrs,
                 (unsigned long long)t_vb[0], (unsigned long long)t_vbo[0], (unsigned long long)t_vb[1], (unsigned long long)t_vbo[1],
@@ -2839,7 +2416,18 @@ static void fxl_present(void) {
     pthread_mutex_unlock(&g_fxl_lock);
 }
 
-// Seconds since this process started (/proc/self/stat start time against CLOCK_BOOTTIME), for the log.
+#ifndef WOWBG3_METAL  // the Vulkan host's own
+// Seconds since this process started, for the log.
+#ifdef _WIN32
+static double proc_age_s(void) {
+    FILETIME made, gone, kernel, user, now;
+    if (!GetProcessTimes(GetCurrentProcess(), &made, &gone, &kernel, &user)) return -1;
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t a = ((uint64_t)made.dwHighDateTime << 32) | made.dwLowDateTime, b = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    return (double)(b - a) * 1e-7;
+}
+#else
+// (/proc/self/stat start time against CLOCK_BOOTTIME)
 static double proc_age_s(void) {
     char b[1024];
     FILE* f = fopen("/proc/self/stat", "r");
@@ -2858,6 +2446,7 @@ static double proc_age_s(void) {
     long hz = sysconf(_SC_CLK_TCK);
     return (double)ts.tv_sec + ts.tv_nsec * 1e-9 - (double)st / (double)(hz > 0 ? hz : 100);
 }
+#endif
 static void pipe_watch(const VkGraphicsPipelineCreateInfo* ci);  // after wowbg3_fxcap.inc.c (ShaderInfo)
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                                     const VkGraphicsPipelineCreateInfo* infos,
@@ -2871,7 +2460,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(VkDevice dev
         for (uint32_t k = 0; k < n && g_pipe; k++) {
             if (!out[k]) continue;
             recipe_record(&infos[k], out[k]);
-            ground_note_pipeline(&infos[k]);
+            {   // dynamic state other than viewport and scissor (the ground's injection leaves such state undefined for BG3's next draw)
+                const VkPipelineDynamicStateCreateInfo* ds = infos[k].pDynamicState;
+                for (uint32_t s = 0; ds && s < ds->dynamicStateCount; s++)
+                    if (ds->pDynamicStates[s] != VK_DYNAMIC_STATE_VIEWPORT && ds->pDynamicStates[s] != VK_DYNAMIC_STATE_SCISSOR) ground_note_dynamic((uint32_t)ds->pDynamicStates[s]);
+            }
             PipeInfo* p = TABLE_FIND(g_pipe, PIPE_CAP, (uint64_t)out[k], 1);
             if (!p) continue;
             g_pipe_count++;
@@ -2930,15 +2523,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateGraphicsPipelines(VkDevice dev
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
+// BG3 bound what its draws read their constants from on `cb` (Vulkan: its sets), after the host noted the bind.
+static void ev_bound(VkCommandBuffer cb) {
+    pace_bind(WC(cb));
+    ground_bind(WC(cb));
+    ground_view_seen();
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pl) {
     DeviceData* d = device_for(cb);
     if (!d) return;
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        if (t_bind_cb != cb) { t_bind_cb = cb; memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
+        if (t_bind_cb != WC(cb)) { t_bind_cb = WC(cb); memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
         t_pipe = (uint64_t)pl;
     }
     if (bp == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        if (t_cbind_cb != cb) { t_cbind_cb = cb; memset(t_cset, 0, sizeof t_cset); }
+        if (t_cbind_cb != WC(cb)) { t_cbind_cb = WC(cb); memset(t_cset, 0, sizeof t_cset); }
         t_cpipe = (uint64_t)pl;
     }
     d->CmdBindPipeline(cb, bp, pl);
@@ -2947,7 +2548,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindVertexBuffers(VkCommandBuffer cb,
                                                              const VkDeviceSize* o) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    if (t_bind_cb != cb) { t_bind_cb = cb; t_pipe = 0; memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
+    if (t_bind_cb != WC(cb)) { t_bind_cb = WC(cb); t_pipe = 0; memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
     for (uint32_t k = 0; k < n; k++) if (first + k < 8) { t_vb[first + k] = (uint64_t)b[k]; t_vbo[first + k] = o[k]; }
     d->CmdBindVertexBuffers(cb, first, n, b, o);
 }
@@ -3002,7 +2603,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(VkCommandBuffer cb
     DeviceData* d = device_for(cb);
     if (!d) return;
     if (bp == VK_PIPELINE_BIND_POINT_COMPUTE) {
-        if (t_cbind_cb != cb) { t_cbind_cb = cb; t_cpipe = 0; memset(t_cset, 0, sizeof t_cset); }
+        if (t_cbind_cb != WC(cb)) { t_cbind_cb = WC(cb); t_cpipe = 0; memset(t_cset, 0, sizeof t_cset); }
         t_clayout = (uint64_t)lay;
         uint32_t di = 0;
         for (uint32_t k = 0; k < n; k++) {
@@ -3017,7 +2618,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(VkCommandBuffer cb
         binds_note(&t_cbinds, cb, lay, first, n, sets, nd, dyn);
     }
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-        if (t_bind_cb != cb) { t_bind_cb = cb; t_pipe = 0; memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
+        if (t_bind_cb != WC(cb)) { t_bind_cb = WC(cb); t_pipe = 0; memset(t_vb, 0, sizeof t_vb); memset(t_set, 0, sizeof t_set); }
         // Dynamic offsets are consumed in set order, binding order; kept per set in that order.
         uint32_t di = 0;
         for (uint32_t k = 0; k < n; k++) {
@@ -3030,9 +2631,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBindDescriptorSets(VkCommandBuffer cb
             if (s < 8) t_ndyn[s] = nd_here;
         }
         binds_note(&t_gbinds, cb, lay, first, n, sets, nd, dyn);
-        pace_bind(cb);
-        ground_bind(cb);
-        ground_view_seen();
+        ev_bound(cb);
     }
     d->CmdBindDescriptorSets(cb, bp, lay, first, n, sets, nd, dyn);
 }
@@ -3045,18 +2644,35 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdPushConstants(VkCommandBuffer cb, VkP
     d->CmdPushConstants(cb, lay, st, off, size, v);
 }
 
+#endif  // !WOWBG3_METAL
+// ---------------------------------------------------------------- what every host does at BG3's calls
+// The layer's bookkeeping at each of BG3's recording calls that is not the host API's own. A host (the Vulkan hooks
+// in this file, the Metal plugin's) calls these with what it learned from the call.
+
+// A pass of BG3's: its attachments' images (n, at most 8), each view's first layer, load op and state before and
+// after the pass (the host's numbers, -1 unknown; load 0xff unknown); its first attachment whatever their number
+// (img0, fin0); the host's handle for its set of targets (fb, 0 none); its size.
+typedef struct {
+    uint32_t n; uint64_t imgs[8]; uint32_t layers[8]; uint8_t load[8]; int32_t ini[8], fin[8];
+    uint64_t img0; int32_t fin0; uint64_t fb; uint32_t w, h;
+} HostPass;
+// A size with the screen's shape: w/h is ew/eh up to each side's rounding to a whole pixel (|w*eh - h*ew| stays under
+// the screen's longer side when w and h are the screen's sides over one factor, rounded either way).
+static int screen_shaped(uint32_t w, uint32_t h) {
+    const uint32_t ew = g_role.ew, eh = g_role.eh;
+    if (!ew || !eh) return 0;
+    const int64_t d = (int64_t)w * eh - (int64_t)h * ew;
+    return (d < 0 ? -d : d) <= (int64_t)(ew > eh ? ew : eh);
+}
 // BG3's G-buffer pass, at whatever size: its scene depth and five colour targets, the first the R16G16 normal. Its size is
 // the scene's (g_role.sw, sh); it is the screen's unless BG3 upscales (FSR), when it is smaller.
-static void scene_seen(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, const VkRenderPassAttachmentBeginInfo* il, uint32_t w, uint32_t h) {
-    (void)cb; (void)rp;
+static void scene_seen(const HostPass* hp) {
+    const uint32_t w = hp->w, h = hp->h;
     const uint64_t now = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED);
     trace_lock_timed();
-    FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-    uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
     int depth = 0, colors = 0, normal = 0, same = 1;
-    for (uint32_t k = 0; k < n; k++) {
-        uint64_t im = view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
-        ImgInfo* i = im ? TABLE_FIND(g_img, IMG_CAP, im, 0) : NULL;
+    for (uint32_t k = 0; k < hp->n; k++) {
+        ImgInfo* i = hp->imgs[k] ? TABLE_FIND(g_img, IMG_CAP, hp->imgs[k], 0) : NULL;
         if (!i) continue;
         if (i->w != w || i->hgt != h) same = 0;
         if (is_depth_format(i->fmt)) depth = 1;
@@ -3072,100 +2688,100 @@ static void scene_seen(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, co
     if (w == SCENE_W && h == SCENE_H) { __atomic_store_n(&g_role.seen_at, now + 1, __ATOMIC_RELAXED); return; }  // the scene's G-buffer pass
     const uint64_t at = __atomic_load_n(&g_role.seen_at, __ATOMIC_RELAXED);
     const int scene_drawn = at && now + 1 - at <= 1;
-    if (!scene_drawn || (uint64_t)w * h > (uint64_t)SCENE_W * SCENE_H) {
-        logf_("roles: BG3's scene is %ux%u (the screen %ux%u)%s", w, h, g_role.ew, g_role.eh, w < g_role.ew ? ": BG3 upscales it" : "");
+    // While the scene is drawn, a pass of another size takes over only when it has the screen's shape and is larger, or
+    // has the screen's shape where the size taken has not. The world's scene always has the screen's shape: BG3's
+    // upscalers (FSR 1.0, FSR 2.2, DLSS) scale both sides by one factor, so the scene is the screen's size over that
+    // factor, each side rounded to a whole pixel. A preview's G-buffer is a box of its own (700x690 at 1080p). The
+    // larger pass used to win whatever its shape: with upscaling at a low render scale (FSR 2.2 Performance at 1280x720:
+    // 640x360, under a 700x690 preview) opening the inventory or Examine made the preview the scene, and the world's
+    // passes stayed unrecognised (no feed, every plugin image made again at the preview's size) until it closed.
+    const int shaped = screen_shaped(w, h), cur_shaped = screen_shaped(SCENE_W, SCENE_H);
+    const int larger = (uint64_t)w * h > (uint64_t)SCENE_W * SCENE_H;
+    if (!scene_drawn || (shaped && (larger || !cur_shaped))) {
+        logf_("roles: BG3's scene is %ux%u (the screen %ux%u)%s%s", w, h, g_role.ew, g_role.eh, w < g_role.ew ? ": BG3 upscales it" : "",
+              !scene_drawn ? "" : larger ? " (larger, with the screen's shape)" : " (the screen's shape; the size taken had not)");
         g_role.sw = w; g_role.sh = h;
         __atomic_store_n(&g_role.seen_at, now + 1, __ATOMIC_RELAXED);
     }
 }
-static void begin_pass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, const VkRenderPassAttachmentBeginInfo* il,
-                       uint32_t w, uint32_t h) {
-    t_void_cb = VK_NULL_HANDLE;
-    t_tav_cb = VK_NULL_HANDLE;
+// It begins on `cb` (before the host API's own begin).
+static void ev_pass_begin(VkCommandBuffer cb, const HostPass* hp) {
+    const uint32_t n = hp->n, w = hp->w, h = hp->h;
+    const uint64_t* imgs = hp->imgs;
+    wbrec_host_pass_begin((uint64_t)WC(cb), hp->imgs, hp->fin, hp->n, hp->w, hp->h);
+    t_void_cb = 0;
+    t_tav_cb = 0;
     if (g_tav_hide && g_img && g_role.depth) {  // a scene-depth pass: the figures are WoW's (tav_hidden_draw)
-        trace_lock_timed();
-        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
         for (uint32_t k = 0; k < n; k++)
-            if (view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]) == g_role.depth) { t_tav_cb = cb; break; }
-        pthread_mutex_unlock(&g_trace_lock);
+            if (imgs[k] == g_role.depth) { t_tav_cb = WC(cb); break; }
     }
     if (g_cc.on && g_cc.void_ && g_img) {
         trace_lock_timed();
-        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
-        uint64_t imgs[8];
-        for (uint32_t k = 0; k < n; k++) imgs[k] = view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
         void_pass(cb, n, imgs);
-        {  // the pass's layouts after it, for a draw of our own into a shadow map once it has ended (wowbg3_shade.inc.c)
-            RpInfo* ps = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
-            int32_t sfin[8]; uint32_t layers[8];
-            for (uint32_t k = 0; k < n; k++) {
-                sfin[k] = ps && k < ps->n ? ps->final[k] : -1;
-                layers[k] = view_layer(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
-            }
-            shade_pass(cb, n, imgs, layers, sfin, w, h);
-        }
+        // the pass's states after it, for a draw of our own into a shadow map once it has ended (wowbg3_shade.inc.c)
+        shade_pass((uint64_t)(uintptr_t)cb, n, imgs, hp->layers, hp->fin, w, h);
         pthread_mutex_unlock(&g_trace_lock);
     }
     if (g_cc.on && g_cc.wdbloom && g_img) {  // patch28: any pass's first attachment (the bloom prefilter's is half size)
-        trace_lock_timed();
-        RpInfo* p0 = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
-        FbInfo* f0 = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n0 = il ? il->attachmentCount : (f0 ? f0->n : 0);
-        t_any_cb = cb;
-        t_any_img0 = n0 ? view_image(il ? (uint64_t)il->pAttachments[0] : f0->views[0]) : 0;
-        t_any_fin0 = (p0 && p0->n) ? p0->final[0] : -1;
-        pthread_mutex_unlock(&g_trace_lock);
+        t_any_cb = WC(cb);
+        t_any_img0 = hp->img0;
+        t_any_fin0 = hp->fin0;
     }
-    if (g_img) scene_seen(cb, rp, fb, il, w, h);
+    if (g_img) scene_seen(hp);
     const int scene_pass = w == SCENE_W && h == SCENE_H;
+    int sc_pass = 0;  // it draws into a swapchain image (BG3's final pass), at whatever size
+    for (uint32_t k = 0; g_cc.on && g_img && k < n && !sc_pass; k++) sc_pass = imgs[k] && is_swapchain_image(imgs[k]);
+    if (sc_pass) { t_sc_w = w; t_sc_h = h; }
     if (g_cc.on && g_img && (scene_pass || (w == g_role.ew && h == g_role.eh))) {
         trace_lock_timed();
-        RpInfo* p = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
-        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
-        uint64_t imgs[8]; int32_t fin[8], ini[8]; uint8_t load[8];
-        for (uint32_t k = 0; k < n; k++) {
-            imgs[k] = view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
-            fin[k] = p && k < p->n ? p->final[k] : -1;
-            ini[k] = p && k < p->n ? p->init[k] : -1;
-            load[k] = p && k < p->n ? p->load[k] : 0xff;
-        }
-        role_pass(cb, n, imgs, fin, load);
-        ground_pass(cb, n, imgs, load, fin, w, h);
-        surf_pass_begin(cb, n, imgs, ini, load, fin);
-        late_pass_begin(device_for(cb), cb, n, imgs, load, ini, fin);
-        fx_pass(device_for(cb), cb, (uint64_t)fb, n, imgs, load, ini, fin);
-        fxl_pass(cb, n, imgs, load);
+        role_pass(cb, n, imgs, hp->fin, hp->load);
+        ground_pass(WC(cb), n, imgs, hp->load, hp->fin, w, h);
+        surf_pass_begin(WC(cb), n, imgs, hp->ini, hp->load, hp->fin);
+        late_pass_begin(WC(cb), n, imgs, hp->load, hp->ini, hp->fin);
+        fx_pass(WC(cb), hp->fb, n, imgs, hp->load, hp->ini, hp->fin);
+        fxl_pass(cb, n, imgs, hp->load);
+        pthread_mutex_unlock(&g_trace_lock);
+    } else if (sc_pass && g_role.ew) {
+        // BG3's final pass at a size the roles do not have yet: the first frame drawn into a swapchain of a new size. Only
+        // its roles (the HUD it samples, role_final_draw), so that frame's own HUD is the one composited at its present.
+        trace_lock_timed();
+        role_pass(cb, n, imgs, hp->fin, hp->load);
         pthread_mutex_unlock(&g_trace_lock);
     }
     if (g_img) {  // a preview's tonemap pass, maybe (wowbg3_preview.inc.c)
         trace_lock_timed();
-        RpInfo* p = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
-        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
-        uint64_t imgs[8]; int32_t fin[8];
-        for (uint32_t k = 0; k < n; k++) {
-            imgs[k] = view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
-            fin[k] = p && k < p->n ? p->final[k] : -1;
-        }
-        pv_pass(cb, n, imgs, fin);
+        pv_pass(WC(cb), n, imgs, hp->fin);
         pthread_mutex_unlock(&g_trace_lock);
     }
     if (g_fxw_frames > 0 && g_img) {
         trace_lock_timed();
-        RpInfo* p = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
-        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
-        uint32_t n = il ? (il->attachmentCount > 8 ? 8 : il->attachmentCount) : (f ? f->n : 0);
-        uint64_t imgs[8]; uint8_t load[8];
-        for (uint32_t k = 0; k < n; k++) {
-            imgs[k] = view_image(il ? (uint64_t)il->pAttachments[k] : f->views[k]);
-            load[k] = p && k < p->n ? p->load[k] : 0xff;
-        }
-        fxw_pass(cb, "RP", n, imgs, load);
+        fxw_pass(cb, "RP", n, imgs, hp->load);
         pthread_mutex_unlock(&g_trace_lock);
     }
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
+static void begin_pass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, const VkRenderPassAttachmentBeginInfo* il,
+                       uint32_t w, uint32_t h) {
+    HostPass hp = {.fin0 = -1, .fb = (uint64_t)fb, .w = w, .h = h};
+    if (g_img) {  // the pass's attachments, from the render pass and the framebuffer BG3 names
+        trace_lock_timed();
+        RpInfo* p = TABLE_FIND(g_rp, RP_CAP, (uint64_t)rp, 0);
+        FbInfo* f = TABLE_FIND(g_fb, FB_CAP, (uint64_t)fb, 0);
+        const uint32_t n0 = il ? il->attachmentCount : (f ? f->n : 0);
+        hp.n = n0 > 8 ? 8 : n0;
+        for (uint32_t k = 0; k < hp.n; k++) {
+            const uint64_t view = il ? (uint64_t)il->pAttachments[k] : f->views[k];
+            hp.imgs[k] = view_image(view);
+            hp.layers[k] = view_layer(view);
+            hp.fin[k] = p && k < p->n ? p->final[k] : -1;
+            hp.ini[k] = p && k < p->n ? p->init[k] : -1;
+            hp.load[k] = p && k < p->n ? p->load[k] : 0xff;
+        }
+        hp.img0 = n0 ? hp.imgs[0] : 0;
+        hp.fin0 = (p && p->n) ? p->final[0] : -1;
+        pthread_mutex_unlock(&g_trace_lock);
+    }
+    ev_pass_begin(cb, &hp);
     CbLog* c = trace_cb(cb);
     if (!c) return;
     cb_flush_pass(c);
@@ -3177,8 +2793,9 @@ static void begin_pass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, co
     if (il) { count = il->attachmentCount > 8 ? 8 : il->attachmentCount; views = il->pAttachments; }
     for (uint32_t k = 0; k < count && n < (int)sizeof c->pass - 80; k++) {
         char d[96];
-        img_desc(d, sizeof d, view_image(views ? (uint64_t)views[k] : f->views[k]));
-        n += snprintf(c->pass + n, sizeof c->pass - n, " [%s L%d S%d F%d]", d, p && k < p->n ? p->load[k] : -1,
+        const uint64_t vk = views ? (uint64_t)views[k] : f->views[k];
+        img_desc(d, sizeof d, view_image(vk));
+        n += snprintf(c->pass + n, sizeof c->pass - n, " [%s@%u L%d S%d F%d]", d, view_layer(vk), p && k < p->n ? p->load[k] : -1,
                       p && k < p->n ? p->store[k] : -1, p && k < p->n ? p->final[k] : -1);
     }
     c->in_pass = 1;
@@ -3204,51 +2821,54 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRenderPass2(VkCommandBuffer cb, 
     begin_pass(cb, info->renderPass, info->framebuffer, il, info->renderArea.extent.width, info->renderArea.extent.height);
     d->CmdBeginRenderPass2(cb, info, sub);
 }
+#endif  // !WOWBG3_METAL
 static void end_pass(VkCommandBuffer cb) {
     tavd_end(cb);
     if (t_ui_cb) role_end_pass(cb);
-    if (t_sc_cb == cb) t_sc_cb = VK_NULL_HANDLE;
+    if (t_sc_cb == WC(cb)) t_sc_cb = 0;
     CbLog* c = trace_cb(cb);
     if (!c) return;
     cb_flush_pass(c);
     pthread_mutex_unlock(&g_trace_lock);
 }
+// A pass of BG3's ends on `cb`: before the host API's own end, and after it (our draws go in then).
+static void ev_pass_ending(VkCommandBuffer cb) {
+    end_pass(cb);
+    if (t_fxl_cb == WC(cb)) t_fxl_cb = 0;
+    if (t_dec_cb == WC(cb)) t_dec_cb = 0;
+    if (t_void_cb == WC(cb)) t_void_cb = 0;
+}
+static void ev_pass_ended(VkCommandBuffer cb) {
+    wbrec_host_pass_end((uint64_t)WC(cb));   // the layer's draws inside BG3's pass, before its own passes here
+    fx_end(WC(cb));
+    ground_end(WC(cb));
+    shade_end((uint64_t)(uintptr_t)cb);
+    surf_pass_end(WC(cb));
+    pv_pass_end(WC(cb));
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRenderPass(VkCommandBuffer cb) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    end_pass(cb);
-    if (t_fxl_cb == cb) t_fxl_cb = VK_NULL_HANDLE;
-    if (t_dec_cb == cb) t_dec_cb = VK_NULL_HANDLE;
-    if (t_void_cb == cb) t_void_cb = VK_NULL_HANDLE;
+    ev_pass_ending(cb);
     d->CmdEndRenderPass(cb);
-    if (t_fx_cb == cb) fx_end(d, cb);
-    ground_end(d, cb);
-    shade_end(d, cb);
-    surf_pass_end(d, cb);
-    pv_pass_end(d, cb);
+    ev_pass_ended(cb);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* info) {
     DeviceData* d = device_for(cb);
     if (!d || !d->CmdEndRenderPass2) return;
-    end_pass(cb);
-    if (t_fxl_cb == cb) t_fxl_cb = VK_NULL_HANDLE;
-    if (t_dec_cb == cb) t_dec_cb = VK_NULL_HANDLE;
-    if (t_void_cb == cb) t_void_cb = VK_NULL_HANDLE;
+    ev_pass_ending(cb);
     d->CmdEndRenderPass2(cb, info);
-    if (t_fx_cb == cb) fx_end(d, cb);
-    ground_end(d, cb);
-    shade_end(d, cb);
-    surf_pass_end(d, cb);
-    pv_pass_end(d, cb);
+    ev_pass_ended(cb);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* info) {
     DeviceData* d = device_for(cb);
     if (!d || !d->CmdBeginRendering) return;
-    t_void_cb = VK_NULL_HANDLE;
-    t_tav_cb = VK_NULL_HANDLE;
+    t_void_cb = 0;
+    t_tav_cb = 0;
     if (g_tav_hide && g_img && g_role.depth && info->pDepthAttachment && info->pDepthAttachment->imageView) {
         pthread_mutex_lock(&g_trace_lock);
-        if (view_image((uint64_t)info->pDepthAttachment->imageView) == g_role.depth) t_tav_cb = cb;
+        if (view_image((uint64_t)info->pDepthAttachment->imageView) == g_role.depth) t_tav_cb = WC(cb);
         pthread_mutex_unlock(&g_trace_lock);
     }
     if (g_cc.on && g_cc.void_ && g_img) {
@@ -3303,7 +2923,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRendering(VkCommandBuffer cb) {
     DeviceData* d = device_for(cb);
     if (!d || !d->CmdEndRendering) return;
     end_pass(cb);
-    if (t_void_cb == cb) t_void_cb = VK_NULL_HANDLE;
+    if (t_void_cb == WC(cb)) t_void_cb = 0;
     d->CmdEndRendering(cb);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRenderingKHR(VkCommandBuffer cb) {
@@ -3311,11 +2931,12 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdEndRenderingKHR(VkCommandBuffer cb) {
     if (d && !d->CmdEndRendering) d->CmdEndRendering = (PFN_vkCmdEndRendering)d->gdpa(d->device, "vkCmdEndRenderingKHR");
     layer_CmdEndRendering(cb);
 }
+#endif  // !WOWBG3_METAL
 // A draw of BG3's final pass (its colour attachment is a swapchain image): note the HUD it samples,
 // the swapchain-sized RGBA8/BGRA8 colour target among its bound images (the other is BG3's scene,
 // A2B10G10R10), with the layout its descriptor gives. role_submit makes it the main UI.
 static void role_final_draw(VkCommandBuffer cb) {
-    if (t_bind_cb != cb || !g_settab || !g_img) return;
+    if (t_bind_cb != WC(cb) || !g_settab || !g_img) return;
     uint64_t views[16]; int32_t lays[16]; uint32_t nv = 0;
     pthread_mutex_lock(&g_fxl_lock);
     for (int s = 0; s < 8; s++) {
@@ -3332,7 +2953,10 @@ static void role_final_draw(VkCommandBuffer cb) {
     for (uint32_t k = 0; k < nv; k++) {
         uint64_t img = view_image(views[k]);
         ImgInfo* i = img ? TABLE_FIND(g_img, IMG_CAP, img, 0) : NULL;
-        if (!i || !is_ui_color(i->fmt) || i->w != g_role.ew || i->hgt != g_role.eh || !(i->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        // The HUD has the size of the picture this final pass draws, not the last present's: on the first frame at a new
+        // size (a resolution or window change) the old size kept BG3's new HUD out and the old HUD stayed the role, copied
+        // at the new size by the compositor.
+        if (!i || !is_ui_color(i->fmt) || i->w != t_sc_w || i->hgt != t_sc_h || !(i->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
             continue;
         int score = 1;
         for (uint32_t h = 0; h < g_role.nhud; h++) if (g_role.hud[h] == img) score = 2;
@@ -3347,27 +2971,72 @@ static void role_final_draw(VkCommandBuffer cb) {
     }
     pthread_mutex_unlock(&g_trace_lock);
 }
-#define COUNT_DRAW(cb, prims_expr) do { if (t_ui_cb == (cb)) t_ui_draws++; if (t_fx_cb == (cb)) t_fx_draws++; if (t_sc_cb == (cb)) role_final_draw(cb); \
+#define COUNT_DRAW(cb, prims_expr) do { if (t_ui_cb == WC(cb)) t_ui_draws++; if (t_fx_cb == WC(cb)) t_fx_draws++; if (t_sc_cb == WC(cb)) role_final_draw(cb); \
     if (g_trace_armed) { CbLog* _c = trace_cb(cb); \
     if (_c) { _c->draws++; _c->prims += (prims_expr); trace_draw_reads(_c, (cb)); pthread_mutex_unlock(&g_trace_lock); } } } while (0)
-static VKAPI_ATTR void VKAPI_CALL layer_CmdDraw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
-    DeviceData* d = device_for(cb);
-    if (!d) return;
+// A draw of BG3's on `cb`, before the host API's own. The indexed ones answer whether BG3's draw goes ahead (0: it
+// is dropped: a hidden figure's, or one the void takes out).
+static void ev_draw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
     t_fx_surf = 0;  // surfaces are indexed draws; do not leave the last one's answer standing
     fxl_draw(cb, "D", v, i, fv, 0, fi);
     int why = fxc_draw(cb, 0, v, i, fv, 0, fi);
     if (g_fxw_frames > 0) fxw_draw(cb, 'D', v, i, fv, 0, fi, why);
     fxp_draw(cb);
-    pv_draw(cb);
-    fog_draw(cb);
-    if (g_cc.wdexprd) wdx_readers(cb, 0);
+    pv_draw(WC(cb));
+    fog_draw(WC(cb));
+    if (g_cc.wdexprd) wdx_readers(WC(cb), 0);
     COUNT_DRAW(cb, (uint64_t)v * i);
+}
+static int ev_draw_indexed(VkCommandBuffer cb, uint32_t n, uint32_t i, uint32_t fi, int32_t vo, uint32_t fin) {
+    if (t_tavd_cb == WC(cb) && t_ib_cb == WC(cb)) tavd_note(cb, t_ib, fin);
+    t_fxc_glow = 0;
+    late_log_draw(WC(cb));
+    if (tav_hidden_draw(cb) && !fxc_figure_extra(cb) && !(g_cc.fxdrop && t_fxl_cb == WC(cb))) {
+        if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, 'H');
+        return 0;
+    }
+    // BG3's ground surfaces stay drawn in the void (they lie on WoW's ground; wowbg3_surf.inc.c).
+    int surf = g_cc.surf ? surf_draw(WC(cb)) : 0;
+    if (g_cc.fxbg && surf == 2 && !g_cc.fxbgfwd) return 0;  // fx-route prototype: BG3's forward surface layer would blend over the fed WoW picture; surf carries surfaces
+    // ... and the effects capture must not take them as well: a surface is an unblended mesh of the
+    // effects pass like a spell's solid pieces (fxc_solid), and replaying one put a black quad the
+    // size of the puddle over the ground Grease had just drawn properly.
+    t_fx_surf = surf;
+    if (void_skip(cb, fin, n, fi, vo)) {
+        if (!surf) { surf_out_dropped(); if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, 'V'); return 0; }
+        surf_kept();
+    }
+    fxl_draw(cb, "DI", n, i, fi, vo, fin);
+    int why = fxc_draw(cb, 1, n, i, fi, vo, fin);
+    if (!why && t_prop_cb == WC(cb)) why = 'Y';
+    if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, why);
+    COUNT_DRAW(cb, (uint64_t)n * i);
+    if (g_cc.wdexprd) wdx_readers(WC(cb), 0);
+    return 1;
+}
+static int ev_draw_indirect(VkCommandBuffer cb, uint32_t n, int indexed) {
+    if (!indexed) {
+        if (g_fxw_frames > 0) fxw_draw(cb, 'd', n, 0, 0, 0, 0, 'I');
+        COUNT_DRAW(cb, 0);
+        return 1;
+    }
+    if (t_tavd_cb == WC(cb) && t_ib_cb == WC(cb)) tavd_note(cb, t_ib, 0);
+    if (tav_hidden_draw(cb)) { if (g_fxw_frames > 0) fxw_draw(cb, 'x', n, 0, 0, 0, 0, 'H'); return 0; }
+    if (g_fxw_frames > 0) fxw_draw(cb, 'x', n, 0, 0, 0, 0, 'I');
+    COUNT_DRAW(cb, 0);
+    return 1;
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
+static VKAPI_ATTR void VKAPI_CALL layer_CmdDraw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+    DeviceData* d = device_for(cb);
+    if (!d) return;
+    ev_draw(cb, v, i, fv, fi);
     d->CmdDraw(cb, v, i, fv, fi);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexType t) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    t_ib_cb = cb;
+    t_ib_cb = WC(cb);
     t_ib = (uint64_t)b;
     t_ibo = o;
     t_ibt = (uint32_t)t;
@@ -3377,71 +3046,66 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdDrawIndexed(VkCommandBuffer cb, uint3
                                                        int32_t vo, uint32_t fin) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    if (t_tavd_cb == cb && t_ib_cb == cb) tavd_note(cb, t_ib, fin);
-    t_fxc_glow = 0;
-    late_log_draw(cb);
-    if (tav_hidden_draw(cb) && !fxc_figure_extra(cb) && !(g_cc.fxdrop && t_fxl_cb == cb)) {
-        if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, 'H');
-        return;
-    }
-    // BG3's ground surfaces stay drawn in the void (they lie on WoW's ground; wowbg3_surf.inc.c).
-    int surf = g_cc.surf ? surf_draw(cb) : 0;
-    if (g_cc.fxbg && surf == 2 && !g_cc.fxbgfwd) return;  // fx-route prototype: BG3's forward surface layer would blend over the fed WoW picture; surf carries surfaces
-    // ... and the effects capture must not take them as well: a surface is an unblended mesh of the
-    // effects pass like a spell's solid pieces (fxc_solid), and replaying one put a black quad the
-    // size of the puddle over the ground Grease had just drawn properly.
-    t_fx_surf = surf;
-    if (void_skip(cb, fin, n, fi, vo)) {
-        if (!surf) { if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, 'V'); return; }
-        surf_kept();
-    }
-    fxl_draw(cb, "DI", n, i, fi, vo, fin);
-    int why = fxc_draw(cb, 1, n, i, fi, vo, fin);
-    if (!why && t_prop_cb == cb) why = 'Y';
-    if (g_fxw_frames > 0) fxw_draw(cb, 'X', n, i, fi, vo, fin, why);
-    COUNT_DRAW(cb, (uint64_t)n * i);
-    if (g_cc.wdexprd) wdx_readers(cb, 0);
+    if (g_trace_armed) { CbLog* c = trace_cb(cb); if (c) { c->calls++; pthread_mutex_unlock(&g_trace_lock); } }
+    if (!ev_draw_indexed(cb, n, i, fi, vo, fin)) return;
     d->CmdDrawIndexed(cb, n, i, fi, vo, fin);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t s) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    if (g_fxw_frames > 0) fxw_draw(cb, 'd', n, 0, 0, 0, 0, 'I');
-    COUNT_DRAW(cb, 0);
+    ev_draw_indirect(cb, n, 0);
     d->CmdDrawIndirect(cb, b, o, n, s);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t n, uint32_t s) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    if (t_tavd_cb == cb && t_ib_cb == cb) tavd_note(cb, t_ib, 0);
-    if (tav_hidden_draw(cb)) { if (g_fxw_frames > 0) fxw_draw(cb, 'x', n, 0, 0, 0, 0, 'H'); return; }
-    if (g_fxw_frames > 0) fxw_draw(cb, 'x', n, 0, 0, 0, 0, 'I');
-    COUNT_DRAW(cb, 0);
+    if (!ev_draw_indirect(cb, n, 1)) return;
     d->CmdDrawIndexedIndirect(cb, b, o, n, s);
 }
+#endif  // !WOWBG3_METAL
+// A compute dispatch of BG3's on `cb`: before the host API's own (0: BG3's dispatch is skipped) and after it.
+static int ev_dispatch(VkCommandBuffer cb) {
+    fxp_dispatch(cb);
+    if (wd_skip_cs(cb)) return 0;
+    if (g_cc.wdeyelog) wd_eye_log(cb);
+    wd_light_log(cb);
+    wdx_dispatch_pre(WC(cb));
+    if (g_cc.wdexprd) wdx_readers(WC(cb), 1);
+    return 1;
+}
+static void ev_dispatched(VkCommandBuffer cb) {
+    wdx_dispatch_after(WC(cb));
+    if (g_cc.wdeyelog) wd_eye_after(WC(cb));
+    if (g_cc.wdpostcas) { post_dt(WC(cb)); post_cas(WC(cb)); }  // after BG3's display transform; after its CAS where that runs
+}
+static void bare_after_lighting(wb_cmd cb);  // wowbg3_fxbg.inc.c
+static void ev_dispatch_indirect(VkCommandBuffer cb, uint64_t args_off) {
+    wd_light_ind(cb, args_off);
+    if (g_cc.wdexprd) wdx_readers(WC(cb), 1);
+    bare_after_lighting(WC(cb));
+}
+// BG3 closed a run of compute steps on `cb` where the host API makes that a place of its own (Metal: its compute
+// encoder ended): steps of ours that wait for a place between BG3's passes run now, as after a pass.
+__attribute__((unused)) static void ev_compute_ended(VkCommandBuffer cb) {
+    surf_pass_end(WC(cb));
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
     DeviceData* d = device_for(cb);
     if (!d) return;
     if (g_trace_armed) { CbLog* c = trace_cb(cb); if (c) { c->dispatches++; trace_dispatch_reads(c, cb, x, y, z); pthread_mutex_unlock(&g_trace_lock); } }
-    fxp_dispatch(cb);
-    if (wd_skip_cs(cb)) return;
-    if (g_cc.wdeyelog) wd_eye_log(cb);
-    wd_light_log(cb);
-    wdx_dispatch_pre(cb);
-    if (g_cc.wdexprd) wdx_readers(cb, 1);
+    if (!ev_dispatch(cb)) return;
     d->CmdDispatch(cb, x, y, z);
-    wdx_dispatch_after(d, cb);
-    if (g_cc.wdeyelog) wd_eye_after(d, cb);
-    if (g_cc.wdpostcas) { post_dt(d, cb); post_cas(d, cb); }  // after BG3's display transform; after its CAS where that runs
+    ev_dispatched(cb);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o) {
     DeviceData* d = device_for(cb);
     if (!d || !d->CmdDispatchIndirect) return;
     if (g_trace_armed) { CbLog* c = trace_cb(cb); if (c) { c->dispatches++; trace_dispatch_reads(c, cb, 0, 0, 0); pthread_mutex_unlock(&g_trace_lock); } }
-    wd_light_ind(cb, o);
-    if (g_cc.wdexprd) wdx_readers(cb, 1);
+    ev_dispatch_indirect(cb, o);
     d->CmdDispatchIndirect(cb, b, o);
 }
+#endif  // !WOWBG3_METAL
 static void log_transfer(VkCommandBuffer cb, const char* what, uint64_t src, uint64_t dst) {
     CbLog* c = trace_cb(cb);
     if (!c) return;
@@ -3452,13 +3116,14 @@ static void log_transfer(VkCommandBuffer cb, const char* what, uint64_t src, uin
     cb_printf(c, "  %s %s -> %s\n", what, a, b);
     pthread_mutex_unlock(&g_trace_lock);
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_CmdCopyImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage t,
                                                      VkImageLayout tl, uint32_t n, const VkImageCopy* r) {
     DeviceData* d = device_for(cb);
     if (!d) return;
     if (g_trace_armed) log_transfer(cb, "COPY", (uint64_t)s, (uint64_t)t);
     fxc_copy((uint64_t)s, (uint64_t)t);
-    fb_copy_hook(d, cb, (uint64_t)s, (uint64_t)t, sl);
+    fb_copy_hook(WC(cb), (uint64_t)s, (uint64_t)t, (int32_t)sl);
     d->CmdCopyImage(cb, s, sl, t, tl, n, r);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdBlitImage(VkCommandBuffer cb, VkImage s, VkImageLayout sl, VkImage t,
@@ -3475,16 +3140,44 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdResolveImage(VkCommandBuffer cb, VkIm
     if (g_trace_armed) log_transfer(cb, "RESOLVE", (uint64_t)s, (uint64_t)t);
     d->CmdResolveImage(cb, s, sl, t, tl, n, r);
 }
+// BG3's timestamps and queries, in a trace only: where it measures GPU time or asks what was drawn (research: the
+// Low shadows' 32-present gaps came with our shade pass after its shadow passes).
+static void log_query(VkCommandBuffer cb, const char* what, uint64_t pool, uint32_t q, uint32_t arg) {
+    CbLog* c = trace_cb(cb);
+    if (!c) return;
+    cb_printf(c, "  %s pool %llx query %u (%u)\n", what, (unsigned long long)pool, q, arg);
+    pthread_mutex_unlock(&g_trace_lock);
+}
+static VKAPI_ATTR void VKAPI_CALL layer_CmdWriteTimestamp(VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool pool, uint32_t q) {
+    DeviceData* d = device_for(cb);
+    if (!d) return;
+    if (g_trace_armed) log_query(cb, "TIMESTAMP", (uint64_t)pool, q, (uint32_t)st);
+    d->CmdWriteTimestamp(cb, st, pool, q);
+}
+static VKAPI_ATTR void VKAPI_CALL layer_CmdBeginQuery(VkCommandBuffer cb, VkQueryPool pool, uint32_t q, VkQueryControlFlags fl) {
+    DeviceData* d = device_for(cb);
+    if (!d) return;
+    if (g_trace_armed) log_query(cb, "QUERY-BEGIN", (uint64_t)pool, q, (uint32_t)fl);
+    d->CmdBeginQuery(cb, pool, q, fl);
+}
+static VKAPI_ATTR void VKAPI_CALL layer_CmdEndQuery(VkCommandBuffer cb, VkQueryPool pool, uint32_t q) {
+    DeviceData* d = device_for(cb);
+    if (!d) return;
+    if (g_trace_armed) log_query(cb, "QUERY-END", (uint64_t)pool, q, 0);
+    d->CmdEndQuery(cb, pool, q);
+}
+#endif  // !WOWBG3_METAL
 static int is_depth_format(VkFormat f) {
     return f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32 || f == VK_FORMAT_D32_SFLOAT ||
            f == VK_FORMAT_D16_UNORM_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR void VKAPI_CALL layer_CmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
     VkDependencyFlags dep, uint32_t nm, const VkMemoryBarrier* mb, uint32_t nb, const VkBufferMemoryBarrier* bb,
     uint32_t ni, const VkImageMemoryBarrier* ib) {
     DeviceData* d = device_for(cb);
     if (!d) return;
-    if (g_cc.surf) for (uint32_t k = 0; k < ni; k++) surf_note_barrier(cb, (uint64_t)ib[k].image, (int32_t)ib[k].newLayout);
+    if (g_cc.surf) for (uint32_t k = 0; k < ni; k++) surf_note_barrier(WC(cb), (uint64_t)ib[k].image, (int32_t)ib[k].newLayout);
     if (g_cc.on && ni && (g_role.depth || g_role.ui)) {
         for (uint32_t k = 0; k < ni; k++) {
             uint64_t im = (uint64_t)ib[k].image;
@@ -3515,7 +3208,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdPipelineBarrier2(VkCommandBuffer cb, 
     if (!d || !d->CmdPipelineBarrier2) return;
     if (g_cc.surf)
         for (uint32_t k = 0; k < info->imageMemoryBarrierCount; k++)
-            surf_note_barrier(cb, (uint64_t)info->pImageMemoryBarriers[k].image, (int32_t)info->pImageMemoryBarriers[k].newLayout);
+            surf_note_barrier(WC(cb), (uint64_t)info->pImageMemoryBarriers[k].image, (int32_t)info->pImageMemoryBarriers[k].newLayout);
     if (g_cc.on && info->imageMemoryBarrierCount && (g_role.depth || g_role.ui)) {
         for (uint32_t k = 0; k < info->imageMemoryBarrierCount; k++) {
             uint64_t im = (uint64_t)info->pImageMemoryBarriers[k].image;
@@ -3561,7 +3254,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdExecuteCommands(VkCommandBuffer cb, u
         }
         pthread_mutex_unlock(&g_trace_lock);
     }
-    if (t_tavd_cb == cb) {
+    if (t_tavd_cb == WC(cb)) {
         pthread_mutex_lock(&g_trace_lock);
         for (uint32_t k = 0; k < n; k++) {
             TavdCb* e = TABLE_FIND(g_tavdcb, TAVDCB_CAP, (uint64_t)(uintptr_t)cbs[k], 0);
@@ -3575,7 +3268,7 @@ static VKAPI_ATTR void VKAPI_CALL layer_CmdExecuteCommands(VkCommandBuffer cb, u
 static VKAPI_ATTR VkResult VKAPI_CALL layer_EndCommandBuffer(VkCommandBuffer cb) {
     DeviceData* d = device_for(cb);
     if (!d) return VK_ERROR_INITIALIZATION_FAILED;
-    surf_end_cb(d, cb);  // the surfaces' albedo pass, owed by BG3's G-buffer command buffer
+    surf_end_cb(WC(cb));  // the surfaces' albedo pass, owed by BG3's G-buffer command buffer
     tavd_end(cb);
     if (g_trace_armed) {
         CbLog* c = trace_cb(cb);
@@ -3583,6 +3276,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_EndCommandBuffer(VkCommandBuffer cb)
     }
     return d->EndCommandBuffer(cb);
 }
+#endif  // !WOWBG3_METAL
 static void trace_submit_cbs(uint32_t n, const VkCommandBuffer* cbs) {
     for (uint32_t k = 0; k < n; k++) {
         CbLog* c = cb_log(cbs[k], 0);
@@ -3590,17 +3284,31 @@ static void trace_submit_cbs(uint32_t n, const VkCommandBuffer* cbs) {
         if (c && c->len) { fwrite(c->buf, 1, c->len, g_trace_out); c->len = 0; c->buf[0] = 0; }
     }
 }
+// BG3 submits command contexts, in this order (before the host API's own submit).
+static void ev_submit(uint32_t n, const VkCommandBuffer* cbs) {
+    if (!g_cc.on || !g_img) return;
+    uint64_t t = now_ns();
+    trace_lock_timed();
+    role_submit(n, cbs);
+    pthread_mutex_unlock(&g_trace_lock);
+    perf_add(&g_perf.submit, now_ns() - t);
+}
+static void wd_lock_submit(uint64_t hq);  // wowbg3_wd.inc.c
+// BG3 submits on the queue its frames go through (hq), before any of that submit's work: the frame lock's own
+// submit goes in front of it.
+static void ev_submit_queue(uint64_t hq) {
+    extern void wd_eye_readback_(uint64_t);
+    static uint64_t lastp;
+    if (g_cc.on && g_cc.wdlock) wd_lock_submit(hq);
+    const uint64_t pr = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED);
+    if (g_cc.on && g_cc.wdeyelog && pr != lastp) { lastp = pr; wd_eye_readback_(hq); }
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo* infos, VkFence fence) {
     QueueData* q = queue_data(queue);
     DeviceData* d = q ? q->dev : device_for(queue);
     if (!d) return VK_ERROR_INITIALIZATION_FAILED;
-    if (g_cc.on && g_img) {
-        uint64_t t = now_ns();
-        trace_lock_timed();
-        for (uint32_t s = 0; s < count; s++) role_submit(infos[s].commandBufferCount, infos[s].pCommandBuffers);
-        pthread_mutex_unlock(&g_trace_lock);
-        perf_add(&g_perf.submit, now_ns() - t);
-    }
+    for (uint32_t s = 0; s < count; s++) ev_submit(infos[s].commandBufferCount, infos[s].pCommandBuffers);
     if (g_trace_armed && g_trace_out) {
         pthread_mutex_lock(&g_trace_lock);
         for (uint32_t s = 0; s < count; s++) {
@@ -3613,25 +3321,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit(VkQueue queue, uint32_t 
     }
     return d->QueueSubmit(queue, count, infos, fence);
 }
-static void wd_lock_submit(DeviceData* d, VkQueue queue, uint32_t family);
+#endif  // !WOWBG3_METAL
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* infos, VkFence fence) {
     QueueData* q = queue_data(queue);
     DeviceData* d = q ? q->dev : device_for(queue);
     if (!d || !d->QueueSubmit2) return VK_ERROR_INITIALIZATION_FAILED;
-    if (g_cc.on && g_cc.wdlock && q && q->family == 0) wd_lock_submit(d, queue, q->family);
-    { static uint64_t lastp; extern void wd_eye_readback_(DeviceData*, VkQueue, uint32_t); uint64_t pr = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED);
-      if (g_cc.on && g_cc.wdeyelog && q && q->family == 0 && pr != lastp) { lastp = pr; wd_eye_readback_(d, queue, q->family); } }
-    if (g_cc.on && g_img) {
-        uint64_t t = now_ns();
-        trace_lock_timed();
-        for (uint32_t s = 0; s < count; s++)
-            for (uint32_t k = 0; k < infos[s].commandBufferInfoCount; k++) {
-                VkCommandBuffer one = infos[s].pCommandBufferInfos[k].commandBuffer;
-                role_submit(1, &one);
-            }
-        pthread_mutex_unlock(&g_trace_lock);
-        perf_add(&g_perf.submit, now_ns() - t);
-    }
+    if (q && q->family == 0) ev_submit_queue((uint64_t)(uintptr_t)queue);
+    for (uint32_t s = 0; s < count; s++)
+        for (uint32_t k = 0; k < infos[s].commandBufferInfoCount; k++) {
+            VkCommandBuffer one = infos[s].pCommandBufferInfos[k].commandBuffer;
+            ev_submit(1, &one);
+        }
     if (g_trace_armed && g_trace_out) {
         pthread_mutex_lock(&g_trace_lock);
         for (uint32_t s = 0; s < count; s++) {
@@ -3668,17 +3369,22 @@ static void trace_present(SwapchainData* c, uint32_t index) {
         pthread_mutex_unlock(&g_trace_lock);
     }
 }
+#endif  // !WOWBG3_METAL
 static void trace_arm(const char* tag) {
     char path[160];
     snprintf(path, sizeof path, "%s/%s.txt", out_dir(), tag);
     pthread_mutex_lock(&g_trace_lock);
     if (!g_trace_out && trace_tables()) {
         g_trace_out = fopen(path, "w");
-        if (g_trace_out) { g_trace_submits = 0; g_trace_armed = TRACE_PRESENTS; logf_("trace armed: %s", path); }
+        // "tracen<N>..." traces N presents (1..200): a pattern over seconds, such as the cycle of a shadow cache.
+        int presents = TRACE_PRESENTS;
+        if (!strncmp(tag, "tracen", 6) && atoi(tag + 6) > 0) presents = atoi(tag + 6) > 200 ? 200 : atoi(tag + 6);
+        if (g_trace_out) { g_trace_submits = 0; g_trace_armed = presents; logf_("trace armed: %s, %d presents", path, presents); }
     }
     pthread_mutex_unlock(&g_trace_lock);
 }
 
+#include "wowbg3_lock.inc.c"  // the frame packet's records, shared with the Metal plugin
 // ---------------------------------------------------------------- Tav geometry copy
 // Goal: Tav is drawn inside WoW, with WoW's light and fog, the way SkyCraft
 // copies its geometry into the other engine. WorldMode.lua (TavPlan.lua) writes what Tav is made
@@ -3750,9 +3456,7 @@ static float g_tav_root[3];  // Tav's position in BG3's world (metres), from the
 static int g_tav_root_ok;
 
 static int tav_rd(uint64_t addr, void* out, size_t n) {
-    if (!addr) return 0;
-    struct iovec l = {out, n}, r = {(void*)(uintptr_t)addr, n};
-    return process_vm_readv(getpid(), &l, 1, &r, 1, 0) == (ssize_t)n;
+    return addr && os_read_own(addr, out, n);
 }
 
 static int tav_write(const char* name, const void* a, size_t na) {
@@ -3900,10 +3604,9 @@ static void tavc_put(const TavMesh* t, const uint64_t s[4], const uint64_t gen[4
 }
 
 // Copies every mesh of the plan off the GPU (or from the cache) and writes tavmesh.bin (g_lock held).
-static void tav_copy_meshes(QueueData* q) {
-    DeviceData* d = q->dev;
+static void tav_copy_meshes(uint64_t hq) {
     g_tav.retry_at = g_req.presents + 90;  // after a failure (a buffer being replaced), try again
-    if (!d->CmdCopyBuffer || !g_buf) return;
+    if (!g_buf) return;
     uint64_t blobs = 0;
     for (int i = 0; i < g_tav.n; i++) {
         uint64_t s[4];
@@ -3928,18 +3631,14 @@ static void tav_copy_meshes(QueueData* q) {
     pthread_mutex_unlock(&g_trace_lock);
     uint64_t gen[TAV_MAX][4];
     if (!cached) {
-        Staging* st = staging_for(d, q->family, blobs);
+        WStage* st = wstage_for(hq, blobs);
         if (!st) { free(out); return; }
         // Under the trace lock, so no buffer is destroyed between the check and the finished copy.
         pthread_mutex_lock(&g_trace_lock);
-        VkBufferCopy rg[4];
         at = 0;
         int bad = 0;
-        d->ResetCommandBuffer(st->cmd, 0);
-        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-        d->BeginCommandBuffer(st->cmd, &bi);
-        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-        d->CmdPipelineBarrier(st->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        GPU->cmd_begin(st->cmd);
+        GPU->barrier_all(st->cmd, WB_ST_COPY_SRC);
         for (int i = 0; i < g_tav.n && !bad; i++) {
             TavMesh* t = &g_tav.m[i];
             uint64_t s[4], h[4] = {t->src, t->skin, t->vb, t->ib};
@@ -3949,27 +3648,21 @@ static void tav_copy_meshes(QueueData* q) {
                 if (!s[k]) continue;
                 BufInfo* b = TABLE_FIND(g_buf, BUF_CAP, h[k], 0);
                 if (!b || !b->size || b->size < s[k]) {
-                    logf_("tav: mesh %llx blob %d: buffer %llx not live or too small", (unsigned long long)t->key, k, (unsigned long long)h[k]);
+                    logf_("tav: mesh %llx blob %d: buffer %llx %s (%llu bytes, %llu needed)", (unsigned long long)t->key, k, (unsigned long long)h[k],
+                          b && b->size ? "too small" : "not live", (unsigned long long)(b ? b->size : 0), (unsigned long long)s[k]);
                     bad = 1;
                     break;
                 }
                 gen[i][k] = b->gen;
-                rg[0] = (VkBufferCopy){0, at, s[k]};
-                d->CmdCopyBuffer(st->cmd, (VkBuffer)h[k], st->buffer, 1, rg);
+                GPU->copy_host_buf(st->cmd, h[k], 0, st->buf.b, at, s[k]);
                 at += s[k];
             }
         }
-        d->EndCommandBuffer(st->cmd);
-        int ok = !bad;
-        if (ok) {
-            VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &st->cmd, 0, NULL};
-            d->ResetFences(d->device, 1, &st->fence);
-            ok = d->QueueSubmit(q->queue, 1, &si, st->fence) == VK_SUCCESS &&
-                 d->WaitForFences(d->device, 1, &st->fence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
-        }
+        // A plan with a dead buffer is not submitted; the next begin records over it.
+        const int ok = !bad && wstage_run(st);
         pthread_mutex_unlock(&g_trace_lock);
         if (!ok) { logf_("tav: mesh copy failed"); free(out); return; }
-        memcpy(out + head, st->mapped, blobs);
+        memcpy(out + head, wbuf_map(&st->buf), blobs);
         at = 0;
         for (int i = 0; i < g_tav.n; i++) {
             uint64_t s[4];
@@ -4047,13 +3740,7 @@ static void tav_write_pose(void) {
         if (!g_tav.pose) return;
     }
     uint8_t* p = g_tav.pose;
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    double t = (double)now.tv_sec + now.tv_nsec * 1e-9;
-    uint32_t h32[4] = {0x31505654u /* TVP1 */, g_tav.seq, ++g_tav.frame, (uint32_t)g_tav.n};
-    memcpy(p, h32, 16);
-    memcpy(p + 16, &t, 8);
-    size_t at = 24;
+    size_t at = tvp1_head(p, g_tav.seq, ++g_tav.frame, (uint32_t)g_tav.n);
     size_t got = pace_pose_snapshot(p + at, need - at - PACE_TRAILER);
     at += got ? got : tav_pose_records(p + at);
     if (g_tav.n > 0) {  // Tav's root: the first mesh's object origin
@@ -4156,7 +3843,7 @@ static void screen_check(void) {
     }
     g_screen_dialog = on && strstr(line, "Dialogue") != NULL;
 }
-static void tav_present(QueueData* q) {
+static void tav_present(uint64_t hq) {
     if (!g_tav.init) {
         g_tav.init = 1;
         snprintf(g_tav.dir, sizeof g_tav.dir, "%s", tav_dir());  // WOWBG3_TAV_DIR, or as the launcher finds it
@@ -4173,13 +3860,14 @@ static void tav_present(QueueData* q) {
         tav_read_plan();
     }
     if (g_tav.seq == 0 && g_tav.frame == 0) return;
-    if (g_tav.n && !g_tav.mesh_ok && g_req.presents >= g_tav.retry_at) tav_copy_meshes(q);
+    if (g_tav.n && !g_tav.mesh_ok && g_req.presents >= g_tav.retry_at) tav_copy_meshes(hq);
     // An empty plan still writes one: Tav left, benilla hides her.
     { extern int g_lk_sent_; if (!g_lk_sent_ && (g_tav.mesh_ok || !g_tav.n)) tav_write_pose(); g_lk_sent_ = 0; }
     tav_publish_hide();
 }
 
 #include "wowbg3_fxcap.inc.c"
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // When BG3 makes the pipelines its ground surfaces and its sight
 // overlay are known by, against when the render plugin starts seeing pipelines (it hooks ~2 s in).
 static void pipe_watch(const VkGraphicsPipelineCreateInfo* ci) {
@@ -4197,6 +3885,7 @@ static void pipe_watch(const VkGraphicsPipelineCreateInfo* ci) {
     if (g_pipe_count == 1 || (g_pipe_count >= 256 && !(g_pipe_count & (g_pipe_count - 1))))
         logf_("watch: %llu graphics pipelines %.2f s after BG3 started", (unsigned long long)g_pipe_count, proc_age_s());
 }
+#endif  // !WOWBG3_METAL
 #include "wowbg3_pace.inc.c"
 #include "wowbg3_ground.inc.c"
 #include "wowbg3_shade.inc.c"
@@ -4206,8 +3895,37 @@ __attribute__((visibility("hidden"))) int g_lk_sent_;
 __attribute__((visibility("hidden"))) uint32_t g_lk_seq_;
 __attribute__((visibility("hidden"))) int g_wdg_pending_;
 __attribute__((visibility("hidden"))) uint8_t g_wdg_cam_[96];
-static struct { GBuf b; __typeof__(g_sf.wcm[0]) m; float tx, ty; int have; } g_lk;
+static struct { WBuf b; __typeof__(g_sf.wcm[0]) m; float tx, ty; int have; } g_lk;
+// The depth and the feed read the frame lock's own copy of WoW's frame (wd_draw, the feed: "wdlock && g_lk.have"), not
+// the surfaces' copy (surf_copy_owed).
+static int lock_frame_held(void) { return g_cc.wdlock && g_lk.have; }
+// The lock's buffer by generation (wd_lock_submit, lk_new_gen): each WoW frame layout gets a buffer and a set of its own,
+// so a BG3 frame recorded before a change reads the buffer and stride it was recorded with, and no set is written while
+// a command buffer that bound it may still run. A buffer replaced is retired (wbuf_retire: freed WBUF_RETIRE presents later).
+#define LK_GENS 8
+static struct {
+    uint32_t gen;                                   // the current generation (g_lk.b); odd while one is being published
+    wb_set set[LK_GENS]; wb_buf setbuf[LK_GENS];    // a set per generation slot, written once for its buffer
+    uint32_t ww, wh, cbpr, dbpr;                    // the layout the current buffer holds
+    uint64_t made;
+} g_lkg;
+// The lock's buffer and the layout of the frame in it, read together (lk_new_gen, wowbg3_wd.inc.c, publishes both
+// inside an odd generation): 0 while a new one is being published. `gen` (may be NULL) gets the generation.
+static wb_buf lk_read(__typeof__(g_sf.wcm[0])* m, uint32_t* gen) {
+    for (int tries = 0; tries < 8; tries++) {
+        const uint32_t g1 = __atomic_load_n(&g_lkg.gen, __ATOMIC_ACQUIRE);
+        *m = g_lk.m;
+        const wb_buf b = g_lk.b.b;
+        if (!(g1 & 1) && __atomic_load_n(&g_lkg.gen, __ATOMIC_ACQUIRE) == g1) { if (gen) *gen = g1; return b; }
+    }
+    return 0;
+}
 #include "wowbg3_fxbg.inc.c"
+#ifndef WOWBG3_METAL
+#include "../gpu/wowbg3_gpu_vk_host.inc.c"
+#else
+#include "../gpu/wowbg3_gpu_mtl_host.inc.m"
+#endif
 #include "wowbg3_wd.inc.c"
 
 // A G-buffer draw from an index buffer that several planned meshes share (tavd_note;
@@ -4216,7 +3934,7 @@ static struct { GBuf b; __typeof__(g_sf.wcm[0]) m; float tx, ty; int have; } g_l
 static void tavd_note_shared(VkCommandBuffer cb, uint32_t first, uint32_t n, uint32_t fi) {
     if (first >= TAV_MAX || n > TAV_MAX - first) return;
     const uint16_t* list = g_tavd_list[t_tavd_tab] + first;
-    RecInfo* ri = (g_rec && t_bind_cb == cb && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
+    RecInfo* ri = (g_rec && t_bind_cb == WC(cb) && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
     float at[3] = {0, 0, 0}, d2[TAV_MAX];
     int how = ri && ri->r ? fxc_place(ri->r, fi, at, NULL) : 0;
     int placed = how == 1 || how == 2;
@@ -4237,11 +3955,82 @@ static void tavd_note_shared(VkCommandBuffer cb, uint32_t first, uint32_t n, uin
     __atomic_add_fetch(placed ? &g_tavd_placed : &g_tavd_unplaced, 1, __ATOMIC_RELAXED);
 }
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // ---------------------------------------------------------------- intercepts
+#endif  // !WOWBG3_METAL
+// A present of BG3's on the queue hq, after the host counted it (g_req.presents; g_lock held). pr: its picture
+// (NULL: this present shows none; pr->img 0: one the host cannot name, nothing is composed); t_in: when the
+// host's hook was entered. times: how long the hero's copy, the features and the compositor took.
+static void ev_present(uint64_t hq, const wb_present* pr, uint64_t t_in, uint64_t times[3]) {
+    uint64_t t;
+    wbrec_present(pr ? pr->img : 0, pr ? pr->w : 0, pr ? pr->h : 0);
+    if (g_req.presents % 15 == 0) { check_request(); compose_config(); }
+    if (g_req.presents % 5 == 0 && g_cc.on) screen_check();
+    buffer_research(hq);
+    t = now_ns();
+    tav_present(hq);
+    times[0] = now_ns() - t;
+    fxl_present();
+    t = now_ns();
+    fxc_present(hq);
+    ground_present();
+    shade_present();
+    amb_present();
+    fb_retire_sweep();
+    wbuf_retire_sweep();
+    wdx_present();
+    surf_present();
+    pv_present(hq);
+    times[1] = now_ns() - t;
+    if (g_dump.armed) {
+        pthread_mutex_lock(&g_trace_lock);
+        dump_image(hq);
+        pthread_mutex_unlock(&g_trace_lock);
+    }
+    bg3_state_check();
+    times[2] = 0;
+    if (g_cc.on && g_bg3_running && pr) {
+        t = now_ns();
+        if (g_img) { role_present(pr->w, pr->h); fx_present(); }
+        // On a BG3 screen with its own 3D picture the compositor still runs when it is to paint
+        // the dark backdrop ("screenvoid"), but without WoW's frame, so the pacing stays out.
+        const int scr_dark = g_screen && g_cc.screenvoid;
+        if (pr->img && !g_cc.raw && (!g_screen || scr_dark || g_screen_dialog)) {
+            const int paced = !scr_dark;
+            if (paced) pace_before_compose();  // which WoW frame, and a bounded wait for it (no trace lock held)
+            pthread_mutex_lock(&g_trace_lock);
+            compose_frame(pr);
+            pthread_mutex_unlock(&g_trace_lock);
+            if (paced) pace_after_compose(t_in);
+        }
+        times[2] = now_ns() - t;
+    }
+}
+// BG3's picture size, for the WoW side (link/bg3size.txt, "W H"): benilla renders at it (patch 0143), so a resolution
+// or aspect ratio changed in BG3's options while playing is followed at once. Before, WoW kept the size it started
+// with and its picture was stretched over BG3's (lines, a wrong aspect). Both hosts call it: the Vulkan layer when
+// BG3 makes a swapchain, the Metal host when BG3's layer hands out a drawable (wowbg3_host_mtl.m). The Mac wrote no
+// such file before: his 11-20 install has none, so benilla kept the size the coordinator gave it at start.
+static void bg3_size_note(uint32_t w, uint32_t h) {
+    static uint32_t last_w, last_h;
+    static uint64_t retry_ns;  // the link folder not there yet: look again in a second, not at every drawable
+    if (!w || !h || (w == last_w && h == last_h)) return;
+    if (retry_ns && now_ns() < retry_ns) return;
+    char path[600], tmp[620];
+    snprintf(path, sizeof path, "%s/bg3size.txt", link_dir());
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE* f = fopen(tmp, "w");
+    if (!f) { retry_ns = now_ns() + 1000000000ull; return; }
+    retry_ns = 0;
+    fprintf(f, "%u %u\n", w, h);
+    fclose(f);
+    if (rename(tmp, path) == 0) { last_w = w; last_h = h; logf_("BG3's picture is %ux%u: told the WoW side (%s)", w, h, path); }
+}
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* info) {
     uint64_t t_in = now_ns();
     pthread_mutex_lock(&g_lock);
-    uint64_t t_locked = now_ns(), t_tav = 0, t_fxc = 0, t_comp = 0, t;
+    uint64_t t_locked = now_ns(), times[3] = {0, 0, 0}, t;
     QueueData* q = queue_data(queue);
     DeviceData* d = q ? q->dev : device_for(queue);
     PFN_vkQueuePresentKHR next = d ? d->QueuePresentKHR : NULL;
@@ -4250,55 +4039,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     if (q && d) {
         g_req.presents++;
         if (info->swapchainCount >= 1) trace_present(chain_data(info->pSwapchains[0]), info->pImageIndices[0]);
-        if (g_req.presents % 15 == 0) { check_request(); compose_config(); }
-        if (g_req.presents % 5 == 0 && g_cc.on) screen_check();
-        buffer_research(q);
-        t = now_ns();
-        tav_present(q);
-        t_tav = now_ns() - t;
-        fxl_present();
-        t = now_ns();
-        fxc_present(q);
-        ground_present();
-        shade_present();
-        amb_present();
-        fb_retire_sweep(d);
-        surf_present();
-        pv_present(q);
-        t_fxc = now_ns() - t;
-        if (g_dump.armed) {
-            pthread_mutex_lock(&g_trace_lock);
-            dump_image(q, info);
-            pthread_mutex_unlock(&g_trace_lock);
-        }
-        bg3_state_check();
-        if (g_cc.on && g_bg3_running && info->swapchainCount >= 1) {
-            t = now_ns();
-            SwapchainData* c = chain_data(info->pSwapchains[0]);
-            if (g_img) { role_present(c); fx_present(); }
-            // On a BG3 screen with its own 3D picture the compositor still runs when it is to paint
-            // the dark backdrop ("screenvoid"), but without WoW's frame, so the pacing stays out.
-            const int scr_dark = g_screen && g_cc.screenvoid;
-            if (c && info->pImageIndices[0] < c->count && !g_cc.raw && (!g_screen || scr_dark || g_screen_dialog)) {
-                const int paced = !scr_dark;
-                if (paced) pace_before_compose();  // which WoW frame, and a bounded wait for it (no trace lock held)
-                pthread_mutex_lock(&g_trace_lock);
-                VkSemaphore w = compose_frame(q, c, info->pImageIndices[0], info);
-                pthread_mutex_unlock(&g_trace_lock);
-                if (paced) pace_after_compose(t_in);
-                if (w != VK_NULL_HANDLE) {
-                    wait = w;
-                    copy.waitSemaphoreCount = 1;
-                    copy.pWaitSemaphores = &wait;
-                }
+        {
+            VkSemaphore w = VK_NULL_HANDLE;
+            const VkbPresent vp = {q->queue, info, &w};
+            SwapchainData* c = info->swapchainCount >= 1 ? chain_data(info->pSwapchains[0]) : NULL;
+            const int pic = c && info->pImageIndices[0] < c->count;
+            const wb_present pr = {(uint64_t)(uintptr_t)q->queue, pic ? (uint64_t)c->images[info->pImageIndices[0]] : 0, c ? c->extent.width : 0, c ? c->extent.height : 0,
+                                   c ? vkb_wb_fmt(c->format) : WB_FMT_NONE, (uint64_t)(uintptr_t)&vp};
+            ev_present((uint64_t)(uintptr_t)q->queue, info->swapchainCount >= 1 ? &pr : NULL, t_in, times);
+            if (w != VK_NULL_HANDLE) {
+                wait = w;
+                copy.waitSemaphoreCount = 1;
+                copy.pWaitSemaphores = &wait;
             }
-            t_comp = now_ns() - t;
         }
         if (g_req.active && info->swapchainCount >= 1) {
             if (g_req.index % g_req.every == 0) {
                 SwapchainData* c = chain_data(info->pSwapchains[0]);
                 if (c && info->pImageIndices[0] < c->count) {
-                    VkSemaphore cw = capture_image(q, c, info->pImageIndices[0], &copy, NULL);
+                    VkSemaphore cw = capture_image(q, c, info->pImageIndices[0], &copy);
                     if (cw != VK_NULL_HANDLE) {
                         wait = cw;
                         copy.waitSemaphoreCount = 1;
@@ -4312,7 +4071,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
             }
             g_req.index++;
         }
-        perf_present(now_ns() - t_in, t_locked - t_in, t_tav, t_fxc, t_comp);
+        perf_present(now_ns() - t_in, t_locked - t_in, times[0], times[1], times[2]);
     }
     pthread_mutex_unlock(&g_lock);
     if (!next) return VK_ERROR_INITIALIZATION_FAILED;
@@ -4322,21 +4081,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     return r;
 }
 
-// BG3's picture size, for the WoW side (link/bg3size.txt, "W H"): benilla renders at it (patch 0143), so a resolution
-// or aspect ratio changed in BG3's options while playing is followed at once. Before, WoW kept the size it started
-// with and its picture was stretched over BG3's (lines, a wrong aspect).
-static void bg3_size_note(uint32_t w, uint32_t h) {
-    static uint32_t last_w, last_h;
-    if (!w || !h || (w == last_w && h == last_h)) return;
-    char path[600], tmp[620];
-    snprintf(path, sizeof path, "%s/bg3size.txt", link_dir());
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE* f = fopen(tmp, "w");
-    if (!f) return;
-    fprintf(f, "%u %u\n", w, h);
-    fclose(f);
-    if (rename(tmp, path) == 0) { last_w = w; last_h = h; logf_("BG3's picture is %ux%u: told the WoW side (%s)", w, h, path); }
-}
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSwapchainKHR(VkDevice device, const VkSwapchainCreateInfoKHR* info,
                                                                const VkAllocationCallbacks* alloc, VkSwapchainKHR* out) {
     DeviceData* d = device_for(device);
@@ -4443,8 +4187,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyInstance(VkInstance instance, con
     pthread_mutex_unlock(&g_lock);
     next(instance, alloc);
 }
+#endif  // !WOWBG3_METAL
 
 #define DEV_FN(name) d->name = (PFN_vk##name)gdpa(dev, "vk" #name)
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // Every device function the layer calls, from the next layer (or, in the render plugin, from BG3's
 // own device table: wowbg3_render.c).
 static void device_fns(DeviceData* d, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa) {
@@ -4472,7 +4218,7 @@ static void device_fns(DeviceData* d, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa
     DEV_FN(CreateDescriptorUpdateTemplate); DEV_FN(CreateShaderModule); DEV_FN(CreateSampler);
     DEV_FN(CreateDescriptorSetLayout); DEV_FN(CreatePipelineLayout); DEV_FN(CmdSetViewport);
     DEV_FN(CreateDescriptorPool); DEV_FN(AllocateDescriptorSets); DEV_FN(FreeDescriptorSets); DEV_FN(ResetDescriptorPool); DEV_FN(DestroyDescriptorPool); DEV_FN(GetFenceStatus); DEV_FN(DestroyShaderModule);
-    DEV_FN(CreateQueryPool); DEV_FN(CmdResetQueryPool); DEV_FN(CmdWriteTimestamp); DEV_FN(GetQueryPoolResults);
+    DEV_FN(CreateQueryPool); DEV_FN(CmdResetQueryPool); DEV_FN(CmdWriteTimestamp); DEV_FN(CmdBeginQuery); DEV_FN(CmdEndQuery); DEV_FN(GetQueryPoolResults); DEV_FN(DestroyPipeline);
     DEV_FN(CmdSetScissor); DEV_FN(DestroyImageView); DEV_FN(DestroyFramebuffer);
     d->DestroyBufferNext = d->DestroyBuffer;
 }
@@ -4517,16 +4263,11 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
     DeviceData* d = device_for(device);
     if (!d) return;
     PFN_vkDestroyDevice next = d->DestroyDevice;
-    gc_device_gone(d);   // stops the WoW frame reader
-    fxj_device_gone(d);  // finishes the effects readbacks
+    gc_device_gone();   // stops the WoW frame reader
+    if (d == vkb_dev()) fxj_device_gone();  // finishes the effects readbacks
     pthread_mutex_lock(&g_lock);
+    if (d == vkb_dev()) wstage_gone();
     for (int i = 0; i < MAX_ENTRIES; i++) {
-        if (g_staging[i].dev == d) {
-            if (g_staging[i].buffer) d->DestroyBuffer(device, g_staging[i].buffer, NULL);
-            if (g_staging[i].memory) d->FreeMemory(device, g_staging[i].memory, NULL);
-            if (g_staging[i].pool) d->DestroyCommandPool(device, g_staging[i].pool, NULL);
-            memset(&g_staging[i], 0, sizeof g_staging[i]);
-        }
         if (g_queues[i].dev == d) memset(&g_queues[i], 0, sizeof g_queues[i]);
         if (g_chains[i].dev == d) memset(&g_chains[i], 0, sizeof g_chains[i]);
     }
@@ -4534,8 +4275,10 @@ static VKAPI_ATTR void VKAPI_CALL layer_DestroyDevice(VkDevice device, const VkA
     pthread_mutex_unlock(&g_lock);
     next(device, alloc);
 }
+#endif  // !WOWBG3_METAL
 
 // ---------------------------------------------------------------- proc addresses
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wowbg3_GetDeviceProcAddr(VkDevice device, const char* name);
 
 EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wowbg3_GetInstanceProcAddr(VkInstance instance, const char* name) {
@@ -4559,6 +4302,7 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wowbg3_GetInstanceProcAddr(VkIns
     HOOK(CmdBeginRendering); HOOK(CmdBeginRenderingKHR); HOOK(CmdEndRendering); HOOK(CmdEndRenderingKHR);
     HOOK(CmdDraw); HOOK(CmdDrawIndexed); HOOK(CmdDrawIndirect); HOOK(CmdDrawIndexedIndirect); HOOK(CmdDispatch); HOOK(CmdDispatchIndirect);
     HOOK(CmdCopyImage); HOOK(CmdBlitImage); HOOK(CmdResolveImage); HOOK(CmdExecuteCommands);
+    HOOK(CmdWriteTimestamp); HOOK(CmdBeginQuery); HOOK(CmdEndQuery);
     HOOK(QueueSubmit); HOOK(QueueSubmit2); HOOK(QueueSubmit2KHR);
     HOOK(CmdPipelineBarrier); HOOK(CmdPipelineBarrier2); HOOK(CmdPipelineBarrier2KHR); HOOK(DestroyImage);
     HOOK(CreateBuffer); HOOK(BindBufferMemory); HOOK(BindBufferMemory2); HOOK(BindBufferMemory2KHR); HOOK(DestroyBuffer);
@@ -4589,6 +4333,7 @@ EXPORT VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL wowbg3_GetDeviceProcAddr(VkDevic
     HOOK(CmdBeginRendering); HOOK(CmdBeginRenderingKHR); HOOK(CmdEndRendering); HOOK(CmdEndRenderingKHR);
     HOOK(CmdDraw); HOOK(CmdDrawIndexed); HOOK(CmdDrawIndirect); HOOK(CmdDrawIndexedIndirect); HOOK(CmdDispatch); HOOK(CmdDispatchIndirect);
     HOOK(CmdCopyImage); HOOK(CmdBlitImage); HOOK(CmdResolveImage); HOOK(CmdExecuteCommands);
+    HOOK(CmdWriteTimestamp); HOOK(CmdBeginQuery); HOOK(CmdEndQuery);
     HOOK(QueueSubmit); HOOK(QueueSubmit2); HOOK(QueueSubmit2KHR);
     HOOK(CmdPipelineBarrier); HOOK(CmdPipelineBarrier2); HOOK(CmdPipelineBarrier2KHR); HOOK(DestroyImage);
     HOOK(CreateBuffer); HOOK(BindBufferMemory); HOOK(BindBufferMemory2); HOOK(BindBufferMemory2KHR); HOOK(DestroyBuffer);
@@ -4609,3 +4354,4 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL wowbg3_NegotiateLoaderLayerInterfaceVersio
     v->pfnGetPhysicalDeviceProcAddr = NULL;
     return VK_SUCCESS;
 }
+#endif  // !WOWBG3_METAL

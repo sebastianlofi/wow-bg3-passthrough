@@ -1,0 +1,127 @@
+diff --git a/src/entity/entity_system.c b/src/entity/entity_system.c
+index 9fd7fcb..0f68698 100644
+--- a/src/entity/entity_system.c
++++ b/src/entity/entity_system.c
+@@ -45,6 +45,13 @@
+ // Include lifetime for userdata scoping
+ #include "../lifetime/lifetime.h"
+ 
++// WOW-BG3 patch 0021: an Entity object is a handle, not a view of engine memory. On Windows BG3SE (its
++// EntityProxy) and on bg3le it is a plain value a script may keep: across ticks, across a coroutine's
++// yields, in a table. Here it expired with the scope that fetched it ("Lifetime of Entity has expired"), so
++// a script that keeps one failed at its first use in a later tick. It no longer expires; every component
++// read through it is looked up in the world at that access, and a handle whose entity is gone reads nil.
++#define entity_object_usable(L, ud) ((void)(L), (void)(ud), true)
++
+ // ============================================================================
+ // Global State
+ // ============================================================================
+@@ -1491,7 +1498,7 @@ static int lua_entity_test(lua_State *L) {
+ // Entity:IsAlive() method
+ static int lua_entity_is_alive(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     lua_pushboolean(L, entity_is_alive(ud->handle));
+@@ -1501,7 +1508,7 @@ static int lua_entity_is_alive(lua_State *L) {
+ // Entity:GetHandle() method - returns raw handle for debugging
+ static int lua_entity_get_handle(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     lua_pushinteger(L, (lua_Integer)ud->handle);
+@@ -1512,7 +1519,7 @@ static int lua_entity_get_handle(lua_State *L) {
+ // Layout matches Windows BG3SE: TypedHandle::GetType() = Handle >> 54
+ static int lua_entity_get_type(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     lua_pushinteger(L, (lua_Integer)(ud->handle >> 54));
+@@ -1523,7 +1530,7 @@ static int lua_entity_get_type(lua_State *L) {
+ // Layout matches Windows BG3SE: TypedHandle::GetSalt() = (Handle >> 32) & 0x3fffff
+ static int lua_entity_get_salt(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     lua_pushinteger(L, (lua_Integer)((ud->handle >> 32) & 0x3fffffULL));
+@@ -1534,7 +1541,7 @@ static int lua_entity_get_salt(lua_State *L) {
+ // Layout matches Windows BG3SE: TypedHandle::GetIndex() = Handle & 0xffffffff
+ static int lua_entity_get_index(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     lua_pushinteger(L, (lua_Integer)(uint32_t)(ud->handle & 0xffffffffULL));
+@@ -1596,7 +1603,7 @@ static int create_component_fail(lua_State *L, const char *component,
+ //   ops->vptr[5](ops, EntityHandle, 0)
+ static int lua_entity_create_component(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+ 
+@@ -1734,7 +1741,7 @@ static void push_transform_component(lua_State *L, void *component) {
+ // Supports both short names (e.g., "Transform") and full names (e.g., "ls::TransformComponent")
+ static int lua_entity_get_component(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     const char *name = luaL_checkstring(L, 2);
+@@ -1911,7 +1918,7 @@ static int lua_entity_replicate(lua_State *L) {
+ static int lua_entity_get_replication_flags(lua_State *L) {
+     EntityUserdata *ud =
+         (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+ 
+@@ -1942,7 +1949,7 @@ static int lua_entity_get_replication_flags(lua_State *L) {
+ // Returns an array of component type names attached to this entity
+ static int lua_entity_get_all_component_names(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     bool requireMapped = lua_toboolean(L, 2);  // optional, default false
+@@ -1998,7 +2005,7 @@ static int lua_entity_get_all_component_names(lua_State *L) {
+ // Returns a table mapping component names to their data (light userdata)
+ static int lua_entity_get_all_components(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+     bool warnOnMissing = lua_toboolean(L, 2);  // optional
+@@ -2126,7 +2133,7 @@ static int lua_entity_index(lua_State *L) {
+     }
+ 
+     // For property access (not methods), validate lifetime
+-    if (!lifetime_lua_is_valid(L, ud->lifetime)) {
++    if (!entity_object_usable(L, ud)) {
+         return lifetime_lua_expired_error(L, "Entity");
+     }
+ 
+@@ -2285,8 +2292,7 @@ static int lua_entity_index(lua_State *L) {
+ // Entity metatable __tostring
+ static int lua_entity_tostring(lua_State *L) {
+     EntityUserdata *ud = (EntityUserdata*)luaL_checkudata(L, 1, "BG3Entity");
+-    // tostring works even on expired entities (for debugging)
+-    bool valid = lifetime_lua_is_valid(L, ud->lifetime);
++    bool valid = entity_object_usable(L, ud);
+     char buf[80];
+     if (valid) {
+         snprintf(buf, sizeof(buf), "Entity(0x%llx)", (unsigned long long)ud->handle);

@@ -5,6 +5,7 @@
 -- wow-bg3/menu-drive.json {RunId, Sequence, Action, ...} -> wow-bg3/menu-drive-result.json
 -- {RunId, Sequence, State, OK, Value}; never retried (the caller looks at the result and the UI):
 --   Widgets {}                  the UI widgets now present (which page shows)
+--   Load {Playthrough, Save, Time}  (Time: the save's time as the page lists it, when titles repeat)
 --   Load {Playthrough, Save}    main menu: a save of the Load Game page's list: the newest of the
 --                               playthrough whose protagonist is named Playthrough (e.g. "Tav",
 --                               "Gale"), or within it (or any) the save titled Save (e.g. "QuickSave_2").
@@ -125,6 +126,9 @@ function actions.Load(c)
     local dc = page.DataContext
     local wantP = c.Playthrough and tostring(c.Playthrough):lower()
     local wantS = c.Save and tostring(c.Save):lower()
+    -- Time: the save's time as the page shows it ("25/11/2026 15:24"). A profile can hold several playthroughs
+    -- whose protagonist has the same name, with the same save titles; the first one was taken.
+    local wantT = c.Time and tostring(c.Time)
     local rows, pick = {}, nil
     for _, p in ipairs(items(dc.ExistingPlaythroughs)) do
         local name = text(p.ProtagonistName)
@@ -133,7 +137,7 @@ function actions.Load(c)
         for _, s in ipairs(items(p.Saves, 256)) do
             local title = text(s.Title)
             row.Saves[#row.Saves + 1] = title .. " (" .. text(s.TimeString) .. ")"
-            if mine and wantS and not pick and title:lower() == wantS then pick = s end
+            if mine and wantS and not pick and title:lower() == wantS and (not wantT or text(s.TimeString) == wantT) then pick = s end
         end
         if mine and not wantS and not pick then pick = p.LatestSave end
         rows[#rows + 1] = row

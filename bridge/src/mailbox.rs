@@ -1,5 +1,4 @@
 use crate::wire::{Error, MAX_FRAME, Role};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -14,7 +13,7 @@ pub struct Mailbox {
 impl Mailbox {
     pub fn new(root: &Path, role: Role) -> Result<Self, Error> {
         let meta = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
-        if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        if !meta.is_dir() || !crate::private::is_private(&meta) {
             return Err("mailbox must be a private real directory".into());
         }
         Ok(Self {
@@ -36,11 +35,9 @@ impl Mailbox {
             return Err("mailbox slot is not a regular file".into());
         }
         // The directory is private; a peer is trusted to write only its own slot.
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        let mut f = crate::private::private_file(&mut options)
             .open(path)
             .map_err(|e| e.to_string())?;
         f.write_all(bytes).map_err(|e| e.to_string())

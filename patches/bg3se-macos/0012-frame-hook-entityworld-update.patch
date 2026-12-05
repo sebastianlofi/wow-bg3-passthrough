@@ -1,0 +1,202 @@
+diff --git a/src/core/offset_table.c b/src/core/offset_table.c
+index eba8890..f113e3e 100644
+--- a/src/core/offset_table.c
++++ b/src/core/offset_table.c
+@@ -109,6 +109,7 @@ static const VersionOffsets g_offset_table[] = {
+             [GAME_FN_STD_STRING_CTOR] = 0x0651fb60,
+             [GAME_FN_BINK_LOAD_VIDEO] = 0x0390b6cc,
+             [GAME_FN_VALUELIST_INSERT] = 0,
++            [GAME_FN_ENTITYWORLD_UPDATE] = 0,  // not audited on this build (WOW-BG3 patch 0012)
+         },
+     },
+ 
+@@ -237,6 +238,7 @@ static const VersionOffsets g_offset_table[] = {
+             [GAME_FN_STD_STRING_CTOR] = 0x0650e718,
+             [GAME_FN_BINK_LOAD_VIDEO] = 0x0390b6cc,
+             [GAME_FN_VALUELIST_INSERT] = 0x01c44920,
++            [GAME_FN_ENTITYWORLD_UPDATE] = 0,  // not audited on this build (WOW-BG3 patch 0012)
+         },
+     },
+ 
+@@ -325,6 +327,7 @@ static const VersionOffsets g_offset_table[] = {
+             [GAME_FN_STD_STRING_CTOR] = 0x06536958,
+             [GAME_FN_BINK_LOAD_VIDEO] = 0x03916380,
+             [GAME_FN_VALUELIST_INSERT] = 0x01c42014,
++            [GAME_FN_ENTITYWORLD_UPDATE] = 0,  // not audited on this build (WOW-BG3 patch 0012)
+         },
+     },
+ 
+@@ -413,6 +416,8 @@ static const VersionOffsets g_offset_table[] = {
+             [GAME_FN_STD_STRING_CTOR] = 0x06536958,
+             [GAME_FN_BINK_LOAD_VIDEO] = 0x03916374,
+             [GAME_FN_VALUELIST_INSERT] = 0x01c41ffc,
++            // __ZN3ecs11EntityWorld6UpdateERKN2ls8GameTimeE (nm, local symbol), WOW-BG3 patch 0012
++            [GAME_FN_ENTITYWORLD_UPDATE] = 0x0638ec08,
+         },
+     },
+ };
+diff --git a/src/core/offset_table.h b/src/core/offset_table.h
+index c0a962d..bd1bb9e 100644
+--- a/src/core/offset_table.h
++++ b/src/core/offset_table.h
+@@ -43,6 +43,7 @@ typedef enum GameFunctionId {
+     GAME_FN_STD_STRING_CTOR,
+     GAME_FN_BINK_LOAD_VIDEO,
+     GAME_FN_VALUELIST_INSERT,
++    GAME_FN_ENTITYWORLD_UPDATE,   // ecs::EntityWorld::Update(ls::GameTime const&) (WOW-BG3 patch 0012)
+     GAME_FN_COUNT
+ } GameFunctionId;
+ 
+diff --git a/src/entity/entity_system.c b/src/entity/entity_system.c
+index 01b66e5..6ea7e9b 100644
+--- a/src/entity/entity_system.c
++++ b/src/entity/entity_system.c
+@@ -730,6 +730,21 @@ bool entity_discover_client_world(void) {
+     return false;
+ }
+ 
++// Which game an ECS world belongs to (WOW-BG3 patch 0012, for the ecs::EntityWorld::Update hook): 1 the server's
++// (esv::EocServer::m_ptr -> +0x288), 2 the client's (ecl::EocClient::m_ptr -> +0x1D0), 0 neither. Read fresh each
++// call from the per-version offset table's singletons (a new session can make new worlds); no table, no answer.
++int entity_world_side(void *world) {
++    const VersionOffsets *off = offset_table_get();
++    if (!world || !off || !g_MainBinaryBase) return 0;
++    void **sp = off->eocserver_ptr ? (void **)offset_table_resolve(off->eocserver_ptr) : NULL;
++    void *srv = sp ? *sp : NULL;
++    if (srv && is_valid_pointer(srv) && *(void **)((char *)srv + OFFSET_ENTITYWORLD_IN_EOCSERVER) == world) return 1;
++    void **cp = off->eocclient_ptr ? (void **)offset_table_resolve(off->eocclient_ptr) : NULL;
++    void *cli = cp ? *cp : NULL;
++    if (cli && is_valid_pointer(cli) && *(void **)((char *)cli + OFFSET_ENTITYWORLD_IN_EOCCLIENT) == world) return 2;
++    return 0;
++}
++
+ // Get the appropriate EntityWorld for a given context
+ void* entity_get_world_for_context(bool is_server) {
+     return is_server ? g_ServerEntityWorld : g_ClientEntityWorld;
+diff --git a/src/entity/entity_system.h b/src/entity/entity_system.h
+index dee5ef4..9249c11 100644
+--- a/src/entity/entity_system.h
++++ b/src/entity/entity_system.h
+@@ -239,6 +239,8 @@ bool entity_discover_client_world(void);
+  * Returns NULL if the requested world is not available.
+  */
+ void* entity_get_world_for_context(bool is_server);
++// 1 the server's ECS world, 2 the client's, 0 neither (WOW-BG3 patch 0012).
++int entity_world_side(void *world);
+ 
+ /**
+  * Get the main binary base address.
+diff --git a/src/injector/main.c b/src/injector/main.c
+index ef3beb0..0a63253 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -3920,22 +3920,22 @@ static void dispatch_event_to_lua(const char *eventName, int arity,
+  * value in x0 (`mov x0, x19` before ret), so the wrapper is uint64_t and
+  * forwards the original's x0 exactly as fake_InitGame does.
+  */
+-static uint64_t fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args) {
+-    uint64_t orig_ret = 0;
+-    event_call_count++;
+-
+-    // Native plugins start with the game's event loop (-[BG3Application sendEvent:], src/input/input_hooks.m),
+-    // as bg3le does; this is the fallback when the input hook is not installed.
+-    plugins_load();
+-
+-    // Poll for console commands and run tick systems
++// The extender's per-frame work: console, input, timers, Ext.Events.Tick, deferred entity events, net, the
++// deferred session init. WOW-BG3 patch 0012: run once per server frame from the ecs::EntityWorld::Update hook
++// (as Windows BG3SE and bg3le fire Tick from the server's world update); COsiris::Event runs it only while no
++// server frame has run for 100 ms (before the hook exists on a build, or while the server's world is not
++// updating), so it never runs twice for one frame. Before, it ran only per Osiris event: about once a second
++// in quiet play, and mods timed by Tick ran twenty times slow or stalled.
++static void *orig_EntityWorldUpdate = NULL;
++static _Atomic double g_last_server_frame_ms = 0;
++static void server_tick(void) {
+     lua_State *L = lua_runtime_server()->L;
+     if (L) {
+         lua_gate_lock();
+         L = lua_runtime_server()->L;
+         if (!L) {  // re-check: shutdown may have closed the state while we blocked
+             lua_gate_unlock();
+-            goto after_tick;
++            return;
+         }
+         console_poll(L);
+         input_poll(L);
+@@ -3988,7 +3988,33 @@ static uint64_t fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args
+         }
+         lua_gate_unlock();
+     }
+-after_tick:
++}
++
++// ecs::EntityWorld::Update(ls::GameTime const&): the server's world drives server_tick, the client's world the
++// native plugins' frame handlers (bg3le calls them once per client frame on the client's game thread).
++static void fake_EntityWorldUpdate(void *world, const void *game_time) {
++    ((void (*)(void *, const void *))orig_EntityWorldUpdate)(world, game_time);
++    int side = entity_world_side(world);
++    if (side == 1) {
++        g_last_server_frame_ms = timer_get_monotonic_ms();
++        server_tick();
++    } else if (side == 2) {
++        plugins_dispatch_frame();
++    }
++}
++
++static uint64_t fake_Event(void *thisPtr, uint32_t funcId, OsiArgumentDesc *args) {
++    uint64_t orig_ret = 0;
++    event_call_count++;
++
++    // Native plugins start with the game's event loop (-[BG3Application sendEvent:], src/input/input_hooks.m),
++    // as bg3le does; this is the fallback when the input hook is not installed.
++    plugins_load();
++
++    // The per-frame work, when no server frame drives it (patch 0012).
++    if (timer_get_monotonic_ms() - g_last_server_frame_ms > 100.0) {
++        server_tick();
++    }
+ 
+     // Capture COsiris pointer if we haven't already
+     if (!g_COsiris && thisPtr) {
+@@ -4450,6 +4476,22 @@ init_subsystems:
+                         LOG_ENTITY_WARN("Entity system initialization failed: %d", result);
+                     }
+ 
++                    // ecs::EntityWorld::Update: the per-frame tick (server world) and the plugins' client frames (patch 0012),
++                // from this build's offset table, which version_detect_set_binary_base just loaded.
++                    void *ewUpdate = offset_table_game_fn(GAME_FN_ENTITYWORLD_UPDATE);
++                    if (ewUpdate) {
++                        int result = DobbyHook(ewUpdate, (void *)fake_EntityWorldUpdate, &orig_EntityWorldUpdate);
++                        if (result == 0) {
++                            LOG_HOOKS_INFO("  ecs::EntityWorld::Update hooked (orig: %p): Tick per server frame, plugin frames per client frame", orig_EntityWorldUpdate);
++                            plugins_set_client_hooks(1);
++                            hook_count++;
++                        } else {
++                            LOG_HOOKS_ERROR(" Failed to hook ecs::EntityWorld::Update (error: %d); Tick stays on Osiris events", result);
++                        }
++                    } else {
++                        LOG_HOOKS_INFO("  ecs::EntityWorld::Update not in this build's offset table: Tick stays on Osiris events");
++                    }
++
+                     // Initialize stats manager
+                     stats_manager_init(binary_base);
+                     if (stats_manager_ready()) {
+diff --git a/tools/offset_manifest.json b/tools/offset_manifest.json
+index 48ae83a..ef19a7b 100644
+--- a/tools/offset_manifest.json
++++ b/tools/offset_manifest.json
+@@ -396,6 +396,14 @@
+     "4.1.1.7398727": "0x101c42014"
+    },
+    "symbol": "CRPGStats_Modifier_ValueList::Insert(ls::FixedString const&, int)"
++  },
++  {
++   "id": "GAME_FN_ENTITYWORLD_UPDATE",
++   "name": "ecs::EntityWorld::Update",
++   "addresses": {
++    "4.1.1.7631656": "0x10638ec08"
++   },
++   "symbol": "ecs::EntityWorld::Update(ls::GameTime const&)"
+   }
+  ],
+  "_data_singletons_note": "baseline = offset from binary base for 4.1.1.6995620 (cross-check only). Primary resolution is per-entry `method`; data_shift is never assumed for these (global_switches_ptr proved the shift non-uniform).",

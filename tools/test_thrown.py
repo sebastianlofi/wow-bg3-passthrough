@@ -173,7 +173,7 @@ class Landed(Member):
         self.assertEqual(list(self.L.globals().back.values()), ['sword'])
 
     def test_a_sword_the_hero_put_down_leaves_wow(self):
-        # the maintainer: items can be put on the ground; WoW loses them while they lie there (Inventory.lua park).
+        # The maintainer: items can be put on the ground; WoW loses them while they lie there (Inventory.lua park).
         self.L.execute('holderOf = function() return nil end; leftBy.sword = "hero"')
         self.go([('sword', 1, 30)], 1)
         self.assertEqual(len(self.L.globals().back), 0)

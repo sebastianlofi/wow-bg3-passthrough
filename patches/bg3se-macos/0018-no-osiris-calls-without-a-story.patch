@@ -1,0 +1,136 @@
+diff --git a/src/injector/main.c b/src/injector/main.c
+index 119bbd2..e705736 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -196,6 +196,16 @@ static void osi_dialog_request_stop(const char *dialog);
+ // Original function pointers (filled by Dobby)
+ static void *orig_InitGame = NULL;
+ static void *orig_Load = NULL;
++static void *orig_DeleteAllData = NULL;
++
++// WOW-BG3 patch 0018: whether Osiris holds a story, as upstream BG3SE's OsirisExtender keeps it
++// (StoryLoaded): true once COsiris::Load has read one (or InitGame runs it), false from
++// COsiris::DeleteAllData on. While false every Osi call is refused: a mod's tick that called a query
++// between a session's unload and the next story's load (a save loaded from inside a running game)
++// reached Osiris with no story, and Osiris ended the process (std::terminate under
++// COsiArgumentDesc::GetDataSrcPtr).
++static _Atomic bool s_story_loaded = false;
++static bool osiris_story_loaded(void) { return atomic_load(&s_story_loaded); }
+ static void *orig_Event = NULL;
+ 
+ // Hook call counters
+@@ -1769,6 +1779,9 @@ static int lua_osi_db_delete(lua_State *L) {
+         LOG_OSIRIS_WARN("Osi.DB_<?>:Delete() called but DBName is missing");
+         return 0;
+     }
++    if (!osiris_story_loaded()) {
++        return luaL_error(L, "Osi.%s:Delete: Osiris is not available (no story is loaded)", db_name);
++    }
+ 
+     void *def = osi_db_lookup(db_name);
+     if (!def) {
+@@ -1883,6 +1896,9 @@ static int lua_osi_db_get(lua_State *L) {
+         lua_newtable(L);
+         return 1;
+     }
++    if (!osiris_story_loaded()) {
++        return luaL_error(L, "Osi.%s:Get: Osiris is not available (no story is loaded)", db_name);
++    }
+ 
+     /* Real Osiris databases (registered by the name-index walk) have no dispatch
+      * id — read their Facts list directly (Windows-parity). */
+@@ -2054,6 +2070,10 @@ static int osi_dynamic_call(lua_State *L) {
+     if (!funcName) {
+         return luaL_error(L, "Osi function name not found in upvalue");
+     }
++    // As upstream BG3SE and bg3le: no Osiris without a story (patch 0018, osiris_story_loaded).
++    if (!osiris_story_loaded()) {
++        return luaL_error(L, "Osi.%s: Osiris is not available (no story is loaded)", funcName);
++    }
+ 
+     // Check for custom function first
+     CustomFunction *customFunc = custom_func_get_by_name(funcName);
+@@ -3322,6 +3342,21 @@ static bool deferred_session_init_tick(void) {
+     return true;
+ }
+ 
++/**
++ * Hooked COsiris::DeleteAllData - the story (and with deleteTypes its types) goes away
++ * Mangled name: _ZN7COsiris13DeleteAllDataEb
++ * Windows BG3SE hooks the same function for its StoryLoaded flag (OsirisExtender::OnDeleteAllData).
++ */
++static void fake_DeleteAllData(void *thisPtr, bool deleteTypes) {
++    if (atomic_exchange(&s_story_loaded, false)) {
++        LOG_HOOKS_INFO("Osiris: the story is unloaded (DeleteAllData, types %s); Osi calls are refused until the "
++                       "next story loads", deleteTypes ? "too" : "kept");
++    }
++    if (orig_DeleteAllData) {
++        ((void (*)(void *, bool))orig_DeleteAllData)(thisPtr, deleteTypes);
++    }
++}
++
+ /**
+  * Hooked COsiris::RegisterDIVFunctions - engine registers Call/Query dispatch
+  * Mangled name: _ZN7COsiris20RegisterDIVFunctionsEP19TOsirisInitFunction
+@@ -3381,6 +3416,9 @@ static uint64_t fake_InitGame(void *thisPtr) {
+         }
+     }
+ 
++    // InitGame runs the story Osiris holds (a new game: compiled and merged, no save's Load).
++    atomic_store(&s_story_loaded, true);
++
+     // Call original
+     if (orig_InitGame) {
+         orig_ret = ((uint64_t (*)(void*))orig_InitGame)(thisPtr);
+@@ -3453,6 +3491,10 @@ static int fake_Load(void *thisPtr, void *smartBuf) {
+     }
+ 
+     LOG_OSIRIS_DEBUG(">>> COsiris::Load returned: %d", result);
++    if (result) {
++        atomic_store(&s_story_loaded, true);
++        LOG_HOOKS_INFO("Osiris: a story is loaded; Osi calls are available");
++    }
+ 
+     // Notify Lua that a save was loaded.
+     // GameStateChanged (Running -> LoadSession) fires only after a
+@@ -3630,6 +3672,10 @@ static int osi_read_param_defs(uint32_t handle, OsiParamDef *defs, int maxDefs)
+  */
+ static int osiris_query_by_id(uint32_t funcId, OsiArgumentDesc *args) {
+     BREADCRUMB_ID(funcId);
++    if (!osiris_story_loaded()) {
++        LOG_OSIRIS_DEBUG("Query 0x%x refused: no story is loaded", funcId);
++        return 0;
++    }
+     // Prefer DivFunctions::Query (correct OsiArgumentDesc* signature, Issue #66)
+     if (g_divQuery) {
+         return g_divQuery(funcId, args);
+@@ -3672,6 +3718,10 @@ static int osiris_query(const char *funcName, OsiArgumentDesc *args) {
+  */
+ static int osiris_call_by_id(uint32_t funcId, OsiArgumentDesc *args) {
+     BREADCRUMB_ID(funcId);
++    if (!osiris_story_loaded()) {
++        LOG_OSIRIS_DEBUG("Call 0x%x refused: no story is loaded", funcId);
++        return 0;
++    }
+     // Prefer DivFunctions::Call (correct OsiArgumentDesc* signature, Issue #66)
+     if (g_divCall) {
+         return g_divCall(funcId, args);
+@@ -4405,6 +4455,18 @@ static void install_hooks(void) {
+         LOG_HOOKS_DEBUG("  COsiris::Load not found, skipping");
+     }
+ 
++    // Hook COsiris::DeleteAllData (patch 0018: no Osi calls without a story)
++    void *deleteAllAddr = dlsym(osiris, "_ZN7COsiris13DeleteAllDataEb");
++    if (deleteAllAddr && DobbyHook(deleteAllAddr, (void *)fake_DeleteAllData, &orig_DeleteAllData) == 0) {
++        LOG_HOOKS_INFO("  COsiris::DeleteAllData hooked successfully (orig: %p)", orig_DeleteAllData);
++        hook_count++;
++    } else {
++        // Without it the flag would never fall: keep Osi calls as they were rather than refuse them for good.
++        atomic_store(&s_story_loaded, true);
++        LOG_HOOKS_ERROR(" COsiris::DeleteAllData not hooked (%p): Osi calls are not refused while no story is "
++                        "loaded", deleteAllAddr);
++    }
++
+     // Hook COsiris::Event - this is the key hook for event interception!
+     if (eventAddr) {
+         int result = DobbyHook(eventAddr, (void *)fake_Event, &orig_Event);

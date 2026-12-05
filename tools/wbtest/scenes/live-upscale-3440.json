@@ -1,0 +1,112 @@
+{
+ "name": "live-upscale-3440",
+ "title": "Upscaling switched live at 3440x1440: Quality, Balanced, Performance, Off; then indoors with Shift held",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "display": "3440x1440",
+  "words": [
+   "wdexplog"
+  ],
+  "live": [
+   {
+    "options": {
+     "upscaler": "fsr2-quality"
+    },
+    "wait_s": 30
+   },
+   {
+    "options": {
+     "upscaler": "fsr2-balanced"
+    },
+    "wait_s": 30
+   },
+   {
+    "options": {
+     "upscaler": "fsr2-performance"
+    },
+    "wait_s": 30
+   },
+   {
+    "options": {
+     "upscaler": "off"
+    },
+    "wait_s": 30
+   },
+   {
+    "place": "elwynn 43.8 65.9",
+    "wait_s": 30
+   },
+   {
+    "hold": [
+     "shift"
+    ],
+    "s": 20
+   }
+  ]
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "effects"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "ground.no_framebuffer": {
+    "max": 0
+   },
+   "wdbloom.refused": {
+    "max": 0
+   },
+   "fxbg.retire_full": {
+    "max": 0
+   },
+   "compose.not_composited": {
+    "max": 0
+   },
+   "roles.scene_sizes": {
+    "min": 4
+   },
+   "wdexp.skipped": {
+    "max": 0
+   }
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "The inn at Goldshire with Shift held, after four scene sizes in one session (no BG3 restart)",
+ "timeout_s": 1200
+}

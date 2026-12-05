@@ -1,37 +1,33 @@
 #!/usr/bin/env python3
-"""fetch-sql.py: the server's database SQL, made on the player's PC at the first start (wowbg3-server.sh init).
+"""fetch-sql.py: the server's database SQL, made on the player's PC at the first start (wowbg3-server.sh init) from
+the pack the release carries (server/sqlpack). No network.
 
-The release ships no game data: vmangos' world database (WoW's creatures, items, quests and their texts) and the
-rest of vmangos' SQL are downloaded here from their public sources, pinned in sql.lock next to this file, and every
-file made is checked against its sha256 there.
+The pack is vmangos' database as the vmangos project publishes it (GPL-2.0; server/sqlpack/SOURCE.md): the world
+dump as its 7z, and the rest of vmangos' SQL (characters, logon, logs and every migration since that dump, merged)
+as one tar.xz. release/make-sqlpack.py makes the pack from the sources pinned in sql.lock; every file unpacked here
+is checked against its sha256 there, so a damaged pack never reaches the database.
 
-  fetch-sql.py fetch OUT_DIR --cache DIR [--progress FILE] [--error FILE]
+  fetch-sql.py fetch OUT_DIR [--pack DIR] [--progress FILE] [--error FILE]
         OUT_DIR/world.sql, characters.sql, logon.sql, logs.sql and migrations/*_db_updates.sql (OUT_DIR/.complete
-        when all are right). The downloads stay in DIR (checked again on every use), so a first start that stopped
-        after them needs no second download.
+        when all are right). DIR defaults to sqlpack/ next to this file.
   fetch-sql.py feed FILE [--label TEXT] [--progress FILE]
         FILE to stdout, how far it is in the progress file (the database import: `feed world.sql | mariadb`).
   fetch-sql.py version
         the database's version: a short hash of the SQL's pins (wowbg3-server.sh keeps it in var/sql.version).
 
 Progress: one line in --progress, replaced as it goes (wowbg3-coord.py puts it in run/coord.json Detail).
-Errors: one line in --error and on stderr, exit 3 when a download failed (no internet), 4 when a file is not the
-pinned one. Standard library only, Python 3.9 or later (Steam's runtime). The world dump is a 7z of one LZMA stream:
-read here with the lzma module, no 7z program needed.
+Errors: one line in --error and on stderr, exit 4 when the pack is missing or a file is not the pinned one.
+Standard library only, Python 3.9 or later (Steam's runtime). The world dump is a 7z of one LZMA stream: read here
+with the lzma module, no 7z program needed.
 """
-import argparse, fnmatch, hashlib, io, lzma, os, re, ssl, struct, sys, tarfile, time, urllib.error, urllib.request
+import argparse, hashlib, io, lzma, os, re, struct, sys, tarfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOCK = HERE / 'sql.lock'
+PACK = HERE / 'sqlpack'
 CHUNK = 1 << 20
-# Where else a container may keep the system's CA certificates (Steam's runtime has the host's under /run/host).
-CA_FILES = ('/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/cert.pem',
-            '/run/host/etc/ssl/certs/ca-certificates.crt', '/run/host/etc/pki/tls/certs/ca-bundle.crt')
-OFFLINE = ("WOW-BG3's first start downloads the WoW server's world database once (about 48 MB) and could not: %s. "
-           "Connect to the internet and start BG3 again.")
-CORE_FILES = ('characters', 'logon', 'logs')
-UPDATES = ('characters', 'logon', 'logs', 'world')
+REST = 'vmangos-sql.tar.xz'         # the pack's second file: every SQL file but world.sql, by its OUTPUTS path
 
 
 class Failed(Exception):
@@ -68,51 +64,6 @@ class Progress:
         with open(tmp, 'w') as f:
             f.write(text + '\n')
         os.replace(tmp, self.path)
-
-
-def mb(n):
-    return '%.1f MB' % (n / 1e6)
-
-
-# ---- downloads ----
-def _contexts():
-    yield ssl.create_default_context()
-    for ca in CA_FILES:
-        if os.path.isfile(ca):
-            yield ssl.create_default_context(cafile=ca)
-
-
-def download(url, dest, size, label, prog, opener=None):
-    """url to dest (via dest.part), how far in the progress line. A failed connection is Failed(3)."""
-    host = re.sub(r'^\w+://([^/]+).*', r'\1', url)
-    last = None
-    for ctx in ([None] if opener else _contexts()):
-        try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'wow-bg3-server'})
-            resp = opener(req) if opener else urllib.request.urlopen(req, timeout=60, context=ctx)
-            total = int(resp.headers.get('Content-Length') or 0) or size
-            got = 0
-            part = Path(str(dest) + '.part')
-            with resp, open(part, 'wb') as f:
-                while True:
-                    b = resp.read(CHUNK)
-                    if not b:
-                        break
-                    f.write(b)
-                    got += len(b)
-                    prog.say('%s: %s of %s' % (label, mb(got), mb(total)) if total else '%s: %s' % (label, mb(got)))
-            os.replace(part, dest)
-            return
-        except ssl.SSLCertVerificationError as e:   # this container's certificates: try the next file
-            last = e
-        except urllib.error.URLError as e:
-            if isinstance(getattr(e, 'reason', None), ssl.SSLCertVerificationError):
-                last = e
-                continue
-            raise Failed(3, OFFLINE % ('%s: %s' % (host, getattr(e, 'reason', e))))
-        except OSError as e:
-            raise Failed(3, OFFLINE % ('%s: %s' % (host, e)))
-    raise Failed(3, OFFLINE % ('%s: no certificate here could check its TLS certificate (%s)' % (host, last)))
 
 
 def sha256_file(path):
@@ -272,79 +223,46 @@ def unpack_7z(path, out, prog=None, label=''):
         return _unpack(f, _streams(r), out, prog, label)
 
 
-# ---- vmangos core's sql/ ----
-def core_sql(tar_path, out_dir, commit, prog):
-    """characters, logon, logs.sql and the merged migrations (sql/migrations/merge.sh: every *_NAME.sql, in
-    `sort` order of their paths, one after another) from GitHub's archive of the core."""
-    found, migrations = {}, {n: {} for n in UPDATES}
-    with tarfile.open(tar_path, 'r:gz') as t:
-        if commit and t.pax_headers.get('comment') not in (None, commit):
-            raise Failed(4, 'the vmangos core archive is of commit %s, not %s' % (t.pax_headers.get('comment'), commit))
-        for m in t:
-            if not m.isfile():
-                continue
-            rel = m.name.split('/', 1)[1] if '/' in m.name else m.name
-            if rel in ['sql/%s.sql' % n for n in CORE_FILES]:
-                found[rel[4:-4]] = t.extractfile(m).read()
-            elif rel.startswith('sql/migrations/'):
-                base = rel.rsplit('/', 1)[1]
-                for n in UPDATES:
-                    if fnmatch.fnmatch(base, '*_%s.sql' % n):
-                        migrations[n]['./' + rel[len('sql/migrations/'):]] = t.extractfile(m).read()
-            prog.say('Reading vmangos SQL: %s' % rel[:60])
-    missing = [n for n in CORE_FILES if n not in found]
-    if missing:
-        raise Failed(4, 'the vmangos core archive has no sql/%s.sql' % ', '.join(missing))
-    for n, body in found.items():
-        (out_dir / ('%s.sql' % n)).write_bytes(body)
-    (out_dir / 'migrations').mkdir(exist_ok=True)
-    for n, files in migrations.items():
-        with open(out_dir / 'migrations' / ('%s_db_updates.sql' % n), 'wb') as f:
-            for k in sorted(files, key=lambda s: s.encode()):
-                f.write(files[k])
-
-
 OUTPUTS = {'world': 'world.sql', 'characters': 'characters.sql', 'logon': 'logon.sql', 'logs': 'logs.sql',
            'world_updates': 'migrations/world_db_updates.sql', 'characters_updates': 'migrations/characters_db_updates.sql',
            'logon_updates': 'migrations/logon_db_updates.sql', 'logs_updates': 'migrations/logs_db_updates.sql'}
 
 
-def fetch(out_dir, cache, prog, p, opener=None):
-    out_dir, cache = Path(out_dir), Path(cache)
+def world_name(p):
+    return Path(p['WORLD_DB_URL']).name
+
+
+def fetch(out_dir, pack, prog, p):
+    out_dir, pack = Path(out_dir), Path(pack)
+    world7z, rest = pack / world_name(p), pack / REST
+    for f in (world7z, rest):
+        if not f.is_file():
+            raise Failed(4, "this WOW-BG3 folder has no %s (the server's world database; a broken download? "
+                            'Unpack the release again)' % f)
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache.mkdir(parents=True, exist_ok=True)
     if (out_dir / '.complete').exists():
         (out_dir / '.complete').unlink()
     t0 = time.time()
-    # 1. The world dump, kept as downloaded (its bytes are pinned).
-    world7z = cache / Path(p['WORLD_DB_URL']).name
-    if not world7z.is_file() or sha256_file(world7z) != p['WORLD_DB_SHA256']:
-        download(p['WORLD_DB_URL'], world7z, int(p.get('WORLD_DB_SIZE', 0)), 'Downloading the world database', prog, opener)
-        got = sha256_file(world7z)
-        if got != p['WORLD_DB_SHA256']:
-            os.replace(world7z, str(world7z) + '.bad')
-            raise Failed(4, 'the world database download is not the pinned file (sha256 %s, want %s)' % (got, p['WORLD_DB_SHA256']))
-    # 2. vmangos core's archive: GitHub makes it on request, so its files are checked, not its bytes.
-    core = cache / ('vmangos-core-%s.tar.gz' % p['CORE_SQL_COMMIT'][:12])
-    if not core.is_file():
-        download(p['CORE_SQL_URL'], core, int(p.get('CORE_SQL_SIZE', 0)), 'Downloading vmangos SQL', prog, opener)
     with open(out_dir / 'world.sql.tmp', 'wb') as f:
         unpack_7z(world7z, f.write, prog, 'Unpacking the world database')
     os.replace(out_dir / 'world.sql.tmp', out_dir / 'world.sql')
-    try:
-        core_sql(core, out_dir, p.get('CORE_SQL_COMMIT'), prog)
-    except (tarfile.TarError, EOFError, OSError) as e:
-        os.replace(core, str(core) + '.bad')        # next start downloads it again
-        raise Failed(4, 'the vmangos core archive could not be read (%s); it is downloaded again next start' % e)
+    want = {rel: key for key, rel in OUTPUTS.items() if key != 'world'}
+    (out_dir / 'migrations').mkdir(exist_ok=True)
+    with tarfile.open(rest, 'r:xz') as t:
+        for m in t:
+            if m.isfile() and m.name in want:       # only the names we expect, written where we say
+                prog.say('Unpacking %s' % m.name)
+                with open(out_dir / m.name, 'wb') as f:
+                    src = t.extractfile(m)
+                    for b in iter(lambda: src.read(CHUNK), b''):
+                        f.write(b)
     prog.say('Checking the SQL', force=True)
     bad = []
     for key, rel in OUTPUTS.items():
-        got = sha256_file(out_dir / rel)
+        got = sha256_file(out_dir / rel) if (out_dir / rel).is_file() else 'missing'
         if got != p['SQL_SHA256_' + key]:
             bad.append('%s (sha256 %s)' % (rel, got))
     if bad:
-        if any(not b.startswith('world.sql ') for b in bad):   # from the core's archive: fetched again next start
-            os.replace(core, str(core) + '.bad')
         raise Failed(4, 'not the pinned SQL: %s' % '; '.join(bad))
     (out_dir / '.complete').write_text(version(p) + '\n')
     print('SQL ready in %s (%.0f s): version %s' % (out_dir, time.time() - t0, version(p)))
@@ -365,7 +283,7 @@ def main(argv=None):
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument('cmd', choices=('fetch', 'feed', 'version'))
     a.add_argument('path', nargs='?')
-    a.add_argument('--cache')
+    a.add_argument('--pack', default=str(PACK))
     a.add_argument('--progress')
     a.add_argument('--error')
     a.add_argument('--label', default='Importing')
@@ -379,12 +297,12 @@ def main(argv=None):
     if args.cmd == 'feed':
         feed(args.path, args.label, prog)
         return 0
-    if not (args.path and args.cache):
-        a.error('fetch needs OUT_DIR and --cache')
+    if not args.path:
+        a.error('fetch needs OUT_DIR')
     try:
-        fetch(args.path, args.cache, prog, p)
+        fetch(args.path, args.pack, prog, p)
         return 0
-    except (Failed, ValueError, lzma.LZMAError) as e:
+    except (Failed, ValueError, lzma.LZMAError, tarfile.TarError, EOFError) as e:
         code = getattr(e, 'code', 4)
         text = str(e) if isinstance(e, Failed) else 'the world database could not be unpacked: %s' % e
         if args.error:

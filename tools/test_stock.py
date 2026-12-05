@@ -296,7 +296,7 @@ class Game(unittest.TestCase):
         text = (LUA / 'Inventory.lua').read_text()
         self.assertIn('"PROC_LongRest", 0, "after", function() M.Restock() end', text)
         self.assertNotIn('M.Restock', text[text.index('"LongRestFinished"'):].split('\n')[0])
-        self.assertIn('pcall(lookPurses)\n        pcall(settleRest)', text)
+        self.assertIn('pcall, lookPurses)\n        P("inventory settleRest", pcall, settleRest)', text)
 
     def test_a_stolen_ware_is_gone_too_and_a_conjuring_is_nobody_s_stock(self):
         self.L.execute('noteSold({Op = "add", Npc = "f1", Entry = 117, Count = 5})')

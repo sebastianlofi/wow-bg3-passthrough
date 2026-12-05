@@ -1,7 +1,5 @@
-use std::os::unix::fs::PermissionsExt;
 use std::{
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
     thread,
@@ -70,11 +68,9 @@ fn peer(root: &Path, session: &str, role: Role) -> Result<(), Error> {
 /// Runs fake WoW against a BG3 peer. `lua_peer` selects the Lua adapter instead of the Rust fake.
 fn harness(root: &Path, lua_peer: Option<(&str, &str)>) -> Result<(), Error> {
     fs::create_dir(root).map_err(|e| e.to_string())?;
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    wow_bg3_link::private::make_private(root).map_err(|e| e.to_string())?;
     let mut random = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random))
-        .map_err(|e| e.to_string())?;
+    wow_bg3_link::bridge::os_random(&mut random)?;
     let session = random
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -113,9 +109,7 @@ fn harness(root: &Path, lua_peer: Option<(&str, &str)>) -> Result<(), Error> {
 }
 fn random_session() -> Result<String, Error> {
     let mut random = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random))
-        .map_err(|e| e.to_string())?;
+    wow_bg3_link::bridge::os_random(&mut random)?;
     Ok(random.iter().map(|b| format!("{b:02x}")).collect())
 }
 /// One step of a live scenario. Actions are built when sent, with the current turn number.
@@ -149,7 +143,7 @@ fn live_wow(dir: &Path, run_id: &str, scenario: &str, actor_args: &[String]) -> 
     if !dir.exists() {
         fs::create_dir(dir).map_err(|e| e.to_string())?;
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    wow_bg3_link::private::make_private(dir).map_err(|e| e.to_string())?;
     let mailbox = Mailbox::new(dir, Role::Wow)?;
     let session = random_session()?;
     let mut link = Endpoint::new(&session, Role::Wow, 0, 15_000)?;

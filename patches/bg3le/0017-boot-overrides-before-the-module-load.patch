@@ -1,0 +1,103 @@
+WOW-BG3 bg3le patch 0017: the boot overrides read before BG3's module load too (on top of 0001-0016).
+
+BG3 loads its icon atlases (every mod's GUI/*.lsx) in the same batch of jobs as its stats: ecl::ModuleLoadSystem's
+update schedules DoLoadStats and DoLoadTextureAtlas together. Patch 0006 reads boot-path-overrides.txt as
+RPGStats::Load starts, which can come after the atlas was read. WOW-BG3's icon atlas now comes through BG3's own boot
+load (a placeholder in the mod's pak, the boot overrides pointing at the atlas made from the player's WoW files), so
+the file is also read as it is once the plugins are in, on the game's first SDL_PollEvent: the launcher has
+registered the mod's IO folder by then, and the coordinator writes the atlas lines as soon as the atlas exists, so a
+previous run's file holds them. The stats load's read follows as before.
+
+diff --git a/src/sdl_forward.cpp b/src/sdl_forward.cpp
+index 35576cf..d763ec8 100644
+--- a/src/sdl_forward.cpp
++++ b/src/sdl_forward.cpp
+@@ -152,12 +152,17 @@ extern "C" SDL_Window* SDL_CreateWindow(char const* title, int x, int y,
+     return window;
+ }
+ 
++extern "C" void bg3le_path_overrides_boot_early();  // src/vendor/path_override.cpp (WOW-BG3 patch 0017)
++
+ extern "C" int SDL_PollEvent(SDL_Event* event) {
+     using Fn = int (*)(SDL_Event*);
+     static const Fn next = real<Fn>("SDL_PollEvent");
+     if (next == nullptr) return 0;
+     // Native plugins start with the game's event loop, once the engine is up.
+     bg3le::plugins_load();
++    // WOW-BG3: then the boot overrides as the file is, before BG3's module load (src/vendor/path_override.cpp).
++    static std::once_flag boot_early;
++    std::call_once(boot_early, bg3le_path_overrides_boot_early);
+     if (g_warp_pending.exchange(false, std::memory_order_acq_rel)) {
+         using WarpFn = void (*)(SDL_Window*, int, int);
+         static const WarpFn warp = real<WarpFn>("SDL_WarpMouseInWindow");
+diff --git a/src/vendor/path_override.cpp b/src/vendor/path_override.cpp
+index 65e601b..3951ef9 100644
+--- a/src/vendor/path_override.cpp
++++ b/src/vendor/path_override.cpp
+@@ -173,6 +173,25 @@ namespace {
+ const std::time_t g_process_start = std::time(nullptr);
+ }
+ 
++namespace {
++// One "game path<TAB>absolute file" a line into the overrides: the stats load's read and the early one below.
++int add_boot_lines(std::string const& file) {
++    std::ifstream in(file);
++    std::string line;
++    int count = 0;
++    while (std::getline(in, line)) {
++        const std::size_t tab = line.find('\t');
++        if (tab == std::string::npos) continue;
++        std::string from = absolute(line.substr(0, tab).c_str());
++        std::unique_lock<std::shared_mutex> held(g_lock);
++        g_overrides[std::move(from)] = line.substr(tab + 1);
++        g_any.store(true, std::memory_order_relaxed);
++        count++;
++    }
++    return count;
++}
++}  // namespace
++
+ // WOW-BG3: overrides for the files RPGStats::Load reads, which Lua cannot give: the client's mods load after it.
+ // boot-path-overrides.txt (in the mod's IO folder, patch 0012), one "game path<TAB>absolute file" a line, the game path as
+ // Ext.IO.AddPathOverride takes it. Under WOW-BG3's launcher (WOWBG3_SHM) its coordinator writes the file at every
+@@ -213,21 +232,28 @@ extern "C" void bg3le_path_overrides_boot() {
+         }
+         if (said) bg3le::logf("io: waited %ld s for the WoW side's first start", (long)(std::time(nullptr) - asked));
+     }
+-    std::ifstream in(file);
+-    std::string line;
+-    int count = 0;
+-    while (std::getline(in, line)) {
+-        const std::size_t tab = line.find('\t');
+-        if (tab == std::string::npos) continue;
+-        std::string from = absolute(line.substr(0, tab).c_str());
+-        std::unique_lock<std::shared_mutex> held(g_lock);
+-        g_overrides[std::move(from)] = line.substr(tab + 1);
+-        g_any.store(true, std::memory_order_relaxed);
+-        count++;
+-    }
++    const int count = add_boot_lines(file);
+     bg3le::logf("io: %d path override(s) from %s", count, file.c_str());
+ }
+ 
++// WOW-BG3: the same file as it is, without waiting for this start's, read once the plugins are in (the launcher has
++// registered the mod's IO folder): before BG3's module load. BG3 loads its icon atlases (every mod's GUI/*.lsx) in the
++// same batch of jobs as its stats (ecl::ModuleLoadSystem schedules both), so the stats load's read can come after the
++// atlas was read; the coordinator writes the atlas lines as soon as the atlas exists, so the file a previous run left
++// holds them. The stats load's read follows as before. Only in a mod's own IO folder (patch 0012), where WOW-BG3's
++// launcher puts it.
++extern "C" void bg3le_path_overrides_boot_early() {
++    if (g_real == nullptr) return;
++    char const* dirs[1] = {nullptr};
++    if (bg3le_io_root_dirs(dirs, 1) != 1) {
++        bg3le::logf("io: no mod IO folder registered: boot overrides at the stats load only");
++        return;
++    }
++    const std::string file = std::string(dirs[0]) + "/boot-path-overrides.txt";
++    const int count = add_boot_lines(file);
++    bg3le::logf("io: %d path override(s) from %s, before the module load", count, file.c_str());
++}
++
+ // Upstream's GetPathOverride: the absolute override, or null.
+ extern "C" char const* bg3le_path_override_get(char const* path) {
+     static thread_local std::string out;

@@ -51,7 +51,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <functional>
+#if !defined(__APPLE__) && !defined(_WIN32)
 #include <link.h>
+#endif
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -60,11 +62,24 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+// macOS seams (the engine structures are the same; only the OS calls differ).
+#include <cxxabi.h>
+#include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif defined(_WIN32)
+// Windows seams: the POSIX calls come from plugins/win's stand-ins; what has no stand-in is marked where it is used.
+#include <sys/uio.h>
+#else
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <ucontext.h>
+#endif
 #include <thread>
 #include <time.h>
-#include <ucontext.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -72,6 +87,9 @@
 
 #include "bg3le_plugin.h"
 #include "wowbg3_standin_aim.h"
+#ifdef _WIN32
+#include "wowbg3_win_engine.h"
+#endif
 
 #define WOWBG3_VERSION "0.2.9"
 
@@ -86,6 +104,10 @@ struct Api {
     std::uintptr_t (*LoadBias)() = nullptr;
     void* (*Alloc)(std::size_t) = nullptr;
     void (*Free)(void*) = nullptr;
+    // macOS (bg3se-macos's plugin host): the Mac game keeps its symbols, so the client's level manager and
+    // any engine function, vtable or global are found by name instead of by an offset in the image.
+    void* (*ClientLevelManager)() = nullptr;
+    std::uintptr_t (*GameSymbol)(char const* mangled) = nullptr;
 };
 Api g_api;
 const bg3le_host* g_host = nullptr;
@@ -109,9 +131,28 @@ bool allocator_ready() {
 // A read that cannot fault, as bg3le's safe_read.
 bool safe_read(void const* addr, void* out, std::size_t n) {
     if (addr == nullptr || reinterpret_cast<std::uintptr_t>(addr) < 0x1000) return false;
+#ifdef __APPLE__
+    mach_vm_size_t got = 0;
+    return ::mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(std::uintptr_t)addr, (mach_vm_size_t)n,
+                                    (mach_vm_address_t)(std::uintptr_t)out, &got) == KERN_SUCCESS && got == n;
+#else
     iovec local{out, n};
     iovec remote{const_cast<void*>(addr), n};
     return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+#endif
+}
+
+// The calling thread's id as the OS names it (logs only).
+long thread_id() {
+#ifdef __APPLE__
+    std::uint64_t id = 0;
+    ::pthread_threadid_np(nullptr, &id);
+    return (long)id;
+#elif defined(_WIN32)
+    return (long)::GetCurrentThreadId();
+#else
+    return (long)::syscall(SYS_gettid);
+#endif
 }
 
 }  // namespace
@@ -136,12 +177,18 @@ bool has_vtable(void const* obj) {
 }
 
 void* client_level_manager() {
+    void* mgr = nullptr;
+#if defined(__APPLE__) || defined(_WIN32)  // where the extender hands out the level managers and symbols by name
+    if (g_api.ClientLevelManager == nullptr) return nullptr;
+    mgr = g_api.ClientLevelManager();
+    if (!has_vtable(mgr)) return nullptr;
+#else
     if (g_api.ClientLevelManagerOffset == nullptr || g_api.LoadBias == nullptr) return nullptr;
     const std::uintptr_t off = g_api.ClientLevelManagerOffset();
     if (off == 0) return nullptr;
-    void* mgr = nullptr;
     auto const* slot = (void const*)(g_api.LoadBias() + off);
     if (!safe_read(slot, &mgr, sizeof(mgr)) || !has_vtable(mgr)) return nullptr;
+#endif
     auto* m = static_cast<bg3se::LevelManager*>(mgr);
     bg3se::EoCLevel* level = nullptr;
     bg3se::LevelManager* owner = nullptr;
@@ -164,16 +211,109 @@ bg3se::EoCLevel* current_level(bool client) {
     return level;
 }
 
-// bg3se's declaration puts both cylinder sweeps at slots 14 and 18 (`xor eax, eax; ret`).
+#ifdef _WIN32
+// The engine places of the running bg3.exe (wowbg3_win_engine.h), found once by the code that uses them; each
+// group is all there or all 0 with the reason. RVAs: add win_image().
+std::uintptr_t win_image() { return reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr)); }
+wowbg3_win::Engine const& win_engine() {
+    static const wowbg3_win::Engine e = [] {
+        auto const* base = reinterpret_cast<const std::uint8_t*>(::GetModuleHandleW(nullptr));
+        auto const* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+        wowbg3_win::Image im;
+        im.base = base;
+        im.size = nt->OptionalHeader.SizeOfImage;
+        const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+            if (std::memcmp(sec[i].Name, ".text", 6) == 0) {
+                im.text = sec[i].VirtualAddress;
+                im.textSize = sec[i].Misc.VirtualSize;
+            }
+        }
+        return wowbg3_win::wowbg3_win_engine_resolve(im, reinterpret_cast<std::uintptr_t>(base));
+    }();
+    return e;
+}
+// One log line per group at start, with each RVA found (or why not), so a run shows what this build has.
+void win_engine_report() {
+    auto const& e = win_engine();
+    auto h = [](std::uintptr_t v) { return (unsigned long long)v; };
+    const std::uintptr_t lm = g_api.GameSymbol != nullptr ? g_api.GameSymbol("esv__LevelManager") : 0;
+    logf("windows engine: spatial grid %s; esv::spatial_grid::UpdateSystem vptr rva %#llx (+0x10 %#llx) OnLevelActivate %#llx; "
+         "ecl::spatial_grid::UpdateSystem vptr rva %#llx (+0x10 %#llx) OnLevelActivate %#llx; UpdateSubsystem::OnLevelActivate %#llx; "
+         "UnitTestHelper vptr %#llx GetAiGridMinMax %#llx; the server maker's level manager rva %#llx (%s the extender's esv::LevelManager)",
+         e.GridWhy != nullptr ? e.GridWhy : "found", h(e.GridVmt[0]), h(e.GridVmt2[0]), h(e.GridActivate[0]), h(e.GridVmt[1]),
+         h(e.GridVmt2[1]), h(e.GridActivate[1]), h(e.SubsystemActivate), h(e.ProviderVmt), h(e.AiGridMinMax),
+         h(e.ServerLevelManagerGlobal),
+         lm == 0 ? "no" : (lm - win_image() == e.ServerLevelManagerGlobal ? "is" : "is NOT"));
+    logf("windows engine: surfaces %s; esv::SurfaceManager vptr rva %#llx (+0x60 %#llx) RemoveCells %#llx; AiGrid::GetSurface body "
+         "%#llx with layer masks at %#llx",
+         e.SurfWhy != nullptr ? e.SurfWhy : "found", h(e.SurfMgrVmt), h(e.SurfMgrVmt2), h(e.RemoveCells), h(e.SurfaceAt),
+         h(e.SurfaceMasks));
+    logf("windows engine: shroud %s; ecl::ShroudManager vptr rva %#llx (+0x10 %#llx) GetRegionIDByWorldPos %#llx",
+         e.ShroudWhy != nullptr ? e.ShroudWhy : "found", h(e.ShroudVmt), h(e.ShroudVmt2), h(e.RegionLookup));
+    logf("windows engine: camera %s; rf::CameraController vptr rva %#llx (getters at slots %d %d %d %d %d, matrices at +%#llx), "
+         "%d subclass(es): %#llx %#llx %#llx %#llx",
+         e.CamWhy != nullptr ? e.CamWhy : "found", h(e.CamVmt), wowbg3_win::kCamFov, wowbg3_win::kCamAspect,
+         wowbg3_win::kCamTranslate, wowbg3_win::kCamRotate, wowbg3_win::kCamTransform, h(wowbg3_win::kCamViewAt),
+         e.CamSubCount, h(e.CamSubVmt[0]), h(e.CamSubVmt[1]), h(e.CamSubVmt[2]), h(e.CamSubVmt[3]));
+    logf("windows engine: Noesis %s; texture provider global rva %#llx, Uri::Str %#llx, BaseObject::ToString %#llx",
+         e.NsWhy != nullptr ? e.NsWhy : "found", h(e.NsProviderGlobal), h(e.NsUriStr), h(e.NsToString));
+    logf("windows engine: AI grid visuals %s; ecl::Level vptr rva %#llx, box tree root maker %#llx, "
+         "SurfaceCullNode::AddSubgridCullData %#llx",
+         e.VisWhy != nullptr ? e.VisWhy : "found", h(e.ClientLevelVmt), h(e.VisTreeInit), h(e.VisTreeInsert));
+}
+#endif
+
+// bg3se's declaration puts both cylinder sweeps at slots 14 and 18 (`xor eax, eax; ret`; Itanium), 13 and 17 on Windows.
 bool scene_checks_out(void const* scene) {
     std::uint64_t vmt = 0, slots[19] = {};
     if (!safe_read(scene, &vmt, sizeof(vmt)) || !safe_read((void const*)vmt, slots, sizeof(slots))) {
         return false;
     }
-    for (int slot : {14, 18}) {
+#ifdef __APPLE__
+    // The same two slots, told by the game's own names for them: the cylinder sweeps of phx::PhysXScene
+    // (the client's level) or phx::SimplePhysXScene (the server's), which lay their vtables out alike.
+    static std::uintptr_t known[2][2] = {};
+    static bool looked = false;
+    if (!looked && g_api.GameSymbol != nullptr) {
+        char const* const cls[2] = {"10PhysXScene", "16SimplePhysXScene"};
+        for (int c = 0; c < 2; ++c) {
+            const std::string pre = std::string("__ZNK3phx") + cls[c];
+            known[c][0] = g_api.GameSymbol(
+                (pre + "20SweepCylinderClosestERK8Vector3fS3_S3_RN2ls10PhysicsHitENS4_12EPhysicsTypeEjjNS4_15EPhysicsContextEjj").c_str());
+            known[c][1] = g_api.GameSymbol(
+                (pre + "16SweepCylinderAllERK8Vector3fS3_S3_RN2ls13PhysicsHitAllENS4_12EPhysicsTypeEjjNS4_15EPhysicsContextEjj").c_str());
+        }
+        looked = true;
+    }
+    for (auto const& k : known) {
+        if (k[0] != 0 && k[1] != 0 && slots[14] == k[0] && slots[18] == k[1]) return true;
+    }
+    return false;
+#endif
+#ifdef _WIN32
+    // MSVC's layout has one destructor slot: the cylinder sweeps are slots 13 and 17, and 14 and 18 are
+    // SweepSphereAll and SweepShapeAll (real functions). 43 other vtables hold `xor al, al; ret` at 14 and 18
+    // (ECS systems mostly), so that alone told nothing. The fingerprint reads the stubs at 13 and 17 and the first
+    // instructions of the three raycasts; in the build it was written against it is true for exactly phx::PhysXScene (client)
+    // and phx::SimplePhysXScene (server) (wowbg3_win_engine.h).
+    const bool ok = wowbg3_win::scene_vtable_ok(slots, [](std::uint64_t fn, unsigned char* out, int n) {
+        return fn != 0 && safe_read(reinterpret_cast<void const*>(fn), out, (std::size_t)n);
+    });
+    // Said once per vtable met (a level change brings new scenes, each side's own class).
+    static std::atomic<std::uint64_t> told[2] = {};
+    if (told[0].load() != vmt && told[1].load() != vmt) {
+        told[told[0].load() == 0 ? 0 : 1].store(vmt);
+        logf("physics scene %p: vtable rva %#llx is %sthe physics scene's (slots 7/8/9 raycasts, 13/17 cylinder stubs)", scene,
+             (unsigned long long)(vmt - reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr))), ok ? "" : "NOT ");
+    }
+    return ok;
+#endif
+    // The stub both slots hold: "return 0" (Linux's compiler writes it xor eax, eax; ret).
+    static const unsigned char kReturnZero[3] = {0x31, 0xc0, 0xc3};
+    for (int slot : {14, 18}) {  // Itanium: kCylinderClosestSlot, kCylinderAllSlot (declared further down)
         unsigned char code[3] = {};
-        if (!safe_read((void const*)slots[slot], code, sizeof(code)) || code[0] != 0x31 || code[1] != 0xc0
-            || code[2] != 0xc3) {
+        if (!safe_read((void const*)slots[slot], code, sizeof(code)) || std::memcmp(code, kReturnZero, 3) != 0) {
             return false;
         }
     }
@@ -258,7 +398,13 @@ std::string io_dir() {
         if (!dir.empty() && ::access((dir + "/launcher.conf").c_str(), R_OK) == 0) return dir + "/data/io/";
     }
     char const* home = std::getenv("HOME");
-    return std::string(home != nullptr ? home : "") + "/.local/share/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data/io/";
+    std::string dir = home != nullptr ? home : "";
+#ifdef __APPLE__
+    // Mac BG3's profile is in Documents; the mod's folder is in its Mods as on Linux.
+    return dir + "/Documents/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data/io/";
+#else
+    return dir + "/.local/share/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data/io/";
+#endif
 }
 
 bool read_file(std::string const& name, std::vector<unsigned char>& out, std::size_t cap) {
@@ -1057,23 +1203,73 @@ struct SurfCellSpan {
 using SurfAtTileFn = std::uint16_t (*)(void*, SurfTilePos const*, std::uint8_t, bool);
 using SurfCellRemoveFn = void (*)(void*, std::uint8_t, SurfCellSpan*);
 
-// The server's esv::SurfaceManager for this grid when this build's pieces check out, else nullptr.
-void* surface_manager(void const* grid, char const** why) {
+// The engine's two pieces and the manager's two vtable pointers for this build: Linux by offset, each checked against
+// its first bytes; macOS by the game's own symbols (esv::SurfaceManager::RemoveCells, eoc::AiGrid::GetSurface(AiTilePos
+// const&, ESurfaceLayer, bool) const, the manager's vtable). The Mac pieces were read against the Linux ones: RemoveCells
+// clears the same field first (+468), takes the span as {first, end}, reaches the level at +0x170 and its grid at +0x80;
+// the constructor stores vtable+0x10 at +0 and vtable+0x70 at +0x60 (v4.76).
+struct SurfPieces { std::uintptr_t Remove = 0, AtTile = 0, Vmt = 0, Vmt2 = 0; };
+#ifdef _WIN32
+// The Windows game's surface lookup takes the layer's mask (u64), not the layer: GetSurface(tile, layer, flag) is
+// body(grid, tile, masks[layer], flag), as RemoveCells and every other caller do it. Layers 0 (ground) and 1 (cloud)
+// are the ones the pool asks for; anything else answers "no surface".
+using WinSurfaceBody = std::uint16_t (*)(void*, SurfTilePos const*, std::uint64_t, bool);
+WinSurfaceBody g_win_surface_body = nullptr;
+std::uint64_t const* g_win_surface_masks = nullptr;
+std::uint16_t win_surface_at(void* grid, SurfTilePos const* tile, std::uint8_t layer, bool flag) {
+    if (g_win_surface_body == nullptr || g_win_surface_masks == nullptr || layer > 1) return 0xffff;
+    return g_win_surface_body(grid, tile, g_win_surface_masks[layer], flag);
+}
+#endif
+bool surf_pieces(SurfPieces& out) {
+#if defined(__APPLE__)
+    if (g_api.GameSymbol == nullptr) return false;
+    out.Remove = g_api.GameSymbol("__ZN3esv14SurfaceManager11RemoveCellsEN3eoc13ESurfaceLayerERKN2ls4SpanIKNS1_9AiTilePosEEE");
+    out.AtTile = g_api.GameSymbol("__ZNK3eoc6AiGrid10GetSurfaceERKNS_9AiTilePosENS_13ESurfaceLayerEb");
+    const std::uintptr_t vt = g_api.GameSymbol("__ZTVN3esv14SurfaceManagerE");
+    if (out.Remove == 0 || out.AtTile == 0 || vt == 0) return false;
+    out.Vmt = vt + 0x10;
+    out.Vmt2 = vt + 0x70;
+    return true;
+#elif defined(_WIN32)
+    // Windows (no symbols): esv::SurfaceManager's vptrs from its constructor (+0, +0x60), RemoveCells by its own
+    // instructions (clears +0x1d4, level at +0x170, span {first, end}), and the AI grid's surface lookup as RemoveCells
+    // calls it: the layer turned into a mask by the game's table first (inlined into every caller on Windows), so the
+    // pool calls it through win_surface_at below (wowbg3_win_engine.h).
+    auto const& e = win_engine();
+    if (e.SurfWhy != nullptr) return false;
+    const std::uintptr_t img = win_image();
+    g_win_surface_body = reinterpret_cast<WinSurfaceBody>(img + e.SurfaceAt);
+    g_win_surface_masks = reinterpret_cast<std::uint64_t const*>(img + e.SurfaceMasks);
+    out.Remove = img + e.RemoveCells;
+    out.AtTile = reinterpret_cast<std::uintptr_t>(&win_surface_at);
+    out.Vmt = img + e.SurfMgrVmt;
+    out.Vmt2 = img + e.SurfMgrVmt2;
+    return true;
+#else
     const std::uintptr_t bias = g_api.LoadBias != nullptr ? g_api.LoadBias() : 0;
     unsigned char c1[sizeof(kSurfCellRemoveCode)] = {}, c2[sizeof(kSurfAtTileCode)] = {};
     if (bias == 0 || !safe_read((void const*)(bias + kSurfCellRemove), c1, sizeof(c1))
         || std::memcmp(c1, kSurfCellRemoveCode, sizeof(c1)) != 0
         || !safe_read((void const*)(bias + kSurfAtTile), c2, sizeof(c2))
-        || std::memcmp(c2, kSurfAtTileCode, sizeof(c2)) != 0) {
-        *why = "BG3's surface cell removal is not where this build has it";
-        return nullptr;
-    }
+        || std::memcmp(c2, kSurfAtTileCode, sizeof(c2)) != 0)
+        return false;
+    out.Remove = bias + kSurfCellRemove;
+    out.AtTile = bias + kSurfAtTile;
+    out.Vmt = bias + kSurfMgrVmt;
+    out.Vmt2 = bias + kSurfMgrVmt2;
+    return true;
+#endif
+}
+
+// The server's esv::SurfaceManager for this grid when this build's pieces check out, else nullptr.
+void* surface_manager(void const* grid, SurfPieces const& sp, char const** why) {
     void* level = current_level(false);
     void *sm = nullptr, *back = nullptr, *lgrid = nullptr;
     std::uint64_t v1 = 0, v2 = 0;
     if (level == nullptr || !safe_read((char const*)level + kLevelSurfaceManager, &sm, sizeof(sm)) || sm == nullptr
-        || !safe_read(sm, &v1, sizeof(v1)) || v1 != bias + kSurfMgrVmt
-        || !safe_read((char const*)sm + 0x60, &v2, sizeof(v2)) || v2 != bias + kSurfMgrVmt2
+        || !safe_read(sm, &v1, sizeof(v1)) || v1 != sp.Vmt
+        || !safe_read((char const*)sm + 0x60, &v2, sizeof(v2)) || v2 != sp.Vmt2
         || !safe_read((char const*)sm + kSurfMgrLevel, &back, sizeof(back)) || back != level
         || !safe_read((char const*)level + kLevelAiGrid, &lgrid, sizeof(lgrid)) || lgrid != grid) {
         *why = "no server SurfaceManager for the pool's AI grid";
@@ -1087,11 +1283,15 @@ void* surface_manager(void const* grid, char const** why) {
 // pieces do not check out.
 bool pool_unsurface(PoolState& p, PoolSub& s, bool remove, int found[2], char const** why) {
     found[0] = found[1] = 0;
-    void* sm = surface_manager(p.Grid, why);
+    SurfPieces sp;
+    if (!surf_pieces(sp)) {
+        *why = "BG3's surface cell removal is not where this build has it";
+        return false;
+    }
+    void* sm = surface_manager(p.Grid, sp, why);
     if (sm == nullptr) return false;
-    const std::uintptr_t bias = g_api.LoadBias();
-    auto at = reinterpret_cast<SurfAtTileFn>(bias + kSurfAtTile);
-    auto removeCells = reinterpret_cast<SurfCellRemoveFn>(bias + kSurfCellRemove);
+    auto at = reinterpret_cast<SurfAtTileFn>(sp.AtTile);
+    auto removeCells = reinterpret_cast<SurfCellRemoveFn>(sp.Remove);
     auto const* td = s.Sg->TileGrid;
     if (td == nullptr || td->Tiles == nullptr || td->Width <= 0 || td->Height <= 0) {
         *why = "pool subgrid without tiles";
@@ -1327,8 +1527,18 @@ using RayAllProc = bool (*)(void const*, glm::vec3 const&, glm::vec3 const&, phx
                             bg3se::PhysicsGroupFlags, bg3se::PhysicsGroupFlags, int, int, int, ReadLock);
 using RayAnyProc = bool (*)(void const*, glm::vec3 const&, glm::vec3 const&, bg3se::PhysicsType,
                             bg3se::PhysicsGroupFlags, bg3se::PhysicsGroupFlags, int, int, int, ReadLock);
+#ifdef _WIN32
+// bg3se's PhysicsSceneBase under MSVC: one destructor slot, so each is one below Itanium's (wowbg3_win_engine.h).
+constexpr int kRayClosestSlot = wowbg3_win::kSceneRayClosest, kRayAllSlot = wowbg3_win::kSceneRayAll,
+              kRayAnySlot = wowbg3_win::kSceneRayAny;
+constexpr int kSphereClosestSlot = wowbg3_win::kSceneSphereClosest, kCapsuleClosestSlot = wowbg3_win::kSceneCapsuleClosest,
+              kSphereAllSlot = wowbg3_win::kSceneSphereAll, kCapsuleAllSlot = wowbg3_win::kSceneCapsuleAll;
+constexpr int kCylinderClosestSlot = wowbg3_win::kSceneCylinderClosest, kCylinderAllSlot = wowbg3_win::kSceneCylinderAll;
+#else
 constexpr int kRayClosestSlot = 8, kRayAllSlot = 9, kRayAnySlot = 10;  // Itanium: two destructor slots first
 constexpr int kSphereClosestSlot = 11, kCapsuleClosestSlot = 12, kSphereAllSlot = 15, kCapsuleAllSlot = 16;
+constexpr int kCylinderClosestSlot = 14, kCylinderAllSlot = 18;  // bg3le checks their code (scene_checks_out)
+#endif
 using SphereClosestProc = bool (*)(void const*, float, glm::vec3 const&, glm::vec3 const&, phx_hit&, bg3se::PhysicsType,
                                    bg3se::PhysicsGroupFlags, bg3se::PhysicsGroupFlags, int, int, int);
 using CapsuleClosestProc = bool (*)(void const*, float, float, glm::vec3 const&, glm::vec3 const&, phx_hit&,
@@ -2297,6 +2507,11 @@ unsigned char* count_thunks(std::uint64_t* slots, int from, int to, std::initial
                             std::uint64_t** counts) {
     static int pages = 0;
     if (pages >= 64 || to > 128) return nullptr;
+#ifndef __x86_64__
+    // The thunks below are x86-64 code (lock inc [rip+..]; jmp [rip+..]). Not written for arm64 yet: the
+    // slots keep the engine's functions and the per-slot counts stay empty.
+    return nullptr;
+#endif
     const std::size_t page = 4096;
     void* mem = mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) return nullptr;
@@ -2423,11 +2638,12 @@ bool scene_hook(int side, char const** why) {
     table[2 + kRayClosestSlot] = reinterpret_cast<std::uint64_t>(&hook_closest);
     table[2 + kRayAllSlot] = reinterpret_cast<std::uint64_t>(&hook_all);
     table[2 + kRayAnySlot] = reinterpret_cast<std::uint64_t>(&hook_any);
-    // Read-only call counting on the other slots (2..39; 14 and 18 stay, bg3le checks their code):
+    // Read-only call counting on the other slots (2..39; the cylinder sweeps stay, scene_checks_out reads their code):
     // which queries ground snapping, sweeps and falling use. Pages are never unmapped.
     s.SlotCounts = nullptr;
     if (unsigned char* page = count_thunks(table.get() + 2, 2, 40,
-                                           {kRayClosestSlot, kRayAllSlot, kRayAnySlot, 14, 18, kSphereClosestSlot,
+                                           {kRayClosestSlot, kRayAllSlot, kRayAnySlot, kCylinderClosestSlot,
+                                            kCylinderAllSlot, kSphereClosestSlot,
                                             kCapsuleClosestSlot, kSphereAllSlot, kCapsuleAllSlot},
                                            &s.SlotCounts)) {
         (void)page;
@@ -2775,9 +2991,18 @@ using CamVec3Proc = glm::vec3 const* (*)(void const*);
 using CamQuatProc = float const* (*)(void const*);
 using CamXformProc = bg3se::Transform const* (*)(void const*);
 using CamFloatProc = float (*)(void*);
+#if defined(_WIN32)
+// MSVC: one destructor slot, so each getter is one lower than Itanium's; the matrices are where bg3se's header puts
+// them (wowbg3_win_engine.h: the camera's evidence). cam_install refuses a controller whose vtable is not the one
+// class with these getters.
+constexpr int kCamFovSlot = wowbg3_win::kCamFov, kCamAspectSlot = wowbg3_win::kCamAspect;
+constexpr int kCamTranslateSlot = wowbg3_win::kCamTranslate, kCamRotateSlot = wowbg3_win::kCamRotate,
+              kCamTransformSlot = wowbg3_win::kCamTransform, kCamVmtCopy = 40;
+#else
 constexpr int kCamFovSlot = 4, kCamAspectSlot = 5;
 constexpr int kCamTranslateSlot = 10, kCamRotateSlot = 12, kCamTransformSlot = 14, kCamVmtCopy = 40;
 constexpr std::ptrdiff_t kCamShift = -16;
+#endif
 constexpr int kPoseRing = 8;
 
 struct CamPose {
@@ -2812,10 +3037,66 @@ struct KnownCamera {
 KnownCamera g_known_cams[16];
 std::atomic<int> g_known_cam_count{0};
 
+// The controller's rf::Camera matrices: view, inverse view, projection.
+#if defined(_WIN32)
+char* cam_matrix(void* controller, std::ptrdiff_t at) { return static_cast<char*>(controller) + at; }
+glm::mat4* cam_inv_view(void* controller) {
+    return reinterpret_cast<glm::mat4*>(cam_matrix(controller, wowbg3_win::kCamInvViewAt));
+}
+char* cam_view_bytes(void* controller) { return cam_matrix(controller, wowbg3_win::kCamViewAt); }
+char* cam_projection_bytes(void* controller) { return cam_matrix(controller, wowbg3_win::kCamProjectionAt); }
+#else
 glm::mat4* cam_inv_view(void* controller) {
     auto* c = static_cast<bg3se::rf::CameraController*>(controller);
     return reinterpret_cast<glm::mat4*>(reinterpret_cast<char*>(&c->Camera.InvViewMatrix) + kCamShift);
 }
+char* cam_view_bytes(void* controller) {
+    auto* c = static_cast<bg3se::rf::CameraController*>(controller);
+    return reinterpret_cast<char*>(&c->Camera.ViewMatrix) + kCamShift;
+}
+char* cam_projection_bytes(void* controller) {
+    auto* c = static_cast<bg3se::rf::CameraController*>(controller);
+    return reinterpret_cast<char*>(&c->Camera.ProjectionMatrix) + kCamShift;
+}
+#endif
+
+#if defined(_WIN32)
+// The controller must be rf::CameraController or one of its subclasses (wowbg3_win_engine.h: the classes whose
+// constructors call its constructor; they keep its slot numbers and its matrices at +0x90). The getters' answers are
+// then checked by cam_install as on Linux. Null when it is one; else why not, logging the object's vtable and the
+// first bytes of the five slots it would be hooked in.
+char const* cam_vtable_refused(std::uint64_t const* slots, void const* vmt) {
+    auto const& e = win_engine();
+    if (e.CamVmt == 0) return e.CamWhy != nullptr ? e.CamWhy : "rf::CameraController is not found";
+    const std::uintptr_t img = win_image(), at = (std::uintptr_t)vmt - img;
+    if (at == e.CamVmt) return nullptr;
+    for (int k = 0; k < e.CamSubCount; k++) {
+        if (at != e.CamSubVmt[k]) continue;
+        static std::atomic<std::uintptr_t> told{0};
+        if (told.exchange(at) != at)
+            logf("camera controller vtable rva %#llx: a subclass of rf::CameraController (vtable rva %#llx)",
+                 (unsigned long long)at, (unsigned long long)e.CamVmt);
+        return nullptr;
+    }
+    std::string list;
+    for (int k = 0; k < e.CamSubCount; k++) {
+        char b[24];
+        std::snprintf(b, sizeof b, " %#llx", (unsigned long long)e.CamSubVmt[k]);
+        list += b;
+    }
+    logf("camera controller vtable rva %#llx is neither rf::CameraController's (%#llx) nor a known subclass's (%s )",
+         (unsigned long long)at, (unsigned long long)e.CamVmt, list.c_str());
+    for (int s : {kCamFovSlot, kCamAspectSlot, kCamTranslateSlot, kCamRotateSlot, kCamTransformSlot}) {
+        unsigned char code[16] = {};
+        const bool ok = safe_read(reinterpret_cast<void const*>(slots[s]), code, sizeof(code));
+        char hex[3 * sizeof(code) + 1] = {};
+        for (std::size_t i = 0; ok && i < sizeof(code); i++) std::snprintf(hex + 3 * i, 4, "%02x ", code[i]);
+        logf("camera controller vtable rva %#llx slot %d: rva %#llx %s", (unsigned long long)at, s,
+             (unsigned long long)(slots[s] - img), ok ? hex : "(unreadable)");
+    }
+    return "the camera controller is not an rf::CameraController this build knows (slots 3, 4, 9, 11, 13)";
+}
+#endif
 
 KnownCamera const& known_cam(void const* self) {
     const int n = g_known_cam_count.load(std::memory_order_acquire);
@@ -2859,7 +3140,7 @@ void cam_call_trace(char which, void const* self, glm::vec3 const* eye, float co
     const float zero[4] = {};
     const float* q = quat != nullptr ? quat : zero;
     std::fprintf(tf, "%.6f,%ld,%c,%d,%llu,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.6f\n", mono_seconds(),
-                 (long)::syscall(SYS_gettid), which, self == g_cam.Controller ? 1 : 0, (unsigned long long)cam_trace_frame(), e.x, e.y, e.z,
+                 thread_id(), which, self == g_cam.Controller ? 1 : 0, (unsigned long long)cam_trace_frame(), e.x, e.y, e.z,
                  q[0], q[1], q[2], q[3], own.x, own.y, own.z, ownq[0], ownq[1], ownq[2], ownq[3]);
 }
 
@@ -2958,6 +3239,12 @@ bool cam_install(void* controller, char const** why) {
         *why = "unreadable camera controller vtable";
         return false;
     }
+#if defined(_WIN32)
+    if (char const* bad = cam_vtable_refused(table.get() + 2, vmt)) {
+        *why = bad;
+        return false;
+    }
+#endif
     glm::mat4 inv{};
     if (!safe_read(cam_inv_view(controller), &inv, sizeof(inv))) {
         *why = "unreadable camera matrices";
@@ -2976,7 +3263,7 @@ bool cam_install(void* controller, char const** why) {
     if (glm::length(t - eye) > 0.05f || glm::length(x.Translate - t) > 1e-3f) {
         logf("camera getters disagree: translate %.2f %.2f %.2f eye %.2f %.2f %.2f", t.x, t.y, t.z, eye.x, eye.y,
              eye.z);
-        *why = "camera translate getter does not match the controller's eye (slots 10, 14)";
+        *why = "camera translate getter does not match the controller's eye (translate, transform slots)";
         return false;
     }
     int order = -1;
@@ -2987,12 +3274,12 @@ bool cam_install(void* controller, char const** why) {
     }
     if (order < 0 || quat_err(reinterpret_cast<float const*>(&x.RotationQuat), q) > 1e-3f) {
         logf("camera rotate getter %.3f %.3f %.3f %.3f matches no convention", q[0], q[1], q[2], q[3]);
-        *why = "camera rotate getter does not match the controller's view (slots 12, 14)";
+        *why = "camera rotate getter does not match the controller's view (rotate, transform slots)";
         return false;
     }
     const float ownFov = fov(controller);
     if (!std::isfinite(ownFov) || ownFov <= 0.0f || ownFov >= 180.0f) {
-        *why = "camera GetFov (slot 4) does not return a field of view";
+        *why = "camera GetFov does not return a field of view";
         return false;
     }
     bool known = false;
@@ -3061,8 +3348,7 @@ void cam_pose(float const* view) {
 
 bool cam_view(float* view16) {
     if (g_cam.Controller == nullptr) return false;
-    auto* c = static_cast<bg3se::rf::CameraController*>(g_cam.Controller);
-    return safe_read(reinterpret_cast<char*>(&c->Camera.ViewMatrix) + kCamShift, view16, 64);
+    return safe_read(cam_view_bytes(g_cam.Controller), view16, 64);
 }
 
 // ---- following benilla's camera (the visible game owns the camera) ----
@@ -3186,7 +3472,7 @@ Lead g_lead;
 //
 // On a hillside BG3's orbit camera can sit inside WoW's ground or a building, and WoW's own
 // clearance (benilla) then moved WoW's eye alone, so BG3's overlays no longer lined up. Here BG3's
-// eye itself moves out, before BG3 uses it: the camera getters (slots 10 and 14) serve BG3's own
+// eye itself moves out, before BG3 uses it: the camera getters (translate and transform: Itanium slots 10 and 14) serve BG3's own
 // pose with the eye slid toward Tav's chest along the line from her chest to the eye, to just before
 // the first WoW terrain or WMO face on it (what WoW's camera collides with; M2 trees and fences do
 // not count, nor the synthetic walls), then on until it is 0.75 yd above WoW's ground under it (at
@@ -3284,6 +3570,7 @@ struct CamClear {
         bool Tested = false;      // WoW's ground was there to test it against
         bool Easing = false;      // held in by the ease out: computed again next frame
         bool Rigid = false;       // the rigid orbit's pose: one per state of BG3's own camera (see clear_pose)
+        bool FromTav = false;     // rigid, built round Tav's place (the wish's look point was on no square): Gen counts
         float RotKey[4]{};        // that controller's own rotation it was computed for (rigid)
         std::uint64_t Frame = 0;  // g_clear.Frame when computed
         CamPose Pose;
@@ -3300,6 +3587,9 @@ struct CamClear {
     // further than the one line did, eyes held in by the ease out.
     std::atomic<std::uint64_t> Indoor{0}, Capped{0}, Eased{0};
     std::atomic<std::uint64_t> Looked{0};  // lines started where BG3's camera looks, not at Tav's chest
+    // Rigid poses built round Tav's place, and those of them built while BG3's own camera looked elsewhere
+    // (kWishOffM off its line of sight: tav.bin behind a jump, or BG3's camera off her).
+    std::atomic<std::uint64_t> RigidAtTav{0}, RigidAtTavOff{0};
     // Look points refused (buried, or not near her: the line started at her chest instead), and eyes
     // walked in because they were under WoW's terrain.
     std::atomic<std::uint64_t> LookRefused{0}, Buried{0};
@@ -3394,6 +3684,12 @@ bool src_install(void* controller, char const** why) {
         *why = "unreadable camera controller vtable or matrices";
         return false;
     }
+#if defined(_WIN32)
+    if (char const* bad = cam_vtable_refused(table.get() + 2, vmt)) {
+        *why = bad;
+        return false;
+    }
+#endif
     const auto translate = reinterpret_cast<CamVec3Proc>(table[2 + kCamTranslateSlot]);
     const auto rotate = reinterpret_cast<CamQuatProc>(table[2 + kCamRotateSlot]);
     const auto transform = reinterpret_cast<CamXformProc>(table[2 + kCamTransformSlot]);
@@ -3737,15 +4033,18 @@ void read_wish(double now) {
 // Sets `eye` and `rot` (BG3's camera-to-world: s, u, f) from the wish. False: BG3's own camera stays (no word from
 // the client, tactical view, off WoW's ground: camp, a load).
 bool rigid_pose(glm::vec3 const& eye0, glm::mat3 const& rot0, glm::vec3 const& tav, double now, glm::vec3& eye, glm::mat3& rot,
-                bool& settling) {
+                bool& settling, bool& fromTav) {
     settling = false;
+    fromTav = false;
     read_wish(now);
     ArenaRays const* r = g_scene[1].Rays.load(std::memory_order_acquire);
     glm::vec3 look(g_wish.Look.x, g_wish.Height + kRigidLiftM, g_wish.Look.z);
     // Just after a load BG3's camera still looks at where the hero stood in BG3's own level, thousands of metres off,
     // until the first step: the picture was BG3's own world. Not at camp, where tav.bin keeps the spot left behind.
+    // A pose built round Tav's place is of that place's record: the caller ties it to Tav's generation (fromTav).
     if (r != nullptr && !r->Tris.empty() && !inside_square(*r, look) && !g_tav_away.load(std::memory_order_relaxed)) {
         look = tav + glm::vec3(0.0f, kRigidLiftM, 0.0f);
+        fromTav = true;
     }
     const glm::vec2 across(g_wish.Direction.x, g_wish.Direction.z);
     if (!g_wish.Have || now - g_wish.At > kWishStaleS || g_wish.Tactical || !(g_wish.Distance > 0.5f) || glm::length(across) < 1e-3f
@@ -3789,6 +4088,23 @@ bool rigid_pose(glm::vec3 const& eye0, glm::mat3 const& rot0, glm::vec3 const& t
         const glm::vec3 to = g_wish.Look - eye0;
         if (glm::length(to - fw * glm::dot(to, fw)) > kWishOffM) settling = true;
     }
+    if (fromTav) {
+        // Tav's place stands in for the look point. Where BG3's own camera looks somewhere else, one of the two is
+        // behind: said with both places, so a camera left at the place before a jump names its cause.
+        const std::uint64_t n = g_clear.RigidAtTav.fetch_add(1, std::memory_order_relaxed) + 1;
+        const glm::vec3 fw = glm::normalize(rot0[2]);
+        const glm::vec3 to = look - eye0;
+        const float off = glm::length(to - fw * glm::dot(to, fw));
+        if (off > kWishOffM) {
+            const std::uint64_t k = g_clear.RigidAtTavOff.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (k <= 12 || k % 600 == 0) {
+                logf("camera: rigid pose built round Tav's place %.1f %.1f %.1f (tav.bin), %.1f m off BG3's own line of sight (its eye "
+                     "%.1f %.1f %.1f; the wish's look point %.1f %.1f is on no square): built again when tav.bin moves (%llu such, %llu round Tav's place)",
+                     tav.x, tav.y, tav.z, off, eye0.x, eye0.y, eye0.z, g_wish.Look.x, g_wish.Look.z, (unsigned long long)k,
+                     (unsigned long long)n);
+            }
+        }
+    }
     if (++g_wish.Served % 600 == 1) {
         logf("camera: rigid, distance %.2f pitch %.1f (BG3's forward y %.2f) look %.1f %.1f height %.2f (tav %.2f); BG3's own eye %.1f over the height, ours %.1f",
              g_wish.Distance, g_wish.Pitch, rot0[2].y, g_wish.Look.x, g_wish.Look.z, g_wish.Height, tav.y, eye0.y - look.y, eye.y - look.y);
@@ -3821,13 +4137,18 @@ CamPose const* clear_pose(void const* self, bool* tested) {
     // and BG3 lit and shadowed its characters for another camera than it drew them with, so their shading changed
     // whenever the camera started or stopped. Keyed on BG3's own eye and rotation, every asker of one state gets one
     // pose, whenever it asks.
+    // One built round Tav's place (rigid_pose: the wish's look point on no square) is of that place's record as well,
+    // like every pose of the clearance: BG3's camera can stand still while tav.bin moves on. After a jump tav.bin was
+    // the place left for seconds, the pose built from it went into the ring under BG3's new, standing camera and was
+    // served for good: BG3's eye and WoW's 512 m from the hero, no figure or surface of BG3's in the picture
+    // (Mac 0.2.0.4; "eye clearance moved 328 of 328 eyes (last 512.42 m" for the rest of the run).
     float rotKey[4];
     std::memcpy(rotKey, &x->RotationQuat, sizeof(rotKey));
     auto cached = [&](int i) {
         if (i < 0 || ring[i].Controller != self) return false;
         if (ring[i].Rigid) {
             return ring[i].Key == eye0 && std::memcmp(ring[i].RotKey, rotKey, sizeof(rotKey)) == 0
-                && (!ring[i].Easing || ring[i].Frame == frame);
+                && (!ring[i].FromTav || ring[i].Gen == gen) && (!ring[i].Easing || ring[i].Frame == frame);
         }
         return ring[i].Gen == gen && ring[i].Key == eye0 && (!ring[i].Easing || ring[i].Frame == frame);
     };
@@ -3883,8 +4204,8 @@ CamPose const* clear_pose(void const* self, bool* tested) {
     glm::vec3 eye = chest + (eye0 - chest) * served;
     // Only the game camera: a cast's action camera (slot 1) is BG3's picture.
     glm::mat3 rigidRot = rot;
-    bool settling = false;
-    const bool rigid = slot == 0 && g_indoor == IndoorMode::Free && rigid_pose(eye0, rot, tav, now, eye, rigidRot, settling);
+    bool settling = false, fromTav = false;
+    const bool rigid = slot == 0 && g_indoor == IndoorMode::Free && rigid_pose(eye0, rot, tav, now, eye, rigidRot, settling, fromTav);
     if (rigid) easing = settling;
     if (rigid && slot == 0) {
         // A turn that steps forward, back, forward in three frames: seen in a player's session (the rendered camera
@@ -3932,6 +4253,7 @@ CamPose const* clear_pose(void const* self, bool* tested) {
     e.Tested = wasTested;
     e.Easing = easing;
     e.Rigid = rigid;
+    e.FromTav = rigid && fromTav;
     std::memcpy(e.RotKey, rotKey, sizeof(rotKey));
     e.Frame = frame;
     if (tested != nullptr) *tested = wasTested;
@@ -3953,7 +4275,7 @@ CamPose const* clear_pose(void const* self, bool* tested) {
             const glm::vec3 rf = glm::normalize(rigidRot[2]);
             std::fprintf(tf, "%llu,%d,%.6f,%d,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f,%u,%ld\n",
                          (unsigned long long)frame, slot, now, rigid ? 1 : 0, eye0.x, eye0.y, eye0.z, fwd.x, fwd.y, fwd.z,
-                         eye.x, eye.y, eye.z, rf.x, rf.y, rf.z, g_wish.Seq, (long)::syscall(SYS_gettid));
+                         eye.x, eye.y, eye.z, rf.x, rf.y, rf.z, g_wish.Seq, thread_id());
             std::fflush(tf);
         }
     }
@@ -4045,8 +4367,7 @@ void lead_frame() {
     std::memcpy(rec + 56, &now, 8);
     std::memcpy(rec + 64, &seq, 4);
     glm::mat4 proj{};
-    auto* cc = static_cast<bg3se::rf::CameraController*>(ctl);
-    if (safe_read(reinterpret_cast<char*>(&cc->Camera.ProjectionMatrix) + kCamShift, &proj, sizeof(proj))) {
+    if (safe_read(cam_projection_bytes(ctl), &proj, sizeof(proj))) {
         const float p[6] = {proj[0][0], proj[1][1], proj[2][2], proj[3][2], proj[2][3], proj[3][3]};
         std::memcpy(rec + 72, p, sizeof(p));
     }
@@ -4072,7 +4393,7 @@ void lead_frame() {
         }
         if (on && tf != nullptr) {
             std::fprintf(tf, "%llu,%.6f,%ld,%.5f,%.5f,%.5f,%.6f,%.6f,%.6f\n", (unsigned long long)g_clear.Frame.load(), now,
-                         (long)::syscall(SYS_gettid), x->Translate.x, x->Translate.y, x->Translate.z, m[2].x, m[2].y, m[2].z);
+                         thread_id(), x->Translate.x, x->Translate.y, x->Translate.z, m[2].x, m[2].y, m[2].z);
             std::fflush(tf);
         }
     }
@@ -4161,6 +4482,10 @@ bool count_install(void* object, int slots, char const** why) {
         *why = "unreadable vtable";
         return false;
     }
+#ifndef __x86_64__
+    *why = "the counting thunks are x86-64 code; not written for arm64 yet";
+    return false;
+#endif
     const std::size_t page = 4096;
     void* mem = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mem == MAP_FAILED) {
@@ -4431,6 +4756,61 @@ constexpr unsigned char kRegionCheckCode[] = {0x40, 0x84, 0xf6, 0x0f, 0x84};  //
 constexpr std::uintptr_t kRegionOwnerVmt = 0x79e9830;
 constexpr std::uintptr_t kPlayerObjects = 0x7d5c0b8;  // per-player objects by player id (+0x2be0 region)
 
+// The client's players: ls::PlayerManager (the global above holds its address), a map from player id (i16) to the
+// player's ecl::EoCRenderView, which holds its region (+0x2be0) and its EoCSight pass (+0x2bc8, an
+// ecl::PostProcessStep_Sight). The map is {.., +0x34 bucket count, +0x38 buckets}, a node {next, +8 id, +0x18 view}.
+// macOS (arm64, by symbol): the same map behind ls::PlayerManager::s_Ptr, read the same way by every
+// ecl::ShroudManager function that takes a player id (InitRenderViewShroudPropertiesInternal, IsInSameRegion,
+// ApplySubgridJob); the render view's tail lies 0x80 further on there: the region at +0x2c60 (IsInSameRegion(view,
+// pos): ldr w8, [x20, #11360]) and the sight pass at +0x2c48 (ApplySubgridJob: ldr x22, [x22, #11336], then
+// PostProcessStep_Sight::SetHeightTexture on it). The pass's own record map is laid out as on Linux (+0xe8, records
+// 0xa8 bytes, the subgrid's Translate at +0x98: InitSubgridRenderViewShroudProperties, SetHeightTexture).
+struct PlayerViews {
+    std::uintptr_t Global = 0;   // the address of the variable holding the PlayerManager
+    std::uintptr_t PassVmt = 0;  // an EoCSight pass's vtable pointer
+    std::size_t Region = 0, Pass = 0;
+};
+bool player_views(PlayerViews& v) {
+#if defined(__APPLE__)
+    static const PlayerViews mac = [] {
+        PlayerViews m;
+        if (g_api.GameSymbol == nullptr) return m;
+        const std::uintptr_t global = g_api.GameSymbol("__ZN2ls13PlayerManager5s_PtrE");
+        const std::uintptr_t vt = g_api.GameSymbol("__ZTVN3ecl21PostProcessStep_SightE");
+        const std::uintptr_t region = g_api.GameSymbol("__ZNK3ecl13ShroudManager14IsInSameRegionERKNS_13EoCRenderViewERK8Vector3f");
+        const std::uintptr_t apply = g_api.GameSymbol("__ZN3ecl13ShroudManager15ApplySubgridJobERNS_13PlayerManagerERNS0_18SubgridTextureJobsE");
+        std::uint32_t w1 = 0, w2 = 0;
+        if (global == 0 || vt == 0 || region == 0 || apply == 0 || !safe_read((void const*)(region + 0xc0), &w1, 4)
+            || !safe_read((void const*)(apply + 0x170), &w2, 4) || w1 != 0xb96c6288u || w2 != 0xf95626d6u) {
+            logf("players' render views: not where this build has them (symbols %d%d%d%d, words %#x %#x): no player region, "
+                 "no sight records follow", global != 0, vt != 0, region != 0, apply != 0, w1, w2);
+            return m;
+        }
+        m.Global = global;
+        m.PassVmt = vt + 0x10;
+        m.Region = 0x2c60;
+        m.Pass = 0x2c48;
+        logf("players' render views: ls::PlayerManager::s_Ptr %#llx, region +%#zx, EoCSight pass +%#zx (vtable %#llx)",
+             (unsigned long long)global, m.Region, m.Pass, (unsigned long long)m.PassVmt);
+        return m;
+    }();
+    v = mac;
+    return v.Global != 0;
+#elif defined(_WIN32)
+    // Not found in bg3.exe yet (no symbols): the players' map and the render view's offsets are unknown there.
+    (void)v;
+    return false;
+#else
+    if (g_api.LoadBias == nullptr) return false;
+    const std::uintptr_t bias = g_api.LoadBias();
+    v.Global = bias + kPlayerObjects;
+    v.PassVmt = bias + 0x79eda08;
+    v.Region = 0x2be0;
+    v.Pass = 0x2bc8;
+    return true;
+#endif
+}
+
 struct RegionMap {
     void* Level = nullptr;
     void* Owner = nullptr;
@@ -4458,16 +4838,69 @@ bool region_map(RegionMap& m, char const** why) {
     auto* level = current_level(true);
     if (level == nullptr) return (*why = "no client level"), false;
     const std::uintptr_t bias = g_api.LoadBias();
+    void* owner = nullptr;
+    std::uintptr_t vmt = 0;
+#if defined(__APPLE__)
+    // The Mac game names what the Linux build finds by offset. The lookup is ecl::ShroudManager::GetRegionIDByWorldPos,
+    // and its instructions spell every offset read below (the holder at +0x48, its table at +0x40, the table's keys and
+    // values, the map's bytes, cell count and row width); the level's region owner is an ecl::ShroudManager.
+    (void)bias;
+    static const std::uintptr_t lookup =
+        g_api.GameSymbol != nullptr ? g_api.GameSymbol("__ZNK3ecl13ShroudManager21GetRegionIDByWorldPosERK8Vector3fb") : 0;
+    static const std::uintptr_t ownerVmt = g_api.GameSymbol != nullptr ? g_api.GameSymbol("__ZTVN3ecl13ShroudManagerE") : 0;
+    static const bool lookupOk = [] {
+        std::uint32_t code[0x158 / 4] = {};
+        if (lookup == 0 || !safe_read((void const*)lookup, code, sizeof(code))) return false;
+        // ldr x0,[x0,#72]; ldr x8,[x8,#64]; ldr x10,[x8,#32]; ldr x8,[x8,#48]; ldr x8,[x9,#16]; ldr w12,[x9,#32]; ldr w9,[x9,#24]
+        constexpr std::uint32_t kWant[] = {0xf9402400, 0xf9402108, 0xf940110a, 0xf9401908, 0xf9400928, 0xb940212c, 0xb9401929};
+        for (std::uint32_t w : kWant) {
+            if (std::find(std::begin(code), std::end(code), w) == std::end(code)) return false;
+        }
+        return true;
+    }();
+    if (!lookupOk) return (*why = "BG3's picking region check is not where this build has it"), false;
+    if (!rd((char const*)level + 0xb8, owner) || !rd(owner, vmt) || ownerVmt == 0 || vmt != ownerVmt + 0x10) {
+        return (*why = "the level's region owner is not where this build has it"), false;
+    }
+#elif defined(_WIN32)
+    // Windows (no symbols): ecl::ShroudManager's vptr from its constructor and GetRegionIDByWorldPos by its own
+    // instructions, which read every offset used below (wowbg3_win_engine.h). Not seen statically: that the client
+    // level holds the ShroudManager at +0xb8 as on Linux (bg3se declares no ecl::Level fields past the AI grid). When
+    // it is not there, the level's fields are searched once for it and the offset logged, nothing more.
+    (void)bias;
+    auto const& e = win_engine();
+    if (e.ShroudWhy != nullptr) return (*why = "BG3's picking region check is not where this build has it"), false;
+    const std::uintptr_t ownerVmt = win_image() + e.ShroudVmt;
+    if (!rd((char const*)level + 0xb8, owner) || !rd(owner, vmt) || vmt != ownerVmt) {
+        static std::atomic<bool> looked{false};
+        if (!looked.exchange(true)) {
+            int at = -1;
+            for (int off = 0; off < 0x400 && at < 0; off += 8) {
+                void* f = nullptr;
+                std::uintptr_t fv = 0;
+                if (rd((char const*)level + off, f) && f != nullptr && rd(f, fv) && fv == ownerVmt) at = off;
+            }
+            if (at >= 0) logf("windows engine: the client level holds ecl::ShroudManager at +%#x, not +0xb8: region map off", at);
+            else logf("windows engine: no field of the client level (+0..+0x400) holds ecl::ShroudManager (vptr rva %#llx)",
+                      (unsigned long long)e.ShroudVmt);
+        }
+        return (*why = "the level's region owner is not where this build has it"), false;
+    }
+    {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) logf("windows engine: the client level's +0xb8 is ecl::ShroudManager (vptr rva %#llx)",
+                                       (unsigned long long)e.ShroudVmt);
+    }
+#else
     unsigned char code[sizeof(kRegionCheckCode)] = {};
     if (!safe_read((void const*)(bias + kRegionCheckFn), code, sizeof(code))
         || std::memcmp(code, kRegionCheckCode, sizeof(code)) != 0) {
         return (*why = "BG3's picking region check is not where this build has it"), false;
     }
-    void* owner = nullptr;
-    std::uintptr_t vmt = 0;
     if (!rd((char const*)level + 0xb8, owner) || !rd(owner, vmt) || vmt != bias + kRegionOwnerVmt) {
         return (*why = "the level's region owner is not where this build has it"), false;
     }
+#endif
     char* holder = nullptr;
     char* table = nullptr;
     if (!rd((char const*)owner + 0x48, holder) || !rd(holder + 0x40, table) || table == nullptr) {
@@ -4509,10 +4942,12 @@ bool region_map(RegionMap& m, char const** why) {
 
 // The region player 1 is in (0 none), or -1 if it cannot be read.
 int player_region() {
+    PlayerViews pv;
+    if (!player_views(pv)) return -1;
     char* objects = nullptr;
     std::int32_t count = 0;
     char** buckets = nullptr;
-    if (!rd((void const*)(g_api.LoadBias() + kPlayerObjects), objects) || !rd(objects + 0x34, count)
+    if (!rd((void const*)pv.Global, objects) || !rd(objects + 0x34, count)
         || !rd(objects + 0x38, buckets) || count <= 0) {
         return -1;
     }
@@ -4524,7 +4959,7 @@ int player_region() {
         if (key == 1) {
             char* player = nullptr;
             std::int32_t region = -1;
-            return rd(node + 0x18, player) && rd(player + 0x2be0, region) ? region : -1;
+            return rd(node + 0x18, player) && rd(player + pv.Region, region) ? region : -1;
         }
         if (!rd(node, node)) return -1;
     }
@@ -4624,29 +5059,89 @@ constexpr unsigned char kGridProviderCode[] = {0x8b, 0x88, 0x60, 0x02, 0x00, 0x0
     0x00, 0x00};
 constexpr std::uintptr_t kGridFlags = 0x28;  // in the system: +0x28 clear, +0x29 bounds, +0x2a reinsert
 
-// mode 1: ask the engine to rebuild this side's grid; 2: report. system: the side's
-// spatial_grid::UpdateSystem (Lua: Ext._Internal.SystemProbe). R0 flags now (1 clear, 2 bounds,
-// 4 reinsert), R1 1 when set by this call; F0..F3 the AI grid's bounds in metres (min x, z, max x, z)
-// that the engine will take.
-bool spatial_grid(Out& o, int side, void* system, int mode) {
+// The pieces above for the running game: the two sides' system vtables (both bases), the bounds provider's vtable.
+// macOS (arm64, by symbol): the same objects and offsets. Each side's UpdateSystem::OnLevelActivate passes the
+// eoc::spatial_grid::UpdateSubsystem it holds at +0x18 (add x0, x0, #24); the subsystem's first field is the bounds
+// provider (an eoc::spatial_grid::UnitTestHelper, whose GetAiGridMinMax reads AiGrid +0x260/+0x268, ldr #608/#616),
+// and its own OnLevelActivate sets the three flags at subsystem +16..+18 (system +0x28..+0x2a: strh #16, strb #18).
+// The constructor stores vtable+0x10 at +0 and vtable+0x70 at +0x10 (the second base). Each fact is checked in the
+// game's own instructions before use.
+struct GridPieces { std::uintptr_t Vmt[2] = {}, Vmt2[2] = {}, Provider = 0; };
+bool grid_pieces(GridPieces& p) {
+#if defined(__APPLE__)
+    if (g_api.GameSymbol == nullptr) return false;
+    const std::uintptr_t vt[2] = {g_api.GameSymbol("__ZTVN3esv12spatial_grid12UpdateSystemE"),
+                                  g_api.GameSymbol("__ZTVN3ecl12spatial_grid12UpdateSystemE")};
+    const std::uintptr_t act[2] = {
+        g_api.GameSymbol("__ZN3esv12spatial_grid12UpdateSystem15OnLevelActivateERKNS_7details13GameDataEventILNS_12EGameEventIDE4EN2ls11FixedStringEEE"),
+        g_api.GameSymbol("__ZN3ecl12spatial_grid12UpdateSystem15OnLevelActivateERKNS_7details21GameDataBufferedEventILNS_12EGameEventIDE2EN2ls11FixedStringEEE")};
+    const std::uintptr_t sub = g_api.GameSymbol("__ZN3eoc12spatial_grid15UpdateSubsystem15OnLevelActivateERKN2ls11FixedStringE");
+    const std::uintptr_t minmax = g_api.GameSymbol("__ZNK3eoc12spatial_grid14UnitTestHelper15GetAiGridMinMaxERKNS_12LevelManagerERKN2ls11FixedStringE");
+    const std::uintptr_t pvt = g_api.GameSymbol("__ZTVN3eoc12spatial_grid14UnitTestHelperE");
+    if (vt[0] == 0 || vt[1] == 0 || act[0] == 0 || act[1] == 0 || sub == 0 || minmax == 0 || pvt == 0) return false;
+    std::uint32_t w = 0, f[4] = {}, g[2] = {};
+    for (int s = 0; s < 2; ++s)
+        if (!safe_read((void const*)(act[s] + 8), &w, 4) || w != 0x91006000u) return false;  // add x0, x0, #24
+    // mov w8, #257; strh w8, [x0, #16]; mov w21, #1; strb w21, [x0, #18]
+    static constexpr std::uint32_t kFlags[4] = {0x52802028u, 0x79002008u, 0x52800035u, 0x39004815u};
+    if (!safe_read((void const*)(sub + 0x1c), f, sizeof(f)) || std::memcmp(f, kFlags, sizeof(f)) != 0) return false;
+    // ldr w9, [x8, #608]; ldr w10, [x8, #616]
+    if (!safe_read((void const*)(minmax + 0x3c), g, sizeof(g)) || g[0] != 0xb9426109u || g[1] != 0xb942690au) return false;
+    for (int s = 0; s < 2; ++s) {
+        p.Vmt[s] = vt[s] + 0x10;
+        p.Vmt2[s] = vt[s] + 0x70;
+    }
+    p.Provider = pvt + 0x10;
+    return true;
+#elif defined(_WIN32)
+    // Windows (no symbols): the same objects and offsets, found by the code that builds them and checked in its
+    // instructions (wowbg3_win_engine.h): each side's maker stores the final vptrs (+0, +0x10), moves the provider into
+    // +0x18 and clears the three flags at +0x28..+0x2a; each side's OnLevelActivate hands the subsystem at +0x18 to the
+    // one that sets them (+0x10 = 0x101, +0x12 = 1); the provider's GetAiGridMinMax reads AiGrid +0x260/+0x268. The
+    // object holds the vptr itself (no Itanium vtable header to add).
+    auto const& e = win_engine();
+    if (e.GridWhy != nullptr) return false;
+    const std::uintptr_t img = win_image();
+    for (int s = 0; s < 2; ++s) {
+        p.Vmt[s] = img + e.GridVmt[s];
+        p.Vmt2[s] = img + e.GridVmt2[s];
+    }
+    p.Provider = img + e.ProviderVmt;
+    return true;
+#else
     const std::uintptr_t bias = g_api.LoadBias();
     unsigned char code[sizeof(kGridFlagCode)] = {};
     unsigned char code2[sizeof(kGridProviderCode)] = {};
     if (!safe_read((void const*)(bias + kGridFlagTest), code, sizeof(code))
         || std::memcmp(code, kGridFlagCode, sizeof(code)) != 0
         || !safe_read((void const*)(bias + kGridProviderRead), code2, sizeof(code2))
-        || std::memcmp(code2, kGridProviderCode, sizeof(code2)) != 0) {
-        return fail(o, 40, "BG3's spatial grid update is not where this build has it");
+        || std::memcmp(code2, kGridProviderCode, sizeof(code2)) != 0)
+        return false;
+    for (int s = 0; s < 2; ++s) {
+        p.Vmt[s] = bias + kGridSystemVmt[s];
+        p.Vmt2[s] = bias + kGridSystemVmt2[s];
     }
+    p.Provider = bias + kGridProviderVmt;
+    return true;
+#endif
+}
+
+// mode 1: ask the engine to rebuild this side's grid; 2: report. system: the side's
+// spatial_grid::UpdateSystem (Lua: Ext._Internal.SystemProbe). R0 flags now (1 clear, 2 bounds,
+// 4 reinsert), R1 1 when set by this call; F0..F3 the AI grid's bounds in metres (min x, z, max x, z)
+// that the engine will take.
+bool spatial_grid(Out& o, int side, void* system, int mode) {
+    GridPieces gp;
+    if (!grid_pieces(gp)) return fail(o, 40, "BG3's spatial grid update is not where this build has it");
     std::uintptr_t vmt = 0, provider = 0, pvmt = 0;
-    if (system != nullptr && rd(system, vmt) && vmt == bias + kGridSystemVmt2[side]) {
+    if (system != nullptr && rd(system, vmt) && vmt == gp.Vmt2[side]) {
         system = (char*)system - 0x10;  // the registry may name the second base
         if (!rd(system, vmt)) vmt = 0;
     }
-    if (system == nullptr || vmt != bias + kGridSystemVmt[side]) {
+    if (system == nullptr || vmt != gp.Vmt[side]) {
         return fail(o, 41, "not this side's spatial_grid::UpdateSystem");
     }
-    if (!rd((char const*)system + 0x18, provider) || !rd((void const*)provider, pvmt) || pvmt != bias + kGridProviderVmt) {
+    if (!rd((char const*)system + 0x18, provider) || !rd((void const*)provider, pvmt) || pvmt != gp.Provider) {
         return fail(o, 42, "the spatial grid's bounds provider is not the AI grid one");
     }
     std::uint32_t flags = 0;
@@ -4732,9 +5227,7 @@ struct VisList {
 };
 using VisTreeInitFn = void (*)(VisList*, void*);
 
-constexpr std::uintptr_t kSightPlayers = 0x7d5c0b8;  // global: the client's per-player render data
-constexpr std::size_t kSightPass = 0x2bc8;            // player data -> its EoCSight pass
-constexpr std::uintptr_t kSightPassVmt = 0x79eda08;
+// The players' render views and their EoCSight passes: player_views (the same map as the player's region).
 constexpr std::size_t kSightRecs = 0xe8, kSightRecSize = 0xa8, kSightRecOrigin = 0x98;
 struct SightPlayerNode {  // the global's map: player index -> render data
     SightPlayerNode* Next;
@@ -4756,11 +5249,12 @@ static_assert(sizeof(SightRecMap) == 0x38);
 
 // Each player's sight record of a pool subgrid to where the subgrid is now; F4 moved, F5 found.
 void sight_records_follow(Out& o, PoolState const& p) {
-    const std::uintptr_t bias = g_api.LoadBias();
+    PlayerViews pv;
+    if (!player_views(pv)) return;
     char* reg = nullptr;
     std::uint32_t hs = 0;
     SightPlayerNode** buckets = nullptr;
-    if (!safe_read((void const*)(bias + kSightPlayers), &reg, sizeof(reg)) || reg == nullptr || !safe_read(reg + 0x34, &hs, sizeof(hs))
+    if (!safe_read((void const*)pv.Global, &reg, sizeof(reg)) || reg == nullptr || !safe_read(reg + 0x34, &hs, sizeof(hs))
         || !safe_read(reg + 0x38, &buckets, sizeof(buckets)) || hs == 0 || hs > 4096 || buckets == nullptr) {
         return;
     }
@@ -4774,8 +5268,8 @@ void sight_records_follow(Out& o, PoolState const& p) {
             char* pass = nullptr;
             std::uintptr_t vmt = 0;
             SightRecMap r{};
-            if (node.Data == nullptr || !safe_read(node.Data + kSightPass, &pass, sizeof(pass)) || pass == nullptr
-                || !safe_read(pass, &vmt, sizeof(vmt)) || vmt != bias + kSightPassVmt || !safe_read(pass + kSightRecs, &r, sizeof(r))
+            if (node.Data == nullptr || !safe_read(node.Data + pv.Pass, &pass, sizeof(pass)) || pass == nullptr
+                || !safe_read(pass, &vmt, sizeof(vmt)) || vmt != pv.PassVmt || !safe_read(pass + kSightRecs, &r, sizeof(r))
                 || r.HashSize <= 0 || r.HashSize > 65536 || r.Count < 0 || r.Count > 65536 || r.Buckets == nullptr || r.Records == nullptr) {
                 continue;
             }
@@ -4804,6 +5298,66 @@ void sight_records_follow(Out& o, PoolState const& p) {
 }
 using VisTreeInsertFn = void (*)(void*, VisBox*);
 
+#if defined(__APPLE__)
+// The Mac game names these: the manager is ecl::SurfaceManager (a subgrid's visual an ecl::SurfaceDeferredRenderer),
+// the box list an ecl::SurfaceCullData {boxes, cap, count, root}, a box an ecl::SubgridCullData (0x38 bytes) and the
+// tree's nodes ecl::SurfaceCullNode. The offsets above are the same there, read from its own code:
+// ecl::Level::InitAfterLoad (the manager at level +0xa8, the list's pointer at manager +0x2c8) and
+// ecl::SurfaceManager::RegisterSubgrid (the level at manager +0x2b0, the map at +0x2b8, a visual's origin at +0x404).
+std::uintptr_t vis_symbol(char const* name) { return g_api.GameSymbol != nullptr ? g_api.GameSymbol(name) : 0; }
+std::uintptr_t vis_level_vmt() {
+    static const std::uintptr_t v = vis_symbol("__ZTVN3ecl5LevelE");
+    return v != 0 ? v + 0x10 : 0;
+}
+// ecl::SurfaceCullNode::AddSubgridCullData(ecl::SubgridCullData const*), checked by its first instructions and the
+// two that load the 0.5 its quarters are cut with: sub sp, sp, #128 ... mov x19, x1; mov x20, x0; fmov s8, #0.5.
+VisTreeInsertFn vis_tree_insert() {
+    static const std::uintptr_t f = [] {
+        const std::uintptr_t at = vis_symbol("__ZN3ecl15SurfaceCullNode18AddSubgridCullDataEPKNS_15SubgridCullDataE");
+        std::uint32_t code[11] = {};
+        if (at == 0 || !safe_read((void const*)at, code, sizeof(code))) return (std::uintptr_t)0;
+        return code[0] == 0xd10203ffu && code[8] == 0xaa0103f3u && code[9] == 0xaa0003f4u && code[10] == 0x1e2c1008u ? at : 0;
+    }();
+    return reinterpret_cast<VisTreeInsertFn>(f);
+}
+// The Linux game makes the tree's root in a function of its own (kVisTreeInit); the Mac game has that code inside
+// ecl::Level::InitAfterLoad, so there is nothing to call. This is that code, store for store (+0x7d8 on):
+//   root = malloc(80)                       (the import the game's own stub calls; freed by ecl::SurfaceCullData::Destroy)
+//   +0  min = the grid's WorldMin           +12 max = {WorldMin.x + (Max.x - Min.x) * 0.5, 9999999, WorldMin.z + (Max.y - Min.y) * 0.5}
+//   +24 the node's own list: malloc(16)     +32 the int 1, +36 .. +72 zero (count, the four children, the depth byte)
+// and zero bounds when the grid has no tiles, as there. The old root stays, as on Linux (a reader may be in it).
+struct VisNodeMac {
+    float Min[3], Max[3];
+    void* List;
+    std::int32_t One, Count;
+    void* Child[4];
+    char Tail[8];  // +72: the depth byte
+};
+static_assert(sizeof(VisNodeMac) == 80 && offsetof(VisNodeMac, List) == 24 && offsetof(VisNodeMac, Child) == 40);
+bool vis_tree_init_mac(VisList* list, bg3se::AiGrid* grid) {
+    GridBounds b{};
+    if (!safe_read(grid_bounds(grid), &b, sizeof(b))) return false;
+    auto* n = static_cast<VisNodeMac*>(std::malloc(sizeof(VisNodeMac)));
+    void* own = std::malloc(16);
+    if (n == nullptr || own == nullptr) {
+        std::free(n);
+        std::free(own);
+        return false;
+    }
+    std::memset(n, 0, sizeof(*n));
+    if (b.Min.x <= b.Max.x && b.Min.y <= b.Max.y) {
+        n->Min[0] = b.WorldMin.x; n->Min[1] = b.WorldMin.y; n->Min[2] = b.WorldMin.z;
+        n->Max[0] = b.WorldMin.x + (float)(b.Max.x - b.Min.x) * 0.5f;
+        n->Max[1] = 9999999.0f;
+        n->Max[2] = b.WorldMin.z + (float)(b.Max.y - b.Min.y) * 0.5f;
+    }
+    n->List = own;
+    n->One = 1;
+    reinterpret_cast<std::atomic<void*>*>(&list->Root)->store(n, std::memory_order_release);
+    return true;
+}
+#endif
+
 char* visual_of(VisMap const& map, std::uint32_t id) {
     if (map.HashSize == 0 || map.HashSize > 65536 || map.Buckets == nullptr) return nullptr;
     VisNode* n = nullptr;
@@ -4824,18 +5378,35 @@ bool sight_sync(Out& o, PoolState& p, int mode) {
     std::uintptr_t vmt = 0;
     char* mgr = nullptr;
     void* back = nullptr;
+#if defined(__APPLE__)
+    if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vis_level_vmt() == 0 || vmt != vis_level_vmt()) {
+#elif defined(_WIN32)
+    // Windows: ecl::Level, its SurfaceManager's offsets and the box tree's two functions found by their code
+    // (wowbg3_win_engine.h); the offsets below are the same there.
+    if (win_engine().VisWhy != nullptr) return fail(o, 48, win_engine().VisWhy);
+    if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vmt != win_image() + win_engine().ClientLevelVmt) {
+#else
     if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vmt != bias + kVisLevelVmt) {
+#endif
         return fail(o, 48, "no client level of this build's kind");
     }
     if (!safe_read((char const*)level + kVisManager, &mgr, sizeof(mgr)) || mgr == nullptr
         || !safe_read(mgr + kVisBack, &back, sizeof(back)) || back != (void*)level) {
         return fail(o, 49, "the level's AI grid visuals are not where this build has them");
     }
+#if defined(__APPLE__)
+    const VisTreeInsertFn insert = vis_tree_insert();
+    if (insert == nullptr) return fail(o, 50, "BG3's AI grid visual box tree is not where this build has it");
+#elif defined(_WIN32)
+    const VisTreeInsertFn insert = reinterpret_cast<VisTreeInsertFn>(win_image() + win_engine().VisTreeInsert);
+#else
     unsigned char c1[sizeof(kVisTreeInitCode)] = {}, c2[sizeof(kVisTreeInsertCode)] = {};
     if (!safe_read((void const*)(bias + kVisTreeInit), c1, sizeof(c1)) || std::memcmp(c1, kVisTreeInitCode, sizeof(c1)) != 0
         || !safe_read((void const*)(bias + kVisTreeInsert), c2, sizeof(c2)) || std::memcmp(c2, kVisTreeInsertCode, sizeof(c2)) != 0) {
         return fail(o, 50, "BG3's AI grid visual box tree is not where this build has it");
     }
+    const VisTreeInsertFn insert = reinterpret_cast<VisTreeInsertFn>(bias + kVisTreeInsert);
+#endif
     VisMap map{};
     VisList* list = nullptr;
     VisList l{};
@@ -4877,14 +5448,20 @@ bool sight_sync(Out& o, PoolState& p, int mode) {
     o.R[0] = moved;
     o.R[1] = boxes;
     if (mode != 1 || moved == 0) return true;
+#if defined(__APPLE__)
+    if (!vis_tree_init_mac(list, grid)) return fail(o, 53, "the box tree was not rebuilt");
+#elif defined(_WIN32)
+    reinterpret_cast<VisTreeInitFn>(win_image() + win_engine().VisTreeInit)(list, grid);
+#else
     reinterpret_cast<VisTreeInitFn>(bias + kVisTreeInit)(list, grid);
+#endif
     VisList fresh{};
     if (!safe_read(list, &fresh, sizeof(fresh)) || fresh.Root == nullptr || fresh.Root == l.Root) {
         return fail(o, 53, "the box tree was not rebuilt");
     }
     for (std::uint32_t k = 0; k < fresh.Count; ++k) {
         VisBox* b = nullptr;
-        if (safe_read(fresh.Boxes + k, &b, sizeof(b)) && b != nullptr) reinterpret_cast<VisTreeInsertFn>(bias + kVisTreeInsert)(fresh.Root, b);
+        if (safe_read(fresh.Boxes + k, &b, sizeof(b)) && b != nullptr) insert(fresh.Root, b);
     }
     o.R[2] = 1;
     logf("client AI grid visuals: %d moved with the pool, %d boxes, tree rebuilt over %u boxes", moved, boxes, fresh.Count);
@@ -4956,12 +5533,13 @@ void* id_map_value(char const* map, std::uint32_t id) {
 
 // Each player's EoCSight pass (the client's per-player render data), at most 8.
 int sight_passes(char** out) {
-    const std::uintptr_t bias = g_api.LoadBias();
+    PlayerViews pv;
+    if (!player_views(pv)) return 0;
     char* reg = nullptr;
     std::uint32_t hs = 0;
     SightPlayerNode** buckets = nullptr;
     int n = 0;
-    if (!safe_read((void const*)(bias + kSightPlayers), &reg, sizeof(reg)) || reg == nullptr || !safe_read(reg + 0x34, &hs, sizeof(hs))
+    if (!safe_read((void const*)pv.Global, &reg, sizeof(reg)) || reg == nullptr || !safe_read(reg + 0x34, &hs, sizeof(hs))
         || !safe_read(reg + 0x38, &buckets, sizeof(buckets)) || hs == 0 || hs > 4096 || buckets == nullptr) {
         return 0;
     }
@@ -4974,8 +5552,8 @@ int sight_passes(char** out) {
             nd = node.Next;
             char* pass = nullptr;
             std::uintptr_t vmt = 0;
-            if (node.Data != nullptr && safe_read(node.Data + kSightPass, &pass, sizeof(pass)) && pass != nullptr
-                && safe_read(pass, &vmt, sizeof(vmt)) && vmt == bias + kSightPassVmt) {
+            if (node.Data != nullptr && safe_read(node.Data + pv.Pass, &pass, sizeof(pass)) && pass != nullptr
+                && safe_read(pass, &vmt, sizeof(vmt)) && vmt == pv.PassVmt) {
                 out[n++] = pass;
             }
         }
@@ -4987,6 +5565,45 @@ int sight_passes(char** out) {
 // holds (CPU data) compare with the live tiles. R0 subgrids done, R1 with both textures, R2 player
 // passes updated; R3 pool subgrids seen; report: F0 walkable tiles whose height differs, F1 tiles
 // whose mask differs from blocked, F2 subgrids matching their tiles.
+#if defined(__APPLE__)
+// The Mac game makes a subgrid's textures another way than the Linux one, so the two Linux builders have no twins:
+//   ecl::ShroudManager::InitSubgridShroudObject(subgrid, id)   the CPU data of every kind from the subgrid's tiles
+//     (what ecl::Level::InitAfterLoad runs for each subgrid at load; the Linux kGtexBuild is the same function).
+//   ecl::ShroudManager::HandleSubgridActivation(activated, deactivated)   what the engine's own update calls when
+//     subgrids come into and go out of the players' reach: a deactivated subgrid's textures and each player's sight
+//     properties of it are taken down, an activated one is put in the manager's "to build" set (+0x220), from which
+//     the manager's update makes its texture jobs on worker threads and applies them, each player's sight records
+//     included (ApplySubgridJob), over the next frames.
+// A moved pool subgrid is handed to it as deactivated and activated in one call (it handles the deactivated first):
+// the engine then builds its textures from the CPU data just made, by its own path. Both are checked by the
+// instructions that take their arguments.
+struct GtexSpan {
+    std::uint32_t const* Begin;
+    std::uint32_t const* End;
+};
+using GtexActivateFn = void (*)(void* mgr, GtexSpan const* activated, GtexSpan const* deactivated);
+GtexBuildFn gtex_build_mac() {
+    static const std::uintptr_t f = [] {
+        const std::uintptr_t at = vis_symbol("__ZN3ecl13ShroudManager23InitSubgridShroudObjectEPKN3eoc9AiSubgridERKNS1_11AiSubgridIdE");
+        std::uint32_t code[5] = {};
+        if (at == 0 || !safe_read((void const*)at, code, sizeof(code))) return (std::uintptr_t)0;
+        // ldr x8, [x0, #56]; ...; ldr x8, [x0, #72]; ...; ldp w8, w9, [x1, #24]
+        return code[0] == 0xf9401c08u && code[2] == 0xf9402408u && code[4] == 0x29432428u ? at : 0;
+    }();
+    return reinterpret_cast<GtexBuildFn>(f);
+}
+GtexActivateFn gtex_activate_mac() {
+    static const std::uintptr_t f = [] {
+        const std::uintptr_t at = vis_symbol("__ZN3ecl13ShroudManager23HandleSubgridActivationERKN2ls4SpanIKN3eoc11AiSubgridIdEEES8_");
+        std::uint32_t code[11] = {};
+        if (at == 0 || !safe_read((void const*)at, code, sizeof(code))) return (std::uintptr_t)0;
+        // sub sp, sp, #208; ...; mov x22, x2; str x1, [sp, #16]; mov x19, x0
+        return code[0] == 0xd10343ffu && code[8] == 0xaa0203f6u && code[9] == 0xf9000be1u && code[10] == 0xaa0003f3u ? at : 0;
+    }();
+    return reinterpret_cast<GtexActivateFn>(f);
+}
+#endif
+
 bool grid_textures(Out& o, PoolState& p, int mode, int only) {
     auto* level = current_level(true);
     const std::uintptr_t bias = g_api.LoadBias();
@@ -4995,7 +5612,14 @@ bool grid_textures(Out& o, PoolState& p, int mode, int only) {
     void* back = nullptr;
     void* grid = nullptr;
     char* worker = nullptr;
+#if defined(__APPLE__)
+    if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vis_level_vmt() == 0 || vmt != vis_level_vmt()) {
+#elif defined(_WIN32)
+    if (win_engine().VisWhy != nullptr) return fail(o, 500, win_engine().VisWhy);
+    if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vmt != win_image() + win_engine().ClientLevelVmt) {
+#else
     if (level == nullptr || !safe_read(level, &vmt, sizeof(vmt)) || vmt != bias + kVisLevelVmt) {
+#endif
         return fail(o, 500, "no client level of this build's kind");
     }
     if (!safe_read((char const*)level + kLevelGridTex, &mgr, sizeof(mgr)) || mgr == nullptr || !safe_read(mgr + kGtexBack, &back, sizeof(back))
@@ -5003,6 +5627,22 @@ bool grid_textures(Out& o, PoolState& p, int mode, int only) {
         || !safe_read(mgr + kGtexWorker, &worker, sizeof(worker)) || worker == nullptr) {
         return fail(o, 501, "the AI grid textures are not where this build has them");
     }
+#if defined(__APPLE__)
+    const GtexBuildFn build_mac = gtex_build_mac();
+    const GtexActivateFn activate_mac = gtex_activate_mac();
+    if (mode == 1 && (build_mac == nullptr || activate_mac == nullptr)) {
+        return fail(o, 502, "BG3's AI grid texture builders are not where this build has them");
+    }
+    std::uint32_t redo[64];
+    int nredo = 0;
+#elif defined(_WIN32)
+    // Windows: ecl::ShroudManager's layout is the Linux one (its constructor: level +0x30, AI grid +0x38, worker +0x48,
+    // the kinds' texture maps from +0x50 every 0x40, the "to build" set +0x220), so the report (mode 2) reads as there.
+    // Rebuilding is not ported: InitSubgridShroudObject is found (rva 0x17e08c0 in the researched build: it tests
+    // +0x38 and +0x48 and reads the subgrid's size at +0x18), but neither the Mac's HandleSubgridActivation nor the
+    // Linux texture maker and sight setters have been told apart in bg3.exe yet.
+    if (mode == 1) return fail(o, 502, "BG3's AI grid texture builders are not found in the Windows build yet");
+#else
     unsigned char c1[sizeof(kGtexBuildCode)] = {}, c2[sizeof(kGtexMakeCode)] = {}, c3[sizeof(kSightSetCode)] = {},
                   c4[sizeof(kSightSetCode)] = {};
     if (!safe_read((void const*)(bias + kGtexBuild), c1, sizeof(c1)) || std::memcmp(c1, kGtexBuildCode, sizeof(c1)) != 0
@@ -5011,8 +5651,17 @@ bool grid_textures(Out& o, PoolState& p, int mode, int only) {
         || !safe_read((void const*)(bias + kSightSetMask), c4, sizeof(c4)) || std::memcmp(c4, kSightSetCode, sizeof(c4)) != 0) {
         return fail(o, 502, "BG3's AI grid texture builders are not where this build has them");
     }
+#endif
     char* passes[8] = {};
+#if defined(__APPLE__)
+    const int np = 0;  // the Mac engine points each player's sight records at the new textures itself (ApplySubgridJob)
+    (void)passes;
+#elif defined(_WIN32)
+    const int np = 0;  // (mode 1 refused above)
+    (void)passes;
+#else
     const int np = mode == 1 ? sight_passes(passes) : 0;
+#endif
     for (int k = 0; k < (int)p.Subs.size(); ++k) {
         auto const& s = p.Subs[k];
         if (s.Sg == nullptr || (only >= 0 && k != only)) continue;
@@ -5052,6 +5701,17 @@ bool grid_textures(Out& o, PoolState& p, int mode, int only) {
             ++o.R[0];
             continue;
         }
+#if defined(__APPLE__)
+        // The Mac engine's own two steps (see gtex_activate_mac): the CPU data from the live tiles now, the textures
+        // by its update once the subgrid is handed to it as activated again, after the loop.
+        build_mac(mgr, s.Sg, &id);
+        if (nredo < (int)std::size(redo)) redo[nredo++] = id;
+        ++o.R[0];
+        continue;
+#endif
+#if defined(_WIN32)
+        continue;  // (mode 1 refused above)
+#endif
         reinterpret_cast<GtexBuildFn>(bias + kGtexBuild)(mgr, s.Sg, &id);
         reinterpret_cast<GtexMakeFn>(bias + kGtexMake)(mgr, kGtexHeights, &id);
         reinterpret_cast<GtexMakeFn>(bias + kGtexMake)(mgr, kGtexMask, &id);
@@ -5064,6 +5724,13 @@ bool grid_textures(Out& o, PoolState& p, int mode, int only) {
             reinterpret_cast<SightSetFn>(bias + kSightSetMask)(passes[i], id, tm);
         }
     }
+#if defined(__APPLE__)
+    if (mode == 1 && nredo > 0) {
+        const GtexSpan ids{redo, redo + nredo};
+        activate_mac(mgr, &ids, &ids);
+        o.R[1] = -1;  // made over the next frames: not known here
+    }
+#endif
     o.R[2] = np;
     return true;
 }
@@ -5073,8 +5740,12 @@ void pool_textures_follow(PoolState& p, int only) {
     if (!grid_textures(o, p, 1, only)) {
         logf("client AI grid textures: not rebuilt (%d: %s)", o.Err, o.Why);
     } else {
+#if defined(__APPLE__)
+        logf("client AI grid textures: %d pool subgrid(s): data rebuilt from their tiles, handed to the engine as activated again", o.R[0]);
+#else
         logf("client AI grid textures: %d pool subgrid(s) rebuilt from their tiles (%d with both textures), %d player(s)' sight records",
              o.R[0], o.R[1], o.R[2]);
+#endif
     }
 }
 
@@ -5161,7 +5832,12 @@ IconBytes const* icon_bytes(int key, char const** why) {
         *why = "no portrait file for that key";
         return nullptr;
     }
-    const std::int64_t stamp = (std::int64_t)st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec + (std::int64_t)st.st_size;
+#ifdef __APPLE__
+    const timespec& mtime = st.st_mtimespec;
+#else
+    const timespec& mtime = st.st_mtim;
+#endif
+    const std::int64_t stamp = (std::int64_t)mtime.tv_sec * 1000000000 + mtime.tv_nsec + (std::int64_t)st.st_size;
     std::lock_guard<std::mutex> lock(g_icons_mutex);
     for (auto it = g_icons.rbegin(); it != g_icons.rend(); ++it) {
         if (it->first == key) {
@@ -5403,6 +6079,16 @@ std::uintptr_t call_target(std::uintptr_t at, int off) {
 bool set_slot(std::uintptr_t* slot, std::uintptr_t value, char const** why) {
     const long pg = ::sysconf(_SC_PAGESIZE);
     auto* page = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(slot) & ~(std::uintptr_t)(pg - 1));
+#ifdef __APPLE__
+    // The game's vtables are in __DATA_CONST: writable only as a private copy of the page.
+    if (::vm_protect(mach_task_self(), (vm_address_t)page, (vm_size_t)pg, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY)
+        != KERN_SUCCESS) {
+        return (*why = "vtable page not writable"), false;
+    }
+    __atomic_store_n(slot, value, __ATOMIC_RELEASE);
+    ::vm_protect(mach_task_self(), (vm_address_t)page, (vm_size_t)pg, false, VM_PROT_READ);
+    return true;
+#endif
     if (::mprotect(page, (std::size_t)pg, PROT_READ | PROT_WRITE) != 0) return (*why = "vtable page not writable"), false;
     __atomic_store_n(slot, value, __ATOMIC_RELEASE);
     ::mprotect(page, (std::size_t)pg, PROT_READ);
@@ -5519,14 +6205,72 @@ constexpr unsigned char kNsGetTexProviderCode[] = {0x48, 0x8b, 0x05, 0x39, 0xd8,
 constexpr std::uintptr_t kNsUriStr = 0x35e5000;  // Noesis::Uri::Str() const
 constexpr unsigned char kNsUriStrCode[] = {0x81, 0x7f, 0x04, 0x00, 0x00, 0x00, 0x01, 0x48, 0x89, 0xf8, 0x73, 0x05};
 constexpr std::uintptr_t kNsToString = 0x5316dc0, kNsEquals = 0x2be29a0;  // BaseObject's, slots 3 and 4 of every BaseComponent
+#if defined(_WIN32)
+// MSVC: BaseObject is 0 destructor, 1 Equals, 2 GetClassType, 3 ToString, 4 OnDestroy (wowbg3_win_engine.h).
+constexpr int kNsSlotGetInfo = wowbg3_win::kNsGetInfo, kNsSlotLoad = wowbg3_win::kNsLoad,
+              kNsSlotCreateTexture = wowbg3_win::kNsCreateTexture;
+constexpr int kNsSlotToString = wowbg3_win::kNsToString, kNsSlotEquals = wowbg3_win::kNsEquals;
+#else
 constexpr int kNsSlotGetInfo = 6, kNsSlotLoad = 7, kNsSlotCreateTexture = 9;
+constexpr int kNsSlotToString = 3, kNsSlotEquals = 4;
+#endif
 constexpr int kNsVtCopy = 64;  // entries copied (from offset-to-top), enough for BG3's provider class
 
 void* g_uitex_vt[kNsVtCopy];               // our copy: [0] offset to top, [1] type info, [2..] the slots
 void* g_uitex_provider = nullptr;          // the provider whose vptr we replaced
 void* const* g_uitex_orig_vptr = nullptr;  // its own vtable (slot 0)
-NsGetInfoFn g_uitex_orig_info = nullptr;
-NsLoadFn g_uitex_orig_load = nullptr;
+void* g_uitex_orig_info = nullptr;         // BG3's own GetTextureInfo and LoadTexture (called through ns_call_*)
+void* g_uitex_orig_load = nullptr;
+
+// How a struct or a Ptr comes back from these three functions is the one thing that differs between the two
+// processors. x86-64: through a hidden pointer in the first register, `this` second (the Ns*Fn types above). arm64:
+// the pointer travels in x8 and `this` stays first, which the compiler does by itself for a type returned in memory:
+// TextureInfo is 20 bytes, and Ptr<Texture> has a destructor (NsPtrRet stands for it: one pointer, not trivial).
+// Windows (MSVC): the hidden pointer comes second, after `this`, and is handed back in rax.
+#if defined(_WIN32)
+inline void ns_call_info(void* fn, NsTextureInfo* ret, void* self, void const* uri) {
+    reinterpret_cast<NsTextureInfo* (*)(void*, NsTextureInfo*, void const*)>(fn)(self, ret, uri);
+}
+inline void ns_call_load(void* fn, void** ret, void* self, void const* uri, void* device) {
+    reinterpret_cast<void** (*)(void*, void**, void const*, void*)>(fn)(self, ret, uri, device);
+}
+inline void ns_call_create(void* fn, void** ret, void* self, char const* label, std::uint32_t w, std::uint32_t h,
+                           std::uint32_t levels, int format, void const** data) {
+    reinterpret_cast<void** (*)(void*, void**, char const*, std::uint32_t, std::uint32_t, std::uint32_t, int,
+                                void const**)>(fn)(self, ret, label, w, h, levels, format, data);
+}
+#elif defined(__aarch64__)
+struct NsPtrRet {
+    void* p;
+    NsPtrRet() : p(nullptr) {}
+    NsPtrRet(NsPtrRet const& o) : p(o.p) {}
+    ~NsPtrRet() {}
+};
+inline void ns_call_info(void* fn, NsTextureInfo* ret, void* self, void const* uri) {
+    *ret = reinterpret_cast<NsTextureInfo (*)(void*, void const*)>(fn)(self, uri);
+}
+inline void ns_call_load(void* fn, void** ret, void* self, void const* uri, void* device) {
+    const NsPtrRet r = reinterpret_cast<NsPtrRet (*)(void*, void const*, void*)>(fn)(self, uri, device);
+    *ret = r.p;  // the Ptr's reference moves to the caller, as on x86-64
+}
+inline void ns_call_create(void* fn, void** ret, void* self, char const* label, std::uint32_t w, std::uint32_t h,
+                           std::uint32_t levels, int format, void const** data) {
+    const NsPtrRet r = reinterpret_cast<NsPtrRet (*)(void*, char const*, std::uint32_t, std::uint32_t, std::uint32_t, int,
+                                                      void const**)>(fn)(self, label, w, h, levels, format, data);
+    *ret = r.p;
+}
+#else
+inline void ns_call_info(void* fn, NsTextureInfo* ret, void* self, void const* uri) {
+    reinterpret_cast<NsGetInfoFn>(fn)(ret, self, uri);
+}
+inline void ns_call_load(void* fn, void** ret, void* self, void const* uri, void* device) {
+    reinterpret_cast<NsLoadFn>(fn)(ret, self, uri, device);
+}
+inline void ns_call_create(void* fn, void** ret, void* self, char const* label, std::uint32_t w, std::uint32_t h,
+                           std::uint32_t levels, int format, void const** data) {
+    reinterpret_cast<NsCreateTexFn>(fn)(ret, self, label, w, h, levels, format, data);
+}
+#endif
 std::atomic<std::uint32_t> g_uitex_infos{0}, g_uitex_loads{0}, g_uitex_fails{0};
 std::atomic<std::uint32_t> g_uitex_last_us{0}, g_uitex_max_us{0};  // LoadTexture's own time (render thread)
 
@@ -5546,9 +6290,67 @@ void* g_uitex_atlas = nullptr;         // the icon atlas's texture, kept (render
 void* g_uitex_atlas_device = nullptr;
 std::int64_t g_uitex_atlas_time = 0, g_uitex_atlas_size = 0;
 std::atomic<std::uint32_t> g_uitex_atlas_reused{0};
-std::string uitex_path(void const* uri) {
+// Where this build has Noesis's four functions. Linux: by offset, each checked against its bytes. macOS: by the
+// game's own symbol names, the two that are called checked against their arm64 instructions.
+#if defined(__APPLE__)
+std::uintptr_t ns_symbol(char const* name) { return g_api.GameSymbol != nullptr ? g_api.GameSymbol(name) : 0; }
+bool ns_words(std::uintptr_t at, std::uint32_t const* want, std::uint32_t const* mask, std::size_t n) {
+    std::uint32_t got[4] = {};
+    if (at == 0 || n > 4 || !safe_read((void const*)at, got, n * 4)) return false;
+    for (std::size_t i = 0; i < n; i++) {
+        if ((got[i] & mask[i]) != want[i]) return false;
+    }
+    return true;
+}
+std::uintptr_t ns_to_string() {
+    static const std::uintptr_t a = ns_symbol("__ZNK6Noesis10BaseObject8ToStringEv");
+    return a;
+}
+std::uintptr_t ns_equals() {
+    static const std::uintptr_t a = ns_symbol("__ZNK6Noesis10BaseObject6EqualsEPKS0_");
+    return a;
+}
+NsUriStrFn ns_uri_str() {
+    // Noesis::Uri::Str() const: ldrb w8, [x0, #7]; add x0, x0, #8; cbnz w8, +8; ldr x0, [x0]
+    static const std::uintptr_t a = [] {
+        const std::uintptr_t at = ns_symbol("__ZNK6Noesis3Uri3StrEv");
+        constexpr std::uint32_t want[] = {0x39401c08u, 0x91002000u, 0x35000048u, 0xf9400000u};
+        constexpr std::uint32_t mask[] = {0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+        return ns_words(at, want, mask, 4) ? at : 0;
+    }();
+    return reinterpret_cast<NsUriStrFn>(a);
+}
+#elif defined(_WIN32)
+// Windows: found by pattern (wowbg3_win_engine.h). Equals is told by its code (`cmp rcx, rdx; sete al; ret`), not by
+// an address: ns_equals is 0 and ns_base_object checks the slot's function.
+std::uintptr_t ns_to_string() { return win_engine().NsToString != 0 ? win_image() + win_engine().NsToString : 0; }
+std::uintptr_t ns_equals() { return 0; }
+NsUriStrFn ns_uri_str() {
+    return win_engine().NsUriStr != 0 ? reinterpret_cast<NsUriStrFn>(win_image() + win_engine().NsUriStr) : nullptr;
+}
+#else
+std::uintptr_t ns_to_string() { return g_api.LoadBias() + kNsToString; }
+std::uintptr_t ns_equals() { return g_api.LoadBias() + kNsEquals; }
+NsUriStrFn ns_uri_str() {
     static const NsUriStrFn str = code_at(kNsUriStr, kNsUriStrCode, sizeof(kNsUriStrCode))
         ? reinterpret_cast<NsUriStrFn>(g_api.LoadBias() + kNsUriStr) : nullptr;
+    return str;
+}
+#endif
+
+// Whether a vtable's BaseObject slots are Noesis's own ToString and Equals (every Noesis object's).
+bool ns_base_object(void* const* slots) {
+    if (ns_to_string() == 0 || (std::uintptr_t)slots[kNsSlotToString] != ns_to_string()) return false;
+#if defined(_WIN32)
+    unsigned char code[sizeof(wowbg3_win::kNsEqualsCode)] = {};
+    return safe_read(slots[kNsSlotEquals], code, sizeof(code)) && std::memcmp(code, wowbg3_win::kNsEqualsCode, sizeof(code)) == 0;
+#else
+    return (std::uintptr_t)slots[kNsSlotEquals] == ns_equals();
+#endif
+}
+
+std::string uitex_path(void const* uri) {
+    static const NsUriStrFn str = ns_uri_str();
     if (str == nullptr || uri == nullptr) return {};
     char const* s = str(uri);
     if (s == nullptr) return {};
@@ -5660,7 +6462,7 @@ bool uitex_read(std::string const& path, std::vector<unsigned char>& out, std::s
 void uitex_get_info(NsTextureInfo* ret, void* self, void const* uri) {
     const std::string path = uitex_path(uri);
     if (path.empty()) {
-        g_uitex_orig_info(ret, self, uri);
+        ns_call_info(g_uitex_orig_info, ret, self, uri);
         return;
     }
     *ret = NsTextureInfo{0, 0, 0, 0, 1.0f};
@@ -5679,17 +6481,16 @@ void uitex_get_info(NsTextureInfo* ret, void* self, void const* uri) {
 void uitex_load(void** ret, void* self, void const* uri, void* device) {
     const std::string path = uitex_path(uri);
     if (path.empty()) {
-        g_uitex_orig_load(ret, self, uri, device);
+        ns_call_load(g_uitex_orig_load, ret, self, uri, device);
         return;
     }
     *ret = nullptr;
     const double t0 = mono_seconds();
-    // The device must be a Noesis RenderDevice (BaseObject's ToString and Equals in slots 3 and 4).
+    // The device must be a Noesis RenderDevice (BaseObject's ToString and Equals in their slots).
     void* const* dvt = nullptr;
     void* slots[kNsSlotCreateTexture + 1] = {};
-    const std::uintptr_t bias = g_api.LoadBias();
     if (device == nullptr || !safe_read(device, &dvt, sizeof(dvt)) || dvt == nullptr || !safe_read(dvt, slots, sizeof(slots))
-        || (std::uintptr_t)slots[3] != bias + kNsToString || (std::uintptr_t)slots[4] != bias + kNsEquals) {
+        || !ns_base_object(slots)) {
         g_uitex_fails.fetch_add(1, std::memory_order_relaxed);
         return;
     }
@@ -5728,7 +6529,7 @@ void uitex_load(void** ret, void* self, void const* uri, void* device) {
     }
     void const* levels[1] = {px};
     void* tex = nullptr;
-    reinterpret_cast<NsCreateTexFn>(slots[kNsSlotCreateTexture])(&tex, device, dxt5 ? "wowbg3-icons" : "wowbg3-minimap", w, ht, 1, 0 /* RGBA8 */, levels);
+    ns_call_create(slots[kNsSlotCreateTexture], &tex, device, dxt5 ? "wowbg3-icons" : "wowbg3-minimap", w, ht, 1, 0 /* RGBA8 */, levels);
     if (tex == nullptr) {
         g_uitex_fails.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -5754,11 +6555,59 @@ void uitex_load(void** ret, void* self, void const* uri, void* device) {
     }
 }
 
+#if defined(__aarch64__)
+// The two functions Noesis calls through our copy of the provider's vtable, in arm64's own form (see ns_call_*).
+NsTextureInfo uitex_get_info_entry(void* self, void const* uri) {
+    NsTextureInfo r;
+    uitex_get_info(&r, self, uri);
+    return r;
+}
+NsPtrRet uitex_load_entry(void* self, void const* uri, void* device) {
+    NsPtrRet r;
+    uitex_load(&r.p, self, uri, device);
+    return r;
+}
+#define UITEX_INFO_ENTRY uitex_get_info_entry
+#define UITEX_LOAD_ENTRY uitex_load_entry
+#elif defined(_WIN32)
+// MSVC's form: `this`, then the hidden pointer, which comes back in rax.
+NsTextureInfo* uitex_get_info_entry(void* self, NsTextureInfo* ret, void const* uri) {
+    uitex_get_info(ret, self, uri);
+    return ret;
+}
+void** uitex_load_entry(void* self, void** ret, void const* uri, void* device) {
+    uitex_load(ret, self, uri, device);
+    return ret;
+}
+#define UITEX_INFO_ENTRY uitex_get_info_entry
+#define UITEX_LOAD_ENTRY uitex_load_entry
+#else
+#define UITEX_INFO_ENTRY uitex_get_info
+#define UITEX_LOAD_ENTRY uitex_load
+#endif
+
 void* uitex_current_provider() {
+#if defined(__APPLE__)
+    // Noesis::VGL::GetTextureProvider(): adrp x8, <page>; ldr x0, [x8, #<off>]; ret. Checked, then called: it reads
+    // one global and nothing else.
+    static const std::uintptr_t get = [] {
+        const std::uintptr_t at = ns_symbol("__ZN6Noesis3VGL18GetTextureProviderEv");
+        constexpr std::uint32_t want[] = {0x90000008u, 0xf9400100u, 0xd65f03c0u};
+        constexpr std::uint32_t mask[] = {0x9f00001fu, 0xffc003ffu, 0xffffffffu};
+        return ns_words(at, want, mask, 3) ? at : 0;
+    }();
+    return get != 0 ? reinterpret_cast<void* (*)()>(get)() : nullptr;
+#elif defined(_WIN32)
+    // The global Noesis's SetTextureProvider stores and its GetTextureProvider reads (wowbg3_win_engine.h).
+    if (win_engine().NsProviderGlobal == 0) return nullptr;
+    void* p = nullptr;
+    return safe_read((void const*)(win_image() + win_engine().NsProviderGlobal), &p, sizeof(p)) ? p : nullptr;
+#else
     if (!code_at(kNsGetTexProvider, kNsGetTexProviderCode, sizeof(kNsGetTexProviderCode))) return nullptr;
     // mov rax, [rip + 0x280d839] at +0: the global sits at +7 + 0x280d839.
     void* p = nullptr;
     return safe_read((void const*)(g_api.LoadBias() + kNsGetTexProvider + 7 + 0x280d839), &p, sizeof(p)) ? p : nullptr;
+#endif
 }
 
 // mode 1: install on the current provider (again if BG3 made a new one), 0: put BG3's vtable back,
@@ -5766,6 +6615,9 @@ void* uitex_current_provider() {
 // call installed it, F1 the last texture's time in LoadTexture (ms, render thread), F2 the longest.
 bool ui_textures(Out& o, int mode) {
     void* p = uitex_current_provider();
+#if defined(_WIN32)
+    if (p == nullptr && win_engine().NsWhy != nullptr) return fail(o, 1100, win_engine().NsWhy);
+#endif
     if (p == nullptr) return fail(o, 1100, "no Noesis texture provider (or the code changed)");
     void* const* vptr = nullptr;
     if (!safe_read(p, &vptr, sizeof(vptr)) || vptr == nullptr) return fail(o, 1101, "provider unreadable");
@@ -5774,17 +6626,16 @@ bool ui_textures(Out& o, int mode) {
         void* copy[kNsVtCopy] = {};
         if (!safe_read(vptr - 2, copy, sizeof(copy))) return fail(o, 1102, "provider vtable unreadable");
         const std::uintptr_t bias = g_api.LoadBias();
-        if ((std::uintptr_t)copy[2 + 3] != bias + kNsToString || (std::uintptr_t)copy[2 + 4] != bias + kNsEquals
-            || copy[2 + kNsSlotGetInfo] == nullptr || copy[2 + kNsSlotLoad] == nullptr) {
+        if (!ns_base_object(copy + 2) || copy[2 + kNsSlotGetInfo] == nullptr || copy[2 + kNsSlotLoad] == nullptr) {
             return fail(o, 1103, "provider vtable is not a Noesis TextureProvider's");
         }
         if (g_uitex_provider != nullptr && g_uitex_provider != p) {
             logf("wowbg3 ui textures: a new texture provider %p (was %p)", p, g_uitex_provider);
         }
-        g_uitex_orig_info = reinterpret_cast<NsGetInfoFn>(copy[2 + kNsSlotGetInfo]);
-        g_uitex_orig_load = reinterpret_cast<NsLoadFn>(copy[2 + kNsSlotLoad]);
-        copy[2 + kNsSlotGetInfo] = reinterpret_cast<void*>(&uitex_get_info);
-        copy[2 + kNsSlotLoad] = reinterpret_cast<void*>(&uitex_load);
+        g_uitex_orig_info = copy[2 + kNsSlotGetInfo];
+        g_uitex_orig_load = copy[2 + kNsSlotLoad];
+        copy[2 + kNsSlotGetInfo] = reinterpret_cast<void*>(&UITEX_INFO_ENTRY);
+        copy[2 + kNsSlotLoad] = reinterpret_cast<void*>(&UITEX_LOAD_ENTRY);
         std::memcpy(g_uitex_vt, copy, sizeof(copy));
         g_uitex_provider = p;
         g_uitex_orig_vptr = vptr;
@@ -5831,9 +6682,9 @@ namespace {
 // of the same id starts with the default listeners again). Silence.lua decides which objects are a
 // stand-in's.
 
-constexpr char kAkSetListenersCode[] =
+[[maybe_unused]] constexpr char kAkSetListenersCode[] =
     "803dxxxxxxxx000f84xxxxxxxx415741565389d38d04dd1c0000000fb7d0488b0dxxxxxxxxb81f00";
-constexpr char kAkResetListenersCode[] = "803dxxxxxxxx007436534889fbe8xxxxxxxx0fb7d0488b3dxxxxxxxxbe11000000e8";
+[[maybe_unused]] constexpr char kAkResetListenersCode[] = "803dxxxxxxxx007436534889fbe8xxxxxxxx0fb7d0488b3dxxxxxxxxbe11000000e8";
 using AkSetListenersFn = int (*)(std::uint64_t, std::uint64_t const*, std::uint32_t);
 using AkResetListenersFn = int (*)(std::uint64_t);
 struct SoundMute {
@@ -5852,6 +6703,23 @@ bool sound_mute_resolve(char const** why) {
     if (g_mute.Tried) return (*why = g_mute.Why), false;
     g_mute.Tried = true;
     auto off = [&](char const* w) { g_mute.Why = w; *why = w; return false; };
+#if defined(__APPLE__)
+    // The macOS game names both (its AkGameObjectID is unsigned long long: y where Linux has m). Found by
+    // name is the answer there, as for every macOS target; the x86 bytes below identify the Linux functions.
+    if (g_api.GameSymbol == nullptr) return off("the extender's symbol lookup is not exported");
+    const std::uintptr_t bias = 0;
+    const std::uintptr_t set = g_api.GameSymbol("__ZN2AK11SoundEngine12SetListenersEyPKyj");
+    const std::uintptr_t reset = g_api.GameSymbol("__ZN2AK11SoundEngine23ResetListenersToDefaultEy");
+    if (set == 0 || reset == 0) return off("Wwise's listener functions are not in the game's symbols");
+#elif defined(_WIN32)
+    // The Windows game exports Wwise's API by its MSVC names (bg3.exe's export table), the one place it names
+    // anything of its own; the address is the answer, as on macOS.
+    HMODULE exe = ::GetModuleHandleW(nullptr);
+    const std::uintptr_t bias = 0;
+    const auto set = reinterpret_cast<std::uintptr_t>(::GetProcAddress(exe, "?SetListeners@SoundEngine@AK@@YA?AW4AKRESULT@@_KPEB_KI@Z"));
+    const auto reset = reinterpret_cast<std::uintptr_t>(::GetProcAddress(exe, "?ResetListenersToDefault@SoundEngine@AK@@YA?AW4AKRESULT@@_K@Z"));
+    if (set == 0 || reset == 0) return off("Wwise's listener functions are not in bg3.exe's exports");
+#else
     using ResolveFn = std::uintptr_t (*)(char const*);
     auto resolve = reinterpret_cast<ResolveFn>(::dlsym(RTLD_DEFAULT, "_ZN5bg3le14resolve_symbolEPKc"));
     if (resolve == nullptr || g_api.LoadBias == nullptr) return off("bg3le's symbol resolver is not exported");
@@ -5863,6 +6731,7 @@ bool sound_mute_resolve(char const** why) {
     if (!code_is(bias + reset, kAkResetListenersCode, nullptr)) {
         return off("AK::SoundEngine::ResetListenersToDefault differs from the known build");
     }
+#endif
     g_mute.Set = reinterpret_cast<AkSetListenersFn>(bias + set);
     g_mute.Reset = reinterpret_cast<AkResetListenersFn>(bias + reset);
     logf("sound mute: Wwise SetListeners bg3+%#zx, ResetListenersToDefault bg3+%#zx", (std::size_t)set, (std::size_t)reset);
@@ -5907,6 +6776,9 @@ bool sound_mute(Out& o, bool client, std::uint64_t object, int mode) {
 // program counter and the return addresses on its stack that point into bg3 or this plugin; addr2line
 // -f -C -e bin/bg3 on the bg3+ offsets names the functions). The beat after a gap logs its length.
 // Every server op of this plugin that takes 1 ms or more is logged with its time (channel_call).
+// On Windows the same watchdog takes the thread's state from NtQuerySystemInformation and its stack by suspending
+// it and unwinding a copy (frames bg3+rva, by its own unwind tables); macOS from Mach: thread_info for the states,
+// thread_suspend and the thread's frame chain for its stack (frames bg3+offset from its Mach-O header).
 // WOWBG3_STALL_TRACE=0 turns the watchdog off; the op timing stays.
 
 constexpr double kStallS = 0.75;        // no server tick for this long: a stall
@@ -5940,6 +6812,24 @@ struct StallSample {
 StallSample g_sample;
 std::atomic<int> g_sample_want{0};
 
+std::uint64_t server_ray_calls() {
+    SceneSwap& s = g_scene[0];
+    std::uint64_t n = 0;
+    for (auto const& c : s.Stats.Calls) n += c.load(std::memory_order_relaxed);
+    for (auto const& c : s.SweepCalls) n += c.load(std::memory_order_relaxed);
+    return n;
+}
+
+// One watchdog for every system (stall_watch, after the three arms): the beats, when a stall starts and ends, how
+// often it samples. Each system brings only its OS calls, under the same names:
+//   StallRows                    every thread's CPU time (and state) at one moment
+//   stall_os_start()             finds the game's image and this plugin's, logs "server stall trace: watching (...)"
+//   stall_rows_begin(rows, names)  the rows at the start of a stall
+//   stall_sample(...)            one sample: the thread line, then its stack ("server stall stack (...)")
+#if !defined(__APPLE__) && !defined(_WIN32)
+// The watchdog on Linux: it reads /proc/self/task and samples the server thread's stack with a
+// real-time signal. Windows samples the thread its own way (suspend it, read its context, unwind a copy of its
+// stack), macOS by Mach (suspend it, read its registers, walk its frame pointers): their arms follow this one.
 // On the server thread, in a signal: reads its own stack only, no lock, no allocation.
 void stall_sample_handler(int, siginfo_t*, void* ctx) {
     auto const* uc = static_cast<ucontext_t const*>(ctx);
@@ -6050,14 +6940,6 @@ std::string code_name(std::uintptr_t a) {
         }
     }
     return buf;
-}
-
-std::uint64_t server_ray_calls() {
-    SceneSwap& s = g_scene[0];
-    std::uint64_t n = 0;
-    for (auto const& c : s.Stats.Calls) n += c.load(std::memory_order_relaxed);
-    for (auto const& c : s.SweepCalls) n += c.load(std::memory_order_relaxed);
-    return n;
 }
 
 // One sample of a stalled server thread: two or three log lines.
@@ -6178,7 +7060,10 @@ void stall_sample(double since, std::unordered_map<long, std::uint64_t>& prev, s
     }
 }
 
-void stall_watch() {
+using StallRows = std::unordered_map<long, std::uint64_t>;
+void stall_rows_begin(StallRows& rows, std::unordered_map<long, std::string>& names) { all_tasks(rows, names); }
+
+void stall_os_start() {
     ::dl_iterate_phdr(stall_ranges, nullptr);
     // A real-time signal nobody handles carries the stack sample request.
     for (int sig = SIGRTMIN + 4; sig <= SIGRTMAX - 2 && g_stall.Signal.load() == 0; ++sig) {
@@ -6193,14 +7078,668 @@ void stall_watch() {
     logf("server stall trace: watching (bg3 text %#zx..%#zx, wowbg3 %#zx..%#zx, sample signal %d)",
          (std::size_t)(g_stall.ExeLo - g_stall.ExeBias), (std::size_t)(g_stall.ExeHi - g_stall.ExeBias),
          (std::size_t)(g_stall.SelfLo - g_stall.SelfBias), (std::size_t)(g_stall.SelfHi - g_stall.SelfBias), g_stall.Signal.load());
+}
+#endif  // Linux
+
+#ifdef _WIN32
+// The watchdog on Windows: the same beats, samples and log lines as on Linux. What Linux reads from /proc comes from
+// NtQuerySystemInformation (each thread's CPU time, scheduler state and wait reason) and GetThreadDescription (its
+// name). The stack sample suspends the server thread and, while it is held, takes only its registers
+// (GetThreadContext) and a copy of its stack from the stack pointer up: no allocation, no log, no lock, nothing that
+// could wait on something the held thread owns (the heap's lock, the loader's). Once it runs on, the copy is unwound
+// by the images' own unwind tables (RtlLookupFunctionEntry, RtlVirtualUnwind), so the frames are the real call chain,
+// not a scan for return-address-looking words. Frames are named module+rva (bg3 = the game's image, wowbg3 = this
+// plugin, other modules by file name), as the Linux frames are bg3+offset.
+
+// The records NtQuerySystemInformation(SystemProcessInformation) writes (winternl.h's layout, x64), declared here so
+// winternl.h and the extender's headers never meet. A process record is 0x100 bytes; its threads follow it.
+struct NtThreadRecord {
+    LARGE_INTEGER KernelTime, UserTime, CreateTime;  // 100 ns
+    ULONG WaitTime;
+    PVOID StartAddress;
+    HANDLE UniqueProcess, UniqueThread;
+    LONG Priority, BasePriority;
+    ULONG ContextSwitches, ThreadState, WaitReason;
+};
+static_assert(sizeof(NtThreadRecord) == 0x50, "SYSTEM_THREAD_INFORMATION is 0x50 bytes on x64");
+struct NtProcessRecord {
+    ULONG NextEntryOffset, NumberOfThreads;
+    BYTE Reserved1[48];
+    USHORT NameLength, NameMax;
+    PWSTR NameBuffer;
+    LONG BasePriority;
+    HANDLE UniqueProcessId;
+    BYTE Rest[0x100 - 0x58];
+};
+static_assert(sizeof(NtProcessRecord) == 0x100, "SYSTEM_PROCESS_INFORMATION is 0x100 bytes on x64");
+static_assert(offsetof(NtProcessRecord, UniqueProcessId) == 0x50, "SYSTEM_PROCESS_INFORMATION.UniqueProcessId");
+// NtQueryInformationThread(ThreadBasicInformation): THREAD_BASIC_INFORMATION.
+struct NtThreadBasic {
+    LONG ExitStatus;
+    PVOID TebBaseAddress;
+    HANDLE UniqueProcess, UniqueThread;
+    ULONG_PTR AffinityMask;
+    LONG Priority, BasePriority;
+};
+static_assert(sizeof(NtThreadBasic) == 0x30, "THREAD_BASIC_INFORMATION is 0x30 bytes on x64");
+
+using NtQuerySystemInformationFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+using NtQueryInformationThreadFn = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+using GetThreadDescriptionFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+
+constexpr std::size_t kStackCopy = 256 * 1024;  // bytes of the stack copied from the stack pointer up (as Linux scans)
+constexpr int kWinFrames = 48;                  // frames kept per sample (the pc and return addresses)
+
+// One thread's row of NtQuerySystemInformation.
+struct WinThreadRow {
+    std::uint64_t Cpu = 0;  // kernel + user, 100 ns
+    ULONG State = ~0u, Wait = ~0u;
+};
+
+struct WinStall {
+    NtQuerySystemInformationFn QuerySystem = nullptr;
+    NtQueryInformationThreadFn QueryThread = nullptr;
+    GetThreadDescriptionFn Describe = nullptr;  // Windows 10 1607 on; without it the threads have no names
+    std::vector<std::uint8_t> Procs;            // NtQuerySystemInformation's buffer, kept between samples
+    HANDLE Thread = nullptr;                    // the server thread, opened for ThreadTid
+    long ThreadTid = 0;
+    NT_TIB const* Tib = nullptr;  // its TEB (which starts with its NT_TIB: the stack's base and limit)
+    char Exe[64] = "?";           // the game image's file name
+};
+WinStall g_win_stall;
+
+// What is taken while the server thread is held, in memory set aside before (only the watchdog touches it).
+struct WinCapture {
+    CONTEXT Ctx;               // 16-aligned, as winnt.h declares it
+    std::uintptr_t Sp = 0;     // where the copy starts in the thread's stack
+    std::size_t N = 0;         // bytes copied
+    DWORD Error = 0;           // GetLastError of a failed step
+    alignas(16) std::uint8_t Stack[kStackCopy + 4096];  // the tail stays zero: unwinder reads just past the copy land there
+};
+WinCapture g_win_capture;
+
+char const* win_thread_state(ULONG s) {
+    static char const* const names[] = {"initialized", "ready", "running", "standby", "terminated", "waiting",
+                                        "transition", "deferred ready", "gate waiting", "waiting for swap-in"};
+    return s < sizeof(names) / sizeof(names[0]) ? names[s] : "?";
+}
+
+// KWAIT_REASON: what a waiting thread waits on (UserRequest and WrAlertByThreadId are the user-mode waits: events,
+// critical sections and SRW locks, condition variables, WaitOnAddress).
+char const* win_wait_reason(ULONG w) {
+    static char const* const names[] = {
+        "Executive", "FreePage", "PageIn", "PoolAllocation", "DelayExecution", "Suspended", "UserRequest",
+        "WrExecutive", "WrFreePage", "WrPageIn", "WrPoolAllocation", "WrDelayExecution", "WrSuspended",
+        "WrUserRequest", "WrEventPair", "WrQueue", "WrLpcReceive", "WrLpcReply", "WrVirtualMemory", "WrPageOut",
+        "WrRendezvous", "WrKeyedEvent", "WrTerminated", "WrProcessInSwap", "WrCpuRateControl", "WrCalloutStack",
+        "WrKernel", "WrResource", "WrPushLock", "WrMutex", "WrQuantumEnd", "WrDispatchInt", "WrPreempted",
+        "WrYieldExecution", "WrFastMutex", "WrGuardedMutex", "WrRundown", "WrAlertByThreadId", "WrDeferredPreempt",
+        "WrPhysicalFault", "WrIoRing", "WrMdlCache"};
+    return w < sizeof(names) / sizeof(names[0]) ? names[w] : "?";
+}
+
+// Every thread of this process: CPU time, state, wait reason. False when Windows did not answer.
+bool win_threads(std::unordered_map<long, WinThreadRow>& rows) {
+    rows.clear();
+    WinStall& w = g_win_stall;
+    if (w.QuerySystem == nullptr) return false;
+    if (w.Procs.empty()) w.Procs.resize(1 << 20);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        ULONG need = 0;
+        const LONG st = w.QuerySystem(5 /* SystemProcessInformation */, w.Procs.data(), (ULONG)w.Procs.size(), &need);
+        if (st == (LONG)0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */) {
+            w.Procs.resize(std::max<std::size_t>((std::size_t)need + 65536, w.Procs.size() * 2));
+            continue;
+        }
+        if (st < 0) return false;
+        const std::uintptr_t pid = (std::uintptr_t)::GetCurrentProcessId();
+        for (std::size_t at = 0; at + sizeof(NtProcessRecord) <= w.Procs.size();) {
+            auto const* p = reinterpret_cast<NtProcessRecord const*>(w.Procs.data() + at);
+            if ((std::uintptr_t)p->UniqueProcessId == pid) {
+                if (at + sizeof(NtProcessRecord) + (std::size_t)p->NumberOfThreads * sizeof(NtThreadRecord) > w.Procs.size()) return false;
+                auto const* t = reinterpret_cast<NtThreadRecord const*>(p + 1);
+                for (ULONG k = 0; k < p->NumberOfThreads; ++k) {
+                    WinThreadRow& r = rows[(long)(std::uintptr_t)t[k].UniqueThread];
+                    r.Cpu = (std::uint64_t)(t[k].KernelTime.QuadPart + t[k].UserTime.QuadPart);
+                    r.State = t[k].ThreadState;
+                    r.Wait = t[k].WaitReason;
+                }
+                return true;
+            }
+            if (p->NextEntryOffset == 0) return false;
+            at += p->NextEntryOffset;
+        }
+        return false;
+    }
+    return false;
+}
+
+// A thread's name (SetThreadDescription's), "?" when it has none; kept in `names` for the stall.
+std::string const& win_thread_name(long tid, std::unordered_map<long, std::string>& names) {
+    auto it = names.find(tid);
+    if (it != names.end()) return it->second;
+    std::string name = "?";
+    if (g_win_stall.Describe != nullptr) {
+        if (HANDLE h = ::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)tid)) {
+            PWSTR d = nullptr;
+            if (SUCCEEDED(g_win_stall.Describe(h, &d)) && d != nullptr) {
+                char buf[96];
+                if (d[0] != 0 && ::WideCharToMultiByte(CP_UTF8, 0, d, -1, buf, sizeof(buf), nullptr, nullptr) > 0) name = buf;
+                ::LocalFree(d);
+            }
+            ::CloseHandle(h);
+        }
+    }
+    return names.emplace(tid, std::move(name)).first->second;
+}
+
+// The server thread, opened (again when the beats come from another thread), and its TEB. False: no stack sample.
+bool win_server_thread(long tid) {
+    WinStall& w = g_win_stall;
+    if (tid == w.ThreadTid && w.Thread != nullptr) return true;
+    if (w.Thread != nullptr) ::CloseHandle(w.Thread);
+    w.Thread = nullptr;
+    w.Tib = nullptr;
+    w.ThreadTid = tid;
+    if (tid == 0 || tid == (long)::GetCurrentThreadId() || w.QueryThread == nullptr) return false;
+    HANDLE h = ::OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, (DWORD)tid);
+    if (h == nullptr) return false;
+    NtThreadBasic basic{};
+    if (w.QueryThread(h, 0 /* ThreadBasicInformation */, &basic, sizeof(basic), nullptr) < 0 || basic.TebBaseAddress == nullptr
+        || (long)(std::uintptr_t)basic.UniqueThread != tid) {
+        ::CloseHandle(h);
+        return false;
+    }
+    w.Thread = h;
+    w.Tib = static_cast<NT_TIB const*>(basic.TebBaseAddress);
+    return true;
+}
+
+// Holds the server thread for its registers and a copy of its stack. Between SuspendThread and ResumeThread there are
+// only system calls, reads of its TEB and one copy of memory it cannot free while held; nothing that allocates, locks
+// or logs. 0 when taken; else which step failed (1 suspend, 2 context, 3 stack pointer outside the stack), with Error.
+int win_capture(HANDLE h, NT_TIB const* tib) {
+    WinCapture& c = g_win_capture;
+    c.N = 0;
+    c.Error = 0;
+    if (::SuspendThread(h) == (DWORD)-1) {
+        c.Error = ::GetLastError();
+        return 1;
+    }
+    int why = 0;
+    c.Ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    // GetThreadContext also waits until the suspension has happened (SuspendThread only asks for it), and fails for a
+    // thread that has ended, whose TEB is gone: the TEB is read only after it succeeded.
+    if (!::GetThreadContext(h, &c.Ctx)) {
+        c.Error = ::GetLastError();
+        why = 2;
+    } else {
+        const std::uintptr_t sp = (std::uintptr_t)c.Ctx.Rsp;
+        const std::uintptr_t base = (std::uintptr_t)tib->StackBase, limit = (std::uintptr_t)tib->StackLimit;
+        if (sp < limit || sp >= base) {  // [StackLimit, StackBase) is committed; the guard page is below it
+            why = 3;
+        } else {
+            c.Sp = sp;
+            c.N = std::min<std::size_t>(base - sp, kStackCopy);
+            std::memcpy(c.Stack, reinterpret_cast<void const*>(sp), c.N);
+        }
+    }
+    ::ResumeThread(h);
+    return why;
+}
+
+// RtlVirtualUnwind behind a fault guard: a frame whose saves lie outside the copy (or a bad table) ends the walk
+// instead of the game. Its reads happen in the call, which is what an SEH guard catches without asynchronous unwinding.
+bool win_virtual_unwind(DWORD64 image, PRUNTIME_FUNCTION fn, CONTEXT* ctx) {
+    __try {
+        PVOID handler = nullptr;
+        DWORD64 frame = 0;
+        ::RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, ctx->Rip, fn, ctx, &handler, &frame, nullptr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Unwinds the copy taken by win_capture (the thread runs on meanwhile). The unwinder's stack reads must land in the
+// copy, so the stack pointer, every register and every word of the copy that points into the copied range are moved
+// by the copy's offset first (frame pointers, saved rbp). frames[0] is the pc, then each return address. `end` says
+// why the walk stopped.
+int win_unwind(std::uintptr_t* frames, int cap, char const** end) {
+    WinCapture& c = g_win_capture;
+    const std::uintptr_t lo = c.Sp, hi = c.Sp + c.N, copy = (std::uintptr_t)c.Stack, copyEnd = copy + c.N;
+    for (std::size_t p = 0; p + 8 <= c.N; p += 8) {
+        std::uintptr_t v;
+        std::memcpy(&v, c.Stack + p, 8);
+        if (v >= lo && v < hi) {
+            v = v - lo + copy;
+            std::memcpy(c.Stack + p, &v, 8);
+        }
+    }
+    CONTEXT ctx = c.Ctx;
+    DWORD64* regs[] = {&ctx.Rax, &ctx.Rcx, &ctx.Rdx, &ctx.Rbx, &ctx.Rsp, &ctx.Rbp, &ctx.Rsi, &ctx.Rdi,
+                       &ctx.R8,  &ctx.R9,  &ctx.R10, &ctx.R11, &ctx.R12, &ctx.R13, &ctx.R14, &ctx.R15};
+    for (DWORD64* r : regs) {
+        if (*r >= lo && *r < hi) *r = *r - lo + copy;
+    }
+    int n = 0;
+    frames[n++] = (std::uintptr_t)ctx.Rip;
+    *end = "frame limit";
+    while (n < cap) {
+        if (ctx.Rsp < copy || ctx.Rsp + 8 > copyEnd) {
+            *end = "end of the stack copy";
+            break;
+        }
+        const DWORD64 sp = ctx.Rsp;
+        DWORD64 image = 0;
+        PRUNTIME_FUNCTION fn = ::RtlLookupFunctionEntry(ctx.Rip, &image, nullptr);
+        if (fn == nullptr) {
+            // Without unwind data only a leaf function (no frame, nothing saved) is walked past, and only one can be
+            // the innermost frame: its return address is on top of the stack. Further out it is code without tables.
+            if (n > 1) {
+                *end = "code without unwind data";
+                break;
+            }
+            std::memcpy(&ctx.Rip, reinterpret_cast<void const*>(ctx.Rsp), 8);
+            ctx.Rsp += 8;
+        } else if (!win_virtual_unwind(image, fn, &ctx)) {
+            *end = "unwind fault";
+            break;
+        }
+        if (ctx.Rip == 0) {
+            *end = "outermost frame";
+            break;
+        }
+        if (ctx.Rsp <= sp) {
+            *end = "stack pointer did not move out";
+            break;
+        }
+        frames[n++] = (std::uintptr_t)ctx.Rip;
+    }
+    return n;
+}
+
+// The image an address is in, named as the Linux arm names its frames: bg3+rva, wowbg3+rva, else file+rva.
+std::string code_name(std::uintptr_t a) {
+    char buf[160];
+    if (a >= g_stall.ExeLo && a < g_stall.ExeHi) {
+        std::snprintf(buf, sizeof(buf), "bg3+%#zx", (std::size_t)(a - g_stall.ExeBias));
+    } else if (a >= g_stall.SelfLo && a < g_stall.SelfHi) {
+        std::snprintf(buf, sizeof(buf), "wowbg3+%#zx", (std::size_t)(a - g_stall.SelfBias));
+    } else {
+        HMODULE m = nullptr;
+        wchar_t w[MAX_PATH];
+        char file[MAX_PATH];
+        if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(a), &m)
+            && ::GetModuleFileNameW(m, w, MAX_PATH) != 0
+            && ::WideCharToMultiByte(CP_UTF8, 0, w, -1, file, sizeof(file), nullptr, nullptr) > 0) {
+            char const* base = std::strrchr(file, '\\');
+            base = base != nullptr ? base + 1 : file;
+            std::snprintf(buf, sizeof(buf), "%s+%#zx", base, (std::size_t)(a - (std::uintptr_t)m));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%#zx", (std::size_t)a);
+        }
+    }
+    return buf;
+}
+
+// The game's image and this plugin's, whole (their rva names the frames).
+void win_ranges() {
+    auto image = [](HMODULE m, std::uintptr_t& lo, std::uintptr_t& hi, std::uintptr_t& bias) {
+        if (m == nullptr) return;
+        auto const* bytes = reinterpret_cast<std::uint8_t const*>(m);
+        auto const* nt = reinterpret_cast<IMAGE_NT_HEADERS64 const*>(bytes + reinterpret_cast<IMAGE_DOS_HEADER const*>(m)->e_lfanew);
+        lo = bias = (std::uintptr_t)m;
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    };
+    HMODULE exe = ::GetModuleHandleW(nullptr), self = nullptr;
+    image(exe, g_stall.ExeLo, g_stall.ExeHi, g_stall.ExeBias);
+    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             reinterpret_cast<LPCWSTR>(&win_ranges), &self)) {
+        image(self, g_stall.SelfLo, g_stall.SelfHi, g_stall.SelfBias);
+    }
+    wchar_t w[MAX_PATH];
+    char file[MAX_PATH];
+    if (::GetModuleFileNameW(exe, w, MAX_PATH) != 0 && ::WideCharToMultiByte(CP_UTF8, 0, w, -1, file, sizeof(file), nullptr, nullptr) > 0) {
+        char const* base = std::strrchr(file, '\\');
+        std::snprintf(g_win_stall.Exe, sizeof(g_win_stall.Exe), "%s", base != nullptr ? base + 1 : file);
+    }
+}
+
+// One sample of a stalled server thread: two or more log lines, as on Linux.
+void stall_sample(double since, std::unordered_map<long, WinThreadRow>& prev, std::unordered_map<long, std::string>& names,
+                  double& prevAt, std::uint64_t& prevRays) {
+    const long tid = g_stall.Tid.load();
+    const double now = mono_seconds();
+    std::unordered_map<long, WinThreadRow> cur;
+    win_threads(cur);
+    const double dt = std::max(1e-3, now - prevAt);
+    auto share = [&](long t) {
+        auto a = cur.find(t), b = prev.find(t);
+        if (a == cur.end() || b == prev.end() || a->second.Cpu < b->second.Cpu) return 0;
+        return (int)std::lround(100.0 * (double)(a->second.Cpu - b->second.Cpu) * 1e-7 / dt);
+    };
+    WinThreadRow self;
+    if (auto it = cur.find(tid); it != cur.end()) self = it->second;
+    // The three busiest other threads over the interval.
+    std::vector<std::pair<int, long>> busy;
+    for (auto const& [t, r] : cur) {
+        if (t != tid) busy.push_back({share(t), t});
+    }
+    std::sort(busy.begin(), busy.end(), [](auto const& x, auto const& y) { return x.first > y.first; });
+    std::string others;
+    for (std::size_t i = 0; i < busy.size() && i < 3; ++i) {
+        char one[128];
+        std::snprintf(one, sizeof(one), "%s%s %ld %d%%", i ? ", " : "", win_thread_name(busy[i].second, names).c_str(), busy[i].second,
+                      busy[i].first);
+        others += one;
+    }
+    const bool waiting = self.State == 5;
+    const std::uint64_t rays = server_ray_calls();
+    logf("server stall +%.1f s: thread %ld (%s) state %s, cpu %d%%, wait %s; raycasts through our hooks +%llu; busiest others: %s",
+         since, tid, win_thread_name(tid, names).c_str(), win_thread_state(self.State), share(tid),
+         waiting ? win_wait_reason(self.Wait) : "-", (unsigned long long)(rays - prevRays), others.c_str());
+    prevRays = rays;
+    prev.swap(cur);
+    prevAt = now;
+    // The stack sample: held, copied, let go, then unwound.
+    if (!win_server_thread(tid)) {
+        logf("server stall: no stack sample (thread %ld could not be opened: error %lu)", tid, (unsigned long)::GetLastError());
+        return;
+    }
+    if (const int why = win_capture(g_win_stall.Thread, g_win_stall.Tib); why != 0) {
+        logf("server stall: no stack sample (%s: error %lu)",
+             why == 1 ? "SuspendThread failed" : why == 2 ? "GetThreadContext failed" : "its stack pointer is outside its stack",
+             (unsigned long)g_win_capture.Error);
+        return;
+    }
+    std::uintptr_t frames[kWinFrames];
+    char const* end = "?";
+    const int n = win_unwind(frames, kWinFrames, &end);
+    std::string line = std::string("server stall stack (") + (waiting ? "blocked" : "running") + "): pc " + code_name(frames[0]) + ", returns";
+    for (int i = 1; i < n; ++i) {
+        line += ((i - 1) % 12 == 0 && i > 1 ? "\n" : " ") + code_name(frames[i]);
+    }
+    line += std::string(" (") + end + ")";
+    std::size_t at = 0;
+    for (int part = 0; at < line.size(); ++part) {
+        const std::size_t nl = line.find('\n', at);
+        const std::string piece = line.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        logf("%s%s", part ? "server stall stack (more):" : "", piece.c_str());
+        at = nl == std::string::npos ? line.size() : nl + 1;
+    }
+}
+
+using StallRows = std::unordered_map<long, WinThreadRow>;
+void stall_rows_begin(StallRows& rows, std::unordered_map<long, std::string>& names) {
+    names.clear();  // thread ids are reused; names are looked up again per stall
+    win_threads(rows);
+}
+
+void stall_os_start() {
+    WinStall& w = g_win_stall;
+    if (HMODULE nt = ::GetModuleHandleW(L"ntdll.dll")) {
+        w.QuerySystem = reinterpret_cast<NtQuerySystemInformationFn>(reinterpret_cast<void*>(::GetProcAddress(nt, "NtQuerySystemInformation")));
+        w.QueryThread = reinterpret_cast<NtQueryInformationThreadFn>(reinterpret_cast<void*>(::GetProcAddress(nt, "NtQueryInformationThread")));
+    }
+    if (HMODULE k = ::GetModuleHandleW(L"kernel32.dll")) {
+        w.Describe = reinterpret_cast<GetThreadDescriptionFn>(reinterpret_cast<void*>(::GetProcAddress(k, "GetThreadDescription")));
+    }
+    win_ranges();
+    logf("server stall trace: watching (bg3 = %s, image %#zx bytes; wowbg3 image %#zx bytes; sampler: suspend, copy the stack,"
+         " unwind%s%s)",
+         w.Exe, (std::size_t)(g_stall.ExeHi - g_stall.ExeLo), (std::size_t)(g_stall.SelfHi - g_stall.SelfLo),
+         w.QuerySystem == nullptr ? "; no NtQuerySystemInformation: no thread states" : "",
+         w.QueryThread == nullptr ? "; no NtQueryInformationThread: no stack samples" : "");
+}
+#endif  // Windows
+
+#ifdef __APPLE__
+// The watchdog on macOS: the same beats, samples and log lines. What Linux reads from /proc comes from Mach:
+// task_threads and thread_info(THREAD_EXTENDED_INFO) give each thread's CPU time, run state and name, and
+// THREAD_IDENTIFIER_INFO its id (the one pthread_threadid_np gives, which op 70 keeps). The stack sample suspends the
+// server thread (thread_suspend) and, while it is held, takes its registers (thread_get_state) and walks its frame
+// pointers inside its own stack (macOS on arm64 always keeps the frame chain: x29 points at {caller's x29, return
+// address}); no allocation, no lock, no log in between. Then it runs on (thread_resume). Frames are named
+// bg3+offset from the game's Mach-O header (the nm address is 0x100000000 + that), wowbg3+offset, else
+// library:symbol+offset; the pc also by the game's own symbol (the Mac game keeps its symbol table).
+
+struct MacThreadRow {
+    std::uint64_t Cpu = 0;  // user + system, ns
+    int State = 0;          // TH_STATE_*
+};
+using StallRows = std::unordered_map<long, MacThreadRow>;
+constexpr int kMacFrames = 48;  // frames kept per sample (the pc, then each return address)
+
+char const* mac_thread_state(int s) {
+    switch (s) {
+    case TH_STATE_RUNNING: return "running";
+    case TH_STATE_STOPPED: return "stopped";
+    case TH_STATE_WAITING: return "waiting";
+    case TH_STATE_UNINTERRUPTIBLE: return "uninterruptible";
+    case TH_STATE_HALTED: return "halted";
+    default: return "?";
+    }
+}
+
+// Every thread of this process: CPU time, state; their names into `names`.
+void mac_threads(StallRows& rows, std::unordered_map<long, std::string>& names) {
+    rows.clear();
+    thread_act_array_t list = nullptr;
+    mach_msg_type_number_t n = 0;
+    if (::task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return;
+    for (mach_msg_type_number_t i = 0; i < n; ++i) {
+        thread_identifier_info_data_t id{};
+        mach_msg_type_number_t c1 = THREAD_IDENTIFIER_INFO_COUNT;
+        thread_extended_info_data_t ext{};
+        mach_msg_type_number_t c2 = THREAD_EXTENDED_INFO_COUNT;
+        if (::thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&id, &c1) == KERN_SUCCESS
+            && ::thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &c2) == KERN_SUCCESS) {
+            MacThreadRow& r = rows[(long)id.thread_id];
+            r.Cpu = ext.pth_user_time + ext.pth_system_time;
+            r.State = ext.pth_run_state;
+            ext.pth_name[sizeof(ext.pth_name) - 1] = 0;
+            names[(long)id.thread_id] = ext.pth_name[0] != 0 ? ext.pth_name : "?";
+        }
+        ::mach_port_deallocate(mach_task_self(), list[i]);
+    }
+    ::vm_deallocate(mach_task_self(), (vm_address_t)list, (vm_size_t)n * sizeof(thread_act_t));
+}
+
+void stall_rows_begin(StallRows& rows, std::unordered_map<long, std::string>& names) { mac_threads(rows, names); }
+
+// The __TEXT segment of a loaded image: [header, header + vmsize).
+std::uintptr_t mac_text_size(mach_header_64 const* h) {
+    auto const* lc = reinterpret_cast<load_command const*>(h + 1);
+    for (std::uint32_t i = 0; i < h->ncmds; ++i) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            auto const* seg = reinterpret_cast<segment_command_64 const*>(lc);
+            if (std::strncmp(seg->segname, "__TEXT", 16) == 0) return (std::uintptr_t)seg->vmsize;
+        }
+        lc = reinterpret_cast<load_command const*>(reinterpret_cast<char const*>(lc) + lc->cmdsize);
+    }
+    return 0;
+}
+
+// What is taken while the server thread is held (only the watchdog touches it).
+struct MacCapture {
+    std::uintptr_t Frames[kMacFrames] = {};
+    int N = 0;
+    char const* End = "?";
+    kern_return_t Error = KERN_SUCCESS;
+};
+MacCapture g_mac_capture;
+
+constexpr std::uintptr_t kMacCodeMask = 0x00007fffffffffffull;  // a return address without pointer-auth bits
+
+// Holds the thread for its registers and frame chain. Between thread_suspend and thread_resume: two Mach calls and
+// reads of its own stack inside [lo, hi), checked before each. 0 when taken; 1 suspend failed, 2 no registers.
+int mac_capture(thread_act_t th, std::uintptr_t lo, std::uintptr_t hi) {
+    MacCapture& c = g_mac_capture;
+    c.N = 0;
+    c.End = "?";
+    if ((c.Error = ::thread_suspend(th)) != KERN_SUCCESS) return 1;
+    arm_thread_state64_t st{};
+    mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
+    int why = 0;
+    if ((c.Error = ::thread_get_state(th, ARM_THREAD_STATE64, (thread_state_t)&st, &cnt)) != KERN_SUCCESS) {
+        why = 2;
+    } else {
+        const std::uintptr_t pc = (std::uintptr_t)arm_thread_state64_get_pc(st) & kMacCodeMask;
+        const std::uintptr_t lr = (std::uintptr_t)arm_thread_state64_get_lr(st) & kMacCodeMask;
+        std::uintptr_t fp = (std::uintptr_t)arm_thread_state64_get_fp(st);
+        c.Frames[c.N++] = pc;
+        // A leaf (a system call's stub, mostly) has no frame of its own: its caller is in lr only. Kept when it is not
+        // the first return address of the chain anyway.
+        std::uintptr_t first = 0;
+        if (fp >= lo && fp + 16 <= hi && (fp & 7) == 0) first = reinterpret_cast<std::uintptr_t const*>(fp)[1] & kMacCodeMask;
+        if (lr != 0 && lr != first) c.Frames[c.N++] = lr;
+        c.End = "frame limit";
+        while (c.N < kMacFrames) {
+            if (fp < lo || fp + 16 > hi || (fp & 7) != 0) {
+                c.End = fp == 0 ? "outermost frame" : "frame pointer outside its stack";
+                break;
+            }
+            auto const* f = reinterpret_cast<std::uintptr_t const*>(fp);
+            const std::uintptr_t next = f[0], ret = f[1] & kMacCodeMask;
+            if (ret == 0) {
+                c.End = "outermost frame";
+                break;
+            }
+            c.Frames[c.N++] = ret;
+            if (next <= fp) {
+                c.End = next == 0 ? "outermost frame" : "frame chain did not move out";
+                break;
+            }
+            fp = next;
+        }
+    }
+    ::thread_resume(th);
+    return why;
+}
+
+// bg3+offset, wowbg3+offset, else library:symbol+offset (dladdr). The pc gets the game's symbol too (demangled).
+std::string code_name(std::uintptr_t a, bool symbol = false) {
+    char buf[256];
+    Dl_info di{};
+    const bool found = ::dladdr(reinterpret_cast<void*>(a), &di) != 0;
+    if (a >= g_stall.ExeLo && a < g_stall.ExeHi) {
+        int k = std::snprintf(buf, sizeof(buf), "bg3+%#zx", (std::size_t)(a - g_stall.ExeBias));
+        if (symbol && found && di.dli_sname != nullptr) {
+            int st = 0;
+            char* dm = abi::__cxa_demangle(di.dli_sname, nullptr, nullptr, &st);
+            std::snprintf(buf + k, sizeof(buf) - (std::size_t)k, " (%.120s+%#zx)", st == 0 && dm != nullptr ? dm : di.dli_sname,
+                          (std::size_t)(a - (std::uintptr_t)di.dli_saddr));
+            std::free(dm);
+        }
+    } else if (a >= g_stall.SelfLo && a < g_stall.SelfHi) {
+        std::snprintf(buf, sizeof(buf), "wowbg3+%#zx", (std::size_t)(a - g_stall.SelfBias));
+    } else if (found && di.dli_fname != nullptr) {
+        char const* base = std::strrchr(di.dli_fname, '/');
+        base = base != nullptr ? base + 1 : di.dli_fname;
+        if (di.dli_sname != nullptr) {
+            std::snprintf(buf, sizeof(buf), "%s:%s+%#zx", base, di.dli_sname, (std::size_t)(a - (std::uintptr_t)di.dli_saddr));
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s+%#zx", base, (std::size_t)(a - (std::uintptr_t)di.dli_fbase));
+        }
+    } else {
+        std::snprintf(buf, sizeof(buf), "%#zx", (std::size_t)a);
+    }
+    return buf;
+}
+
+void stall_os_start() {
+    for (std::uint32_t i = 0, n = ::_dyld_image_count(); i < n; ++i) {
+        auto const* h = reinterpret_cast<mach_header_64 const*>(::_dyld_get_image_header(i));
+        if (h != nullptr && h->filetype == MH_EXECUTE) {
+            g_stall.ExeLo = g_stall.ExeBias = (std::uintptr_t)h;
+            g_stall.ExeHi = g_stall.ExeLo + mac_text_size(h);
+            break;
+        }
+    }
+    Dl_info self{};
+    if (::dladdr(reinterpret_cast<void*>(&stall_os_start), &self) != 0 && self.dli_fbase != nullptr) {
+        g_stall.SelfLo = g_stall.SelfBias = (std::uintptr_t)self.dli_fbase;
+        g_stall.SelfHi = g_stall.SelfLo + mac_text_size(static_cast<mach_header_64 const*>(self.dli_fbase));
+    }
+    logf("server stall trace: watching (bg3 text %#zx bytes, wowbg3 %#zx bytes; sampler: suspend, registers, frame chain)",
+         (std::size_t)(g_stall.ExeHi - g_stall.ExeLo), (std::size_t)(g_stall.SelfHi - g_stall.SelfLo));
+}
+
+// One sample of a stalled server thread: two or more log lines, as on Linux.
+void stall_sample(double since, StallRows& prev, std::unordered_map<long, std::string>& names, double& prevAt,
+                  std::uint64_t& prevRays) {
+    const long tid = g_stall.Tid.load();
+    const double now = mono_seconds();
+    StallRows cur;
+    mac_threads(cur, names);
+    const double dt = std::max(1e-3, now - prevAt);
+    auto share = [&](long t) {
+        auto a = cur.find(t), b = prev.find(t);
+        if (a == cur.end() || b == prev.end() || a->second.Cpu < b->second.Cpu) return 0;
+        return (int)std::lround(100.0 * (double)(a->second.Cpu - b->second.Cpu) * 1e-9 / dt);
+    };
+    MacThreadRow self;
+    if (auto it = cur.find(tid); it != cur.end()) self = it->second;
+    std::vector<std::pair<int, long>> busy;
+    for (auto const& [t, r] : cur) {
+        if (t != tid) busy.push_back({share(t), t});
+    }
+    std::sort(busy.begin(), busy.end(), [](auto const& x, auto const& y) { return x.first > y.first; });
+    std::string others;
+    for (std::size_t i = 0; i < busy.size() && i < 3; ++i) {
+        char one[128];
+        std::snprintf(one, sizeof(one), "%s%s %ld %d%%", i ? ", " : "", names[busy[i].second].c_str(), busy[i].second, busy[i].first);
+        others += one;
+    }
+    const std::uint64_t rays = server_ray_calls();
+    // The stack first (the pc says where it waits: the Mac's stand-in for Linux's syscall and wchan).
+    const pthread_t pt = (pthread_t)g_stall.Thread.load();
+    const thread_act_t th = pt != nullptr ? ::pthread_mach_thread_np(pt) : MACH_PORT_NULL;
+    const std::uintptr_t hi = pt != nullptr ? (std::uintptr_t)::pthread_get_stackaddr_np(pt) : 0;
+    const std::uintptr_t lo = hi - (pt != nullptr ? (std::uintptr_t)::pthread_get_stacksize_np(pt) : 0);
+    const int why = th == MACH_PORT_NULL ? 3 : mac_capture(th, lo, hi);
+    MacCapture const& c = g_mac_capture;
+    logf("server stall +%.1f s: thread %ld (%s) state %s, cpu %d%%, at %s; raycasts through our hooks +%llu; busiest others: %s",
+         since, tid, names[tid].c_str(), mac_thread_state(self.State), share(tid),
+         why == 0 && c.N > 0 ? code_name(c.Frames[0], true).c_str() : "?", (unsigned long long)(rays - prevRays), others.c_str());
+    prevRays = rays;
+    prev.swap(cur);
+    prevAt = now;
+    if (why != 0) {
+        logf("server stall: no stack sample (%s: %d)",
+             why == 1 ? "thread_suspend failed" : why == 2 ? "thread_get_state failed" : "no server thread to hold", (int)c.Error);
+        return;
+    }
+    std::string line = std::string("server stall stack (") + (self.State == TH_STATE_RUNNING ? "running" : "blocked") + "): pc "
+                       + code_name(c.Frames[0]) + ", returns";
+    for (int i = 1; i < c.N; ++i) {
+        line += ((i - 1) % 12 == 0 && i > 1 ? "\n" : " ") + code_name(c.Frames[i]);
+    }
+    line += std::string(" (") + c.End + ")";
+    std::size_t at = 0;
+    for (int part = 0; at < line.size(); ++part) {
+        const std::size_t nl = line.find('\n', at);
+        const std::string piece = line.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        logf("%s%s", part ? "server stall stack (more):" : "", piece.c_str());
+        at = nl == std::string::npos ? line.size() : nl + 1;
+    }
+}
+#endif  // macOS
+
+// The watchdog, one for all three systems (their arms above): while op 70 is armed and the beats stay away kStallS,
+// a stall; every kStallSampleS until they come back (op 70 logs the gap), at most kStallSamples samples.
+void stall_watch() {
+    stall_os_start();
     bool stalled = false;
     double stallBeat = 0, lastSample = 0, prevAt = 0;
     int samples = 0;
     std::uint64_t prevRays = 0;
-    std::unordered_map<long, std::uint64_t> prev;
+    StallRows prev;
     std::unordered_map<long, std::string> names;
     for (;;) {
-        ::usleep(100 * 1000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         const double now = mono_seconds(), beat = g_stall.Beat.load();
         const double since = now - beat;
         if (!stalled) {
@@ -6208,7 +7747,7 @@ void stall_watch() {
             stalled = true;
             stallBeat = beat;
             samples = 0;
-            all_tasks(prev, names);
+            stall_rows_begin(prev, names);
             prevAt = now;
             prevRays = server_ray_calls();
             lastSample = now;
@@ -6235,13 +7774,13 @@ void stall_watch() {
 }
 
 // Op 70 (server; the client answers too, unwatched): a.x 1 armed (the pool is out), 0 not.
-// R0 1 watched, R1 the sample signal (0 none).
+// R0 1 watched, R1 the sample signal (Linux; 0 none, and on Windows and macOS, which sample without one).
 bool server_beat(Out& o, bool client, float armed) {
     if (client) return true;
     const double now = mono_seconds();
     const double last = g_stall.Beat.exchange(now);
     const bool wasArmed = g_stall.Armed.exchange(armed != 0.0f);
-    g_stall.Tid.store(::syscall(SYS_gettid));
+    g_stall.Tid.store(thread_id());
     g_stall.Thread.store((unsigned long)::pthread_self());
     if (wasArmed && last > 0 && now - last >= kTickGapLogS) {
         const double opEnd = g_stall.LastOpEnd.load();
@@ -6592,11 +8131,14 @@ bool channel_op(int side, std::uint32_t op, glm::vec3 const& a, glm::vec3 const&
             }
             if (ids.empty()) return fail(o, 17, "pool-ids.txt lists no ids");
         }
-        // b.x 1 (0.2.9): the layers from pool-layers.txt (heights, whitespace separated), else a.x alone.
+        // b.x 1 (0.2.9): the layers from pool-layers-<side>.txt (heights, whitespace separated), else a.x
+        // alone. Each side reads only the file its own Lua wrote: both take the Pool command in the same tick,
+        // and one shared file could be read while the other side's SaveFile had emptied it.
         std::vector<float> layers;
         if (b.x == 1.0f) {
             std::vector<unsigned char> raw;
-            if (!read_file("pool-layers.txt", raw, 4096)) return fail(o, 17, "no pool-layers.txt");
+            const char* layersFile = client ? "pool-layers-client.txt" : "pool-layers-server.txt";
+            if (!read_file(layersFile, raw, 4096)) return fail(o, 17, client ? "no pool-layers-client.txt" : "no pool-layers-server.txt");
             raw.push_back(0);
             char const* q = reinterpret_cast<char const*>(raw.data());
             while (*q != 0 && (int)layers.size() < kPoolLayersMax) {
@@ -6606,7 +8148,7 @@ bool channel_op(int side, std::uint32_t op, glm::vec3 const& a, glm::vec3 const&
                 if (std::isfinite(v)) layers.push_back(v);
                 q = end;
             }
-            if (layers.empty()) return fail(o, 17, "pool-layers.txt lists no layers");
+            if (layers.empty()) return fail(o, 17, client ? "pool-layers-client.txt lists no layers" : "pool-layers-server.txt lists no layers");
         } else {
             layers.push_back(a.x);
         }
@@ -6767,7 +8309,53 @@ void publish_out() {
     }
 }
 
+#if defined(__APPLE__)
+// Seen on the Mac only, in some runs: BG3's sun shadows cover a whole figure that stands in the sun, and BG3's own
+// camera (CameraOff) lights it again, so BG3 shadowed for another camera than it drew with. BG3 fits its shadow
+// cascades from the view matrix the controller keeps, which it rebuilds through the getters only while the controller
+// is marked changed (the byte at +8, set when the camera entity's transform changes); the render view asks the
+// getters every frame. This says, once a client frame, whether that kept matrix and the pose served now have one eye:
+// the first sightings and then every 600th, so the next black figure names its cause in the log.
+void cam_kept_view_check() {
+    void* const controller = g_cam.Controller;
+    if (controller == nullptr || g_cam.Hold.load(std::memory_order_relaxed)) return;
+    glm::mat4 inv{};
+    std::uint8_t changed = 0;
+    if (!safe_read(cam_inv_view(controller), &inv, sizeof(inv))
+        || !safe_read(static_cast<char*>(controller) + 8, &changed, sizeof(changed))) {
+        return;
+    }
+    glm::vec3 served{};
+    const char* which = "BG3's own";
+    if (auto const* p = live_pose(controller)) {
+        served = p->Translate;
+        which = "the followed one";
+    } else if (auto const* p = clear_pose(controller)) {
+        served = p->Translate;
+        which = "ours";
+    } else {
+        glm::vec3 const* own = known_cam(controller).Translate(controller);
+        if (own == nullptr) return;
+        served = *own;
+    }
+    const glm::vec3 kept{inv[3]};
+    const float apart = glm::length(kept - served);
+    static std::uint64_t frames = 0, off = 0;
+    ++frames;
+    if (!(apart > 0.02f)) return;
+    if (++off <= 12 || off % 600 == 0) {
+        logf("camera: BG3's kept view has its eye %.2f m from the pose served (%s): kept %.2f %.2f %.2f, served %.2f %.2f %.2f, "
+             "marked changed %d (%llu of %llu frames so far)",
+             apart, which, kept.x, kept.y, kept.z, served.x, served.y, served.z, (int)changed, (unsigned long long)off,
+             (unsigned long long)frames);
+    }
+}
+#endif
+
 void frame(void*, double) {
+#if defined(__APPLE__)
+    cam_kept_view_check();
+#endif
     ++g_frames;
     g_set_frames = (int)std::min<std::uint64_t>(g_frames, 0x7fffffff);
     if (g_frames % 30 == 0) {
@@ -6822,6 +8410,65 @@ void* sym(char const* name) {
 
 }  // namespace
 
+// Where the graphics API's own buffer handle is in the engine's buffer objects, read by the mod as
+// Ext.Plugins.Get("wowbg3", "ib_native_at" | "vb_native_at" | "buf_native_at"): TavPlan.lua names a character's
+// buffers to the render plugin by that handle, the one a draw call or a copy gets. Three kinds of object:
+// rf::IndexBuffer, rf::VertexBuffer (a skinned mesh's vertex source is one too) and rf::Buffer (a skinned
+// mesh's blend weights), the last counted from the object SkinnedModelData points at.
+//   Vulkan (Linux): the index and vertex objects begin with the VkBuffer: 0; the blend weights' is 56 bytes in.
+//   Metal (macOS): rf::metal::GPUDevice::CreateIndexBuffer, CreateVertexBuffer and CreateBuffer each store what
+//     CreateBufferInternal returns, the id<MTLBuffer>, into the object they make: `bl CreateBufferInternal;
+//     str x0, [xN, #offset]`. The offset is read from that store (32, 32 and 0 in v4.76); without the two
+//     instructions: -1, and the mod names no buffer of that kind.
+// "vb_size_at": where a vertex buffer object holds its size in bytes, which TavPlan.lua checks a blend-shape face's
+// source by. Vulkan (Linux): 0x1c. Metal (macOS): -1, the object holds none (rf::metal::GPUDevice::CreateVertexBuffer
+// makes a 48-byte object and stores only the id<MTLBuffer> at +32 and a flag at +24): the render plugin, which
+// records every buffer BG3 makes with its size, checks the source when it copies it (tav_copy_meshes, the size the
+// plan says the source must have).
+static int g_set_ib_native_at = -1, g_set_vb_native_at = -1, g_set_buf_native_at = -1, g_set_vb_size_at = -1;
+#if defined(__APPLE__)
+static int native_at(char const* maker) {
+    if (g_api.GameSymbol == nullptr) return -1;
+    const std::uintptr_t make = g_api.GameSymbol(maker);
+    const std::uintptr_t inner = g_api.GameSymbol("__ZN2rf5metal9GPUDevice20CreateBufferInternalEmNS_14EResourceUsageEPKv");
+    std::uint32_t code[96] = {};
+    if (make == 0 || inner == 0 || !safe_read((void const*)make, code, sizeof(code))) return -1;
+    for (std::size_t i = 0; i + 1 < std::size(code); i++) {
+        if ((code[i] & 0xfc000000u) != 0x94000000u) continue;  // bl
+        const std::int64_t off = ((std::int64_t)(code[i] & 0x03ffffffu) << 38) >> 36;  // signed 26 bits, in words
+        if (make + i * 4 + (std::uintptr_t)off != inner) continue;
+        const std::uint32_t store = code[i + 1];
+        if ((store & 0xffc0001fu) != 0xf9000000u) return -1;   // str x0, [xN, #offset] (64-bit, unsigned offset)
+        return (int)((store >> 10) & 0xfff) * 8;
+    }
+    return -1;
+}
+#endif
+// "cam_inner_at": where the Camera component's controller (the entity camera, a subclass of rf::CameraController)
+// keeps the behaviour its GetFov hands on to, read by Arena.lua's camera probes (their "inner object"). Windows: +0x310
+// (the subclass's GetFov: mov r8, [rcx+310h]; wowbg3_win_engine.h); Linux and macOS lay rf::CameraController out 16
+// bytes shorter (kCamShift): +0x300.
+#if defined(_WIN32)
+constexpr int kCamInnerAt = 0x310;
+#else
+constexpr int kCamInnerAt = 0x300;
+#endif
+static int g_set_cam_inner_at = kCamInnerAt;
+static void native_offsets() {
+    g_set_cam_inner_at = kCamInnerAt;  // (after registration, as the others: the saved file's value is not ours)
+#if defined(__APPLE__)
+    g_set_ib_native_at = native_at("__ZN2rf5metal9GPUDevice17CreateIndexBufferEiiNS_14EResourceUsageEPKv");
+    g_set_vb_native_at = native_at("__ZN2rf5metal9GPUDevice18CreateVertexBufferEibNS_14EResourceUsageEbPKv");
+    g_set_buf_native_at = native_at("__ZN2rf5metal9GPUDevice12CreateBufferEONS_16BufferDescriptorERKN2ls4SpanIKhEENS_11BarrierHalfE");
+    g_set_vb_size_at = -1;
+#else
+    g_set_vb_size_at = 0x1c;
+    g_set_ib_native_at = 0;
+    g_set_vb_native_at = 0;
+    g_set_buf_native_at = 56;
+#endif
+}
+
 extern "C" BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* self) {
     g_host = host;
     g_self = self;
@@ -6834,15 +8481,32 @@ extern "C" BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3
     host->describe(self, "wowbg3", WOWBG3_VERSION);
     g_api.ServerLevelManager = reinterpret_cast<void* (*)()>(sym("bg3le_server_level_manager"));
     g_api.AllocatorReady = reinterpret_cast<bool (*)()>(sym("bg3le_game_allocator_ready"));
-    g_api.ClientLevelManagerOffset = reinterpret_cast<std::uintptr_t (*)()>(sym("_ZN5bg3le6target18ClientLevelManagerEv"));
-    g_api.LoadBias = reinterpret_cast<std::uintptr_t (*)()>(sym("_ZN5bg3le9load_biasEv"));
     g_api.Alloc = reinterpret_cast<void* (*)(std::size_t)>(sym("_ZN5bg3se12GameAllocRawEm"));
     g_api.Free = reinterpret_cast<void (*)(void*)>(sym("_ZN5bg3se8GameFreeEPv"));
+#if defined(__APPLE__) || defined(_WIN32)  // where the extender hands out the level managers and symbols by name
+    g_api.ClientLevelManager = reinterpret_cast<void* (*)()>(sym("bg3le_client_level_manager"));
+    g_api.GameSymbol = reinterpret_cast<std::uintptr_t (*)(char const*)>(sym("bg3le_game_symbol"));
+    // No Linux image here: every feature below that goes by an offset in bg3 (bias + k...) reads its code
+    // or vtable at that offset first and refuses when it is not there. With a bias of 0 none is, so each
+    // stays off until it is given this system's game's symbol for the same thing (macOS: the program's own
+    // symbols; Windows: what the host finds by the Script Extender's patterns, wowbg3_host_targets.cpp).
+    g_api.LoadBias = +[]() -> std::uintptr_t { return 0; };
+    if (g_api.ServerLevelManager == nullptr || g_api.ClientLevelManager == nullptr || g_api.GameSymbol == nullptr) {
+        host->warn(self, "wowbg3: the extender does not export the level lookups this plugin needs");
+        return 2;
+    }
+#else
+    g_api.ClientLevelManagerOffset = reinterpret_cast<std::uintptr_t (*)()>(sym("_ZN5bg3le6target18ClientLevelManagerEv"));
+    g_api.LoadBias = reinterpret_cast<std::uintptr_t (*)()>(sym("_ZN5bg3le9load_biasEv"));
     if (g_api.ServerLevelManager == nullptr || g_api.ClientLevelManagerOffset == nullptr || g_api.LoadBias == nullptr) {
         host->warn(self, "wowbg3: bg3le does not export the level lookups this plugin needs");
         return 2;
     }
+#endif
     publish_out();
+#ifdef _WIN32
+    win_engine_report();
+#endif
     if (char const* v = std::getenv("WOWBG3_CAM_CLEAR"); v != nullptr && std::strcmp(v, "0") == 0) g_clear.On = false;
     // Patch 0090: WOWBG3_CAM_INDOOR=free leaves the roof and the walls to benilla's see-through
     // circle instead of pinning the eye under them (see IndoorMode).
@@ -6863,8 +8527,18 @@ extern "C" BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3
     rc |= host->add_setting(self, "out_client_hi", BG3LE_SETTING_INT, &g_set_out[3], 0, 0);
     rc |= host->add_setting(self, "frames", BG3LE_SETTING_INT, &g_set_frames, 0, 0);
     rc |= host->add_setting(self, "follow_frames", BG3LE_SETTING_INT, &g_set_follow_frames, 0, 0);
+    rc |= host->add_setting(self, "ib_native_at", BG3LE_SETTING_INT, &g_set_ib_native_at, 0, 0);
+    rc |= host->add_setting(self, "vb_native_at", BG3LE_SETTING_INT, &g_set_vb_native_at, 0, 0);
+    rc |= host->add_setting(self, "buf_native_at", BG3LE_SETTING_INT, &g_set_buf_native_at, 0, 0);
+    rc |= host->add_setting(self, "cam_inner_at", BG3LE_SETTING_INT, &g_set_cam_inner_at, 0, 0);
+    rc |= host->add_setting(self, "vb_size_at", BG3LE_SETTING_INT, &g_set_vb_size_at, 0, 0);
     // Settings are restored from the saved file at registration: put the live values back.
     publish_out();
+    native_offsets();
+    logf("buffer handles: the graphics API's own is %d bytes into the engine's index buffer object, %d into its vertex buffer, %d into its blend weights' object%s",
+         g_set_ib_native_at, g_set_vb_native_at, g_set_buf_native_at,
+         g_set_ib_native_at < 0 || g_set_vb_native_at < 0 || g_set_buf_native_at < 0
+             ? " (-1: not found in this build; the mod names no buffer of that kind, BG3's own drawing stays)" : "");
     g_set_channel = 0;
     g_set_frames = 0;
     g_set_follow_frames = 0;

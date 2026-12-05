@@ -9,7 +9,9 @@ function Probe.Start(context)
         Schema = 1, RunId = Ext._Internal.Getenv("WOW_BG3_RUN_ID"), Context = context, ExtenderVersion = Ext.Utils.Version(),
         FileRoundTrip = false, Stage = "bootstrap",
         Candidates = {
-            Entity = type(Ext.Entity.Get), Osiris = type(Ext.Osiris.RegisterListener),
+            Entity = type(Ext.Entity.Get),
+            -- The stock Script Extender (Windows) has Ext.Osiris on the server only; bg3le has it on both sides.
+            Osiris = Ext.Osiris ~= nil and type(Ext.Osiris.RegisterListener) or "absent",
             Path = type(Ext.Level.GetPathById), Json = type(Ext.Json.Stringify)
         }
     }
@@ -99,6 +101,9 @@ function Probe.Start(context)
         local okHero, errHero = pcall(function() Ext.Require("Hero.lua").Start(report.RunId) end)
         if not okHero then Ext.Log.Print("WOW-BG3 hero: " .. tostring(errHero)) end
         Ext.Require("ActionProbe.lua").Start(report.RunId)
+        -- The test bench's scenes, run inside the mod (harness only).
+        local okSt, errSt = pcall(function() Ext.Require("SceneTest.lua").Start(report.RunId) end)
+        if not okSt then Ext.Log.Print("WOW-BG3 scene test: " .. tostring(errSt)) end
         Ext.Require("LinkLive.lua").Start(report.RunId)
         Ext.Require("Arena.lua").Start(report.RunId)
         Ext.Require("WorldMode.lua").Start(report.RunId)
@@ -150,6 +155,8 @@ function Probe.Start(context)
         local okLearn, errLearn = pcall(function() Ext.Require("Learn.lua").Start(report.RunId) end)
         if not okLearn then Ext.Log.Print("WOW-BG3 learn: " .. tostring(errLearn)) end
         -- WoW portraits (BG3's custom-icon component) and WoW levels (display only) on stand-ins.
+        local okSt, errSt = pcall(function() Ext.Require("SceneTest.lua").StartServer(report.RunId) end)
+        if not okSt then Ext.Log.Print("WOW-BG3 scene test: " .. tostring(errSt)) end
         local okPortraits, errPortraits = pcall(function() Ext.Require("Portraits.lua").Start(report.RunId, "server") end)
         if not okPortraits then Ext.Log.Print("WOW-BG3 portraits: " .. tostring(errPortraits)) end
         -- WoW race names on stand-ins while BG3's examine or trade screen shows them.

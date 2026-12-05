@@ -189,6 +189,9 @@ def main():
     req = link / 'chatcmd-request.txt'
     replies = Replies(link / 'chatcmd-reply.txt')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if os.name == 'nt':   # Windows has no SIGTERM to send a child: the stop event (osproc.on_stop) ends the process
+        import osproc
+        osproc.on_stop(lambda: os._exit(0))
     start = time.time()
     # Not again: requests older than STALE, and those this helper already answered before a restart.
     answered = set()

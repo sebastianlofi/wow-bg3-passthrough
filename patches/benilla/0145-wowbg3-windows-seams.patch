@@ -1,0 +1,398 @@
+WOW-BG3 benilla patch 0145: the mod's own code builds for Windows (on top of 0001-0144).
+
+benilla itself builds for Windows as it is. Eleven places in the mod's additions used calls only Unix has; each gets a
+Windows arm beside the Unix one, which stays as it was:
+- the portrait stream's write at an offset (portrait/wowbg3.rs): Windows' seek_write;
+- the pacing clock (wowbg3_pace.rs): the performance counter in seconds, the clock the plugins stamp with on Windows;
+- the pose file's stamp (wowbg3_pace.rs): when the file was made and last written, in place of inode and mtime;
+- the slot file's shared mapping (wowbg3_frames.rs): none on Windows yet, the frames go by the file's own writes;
+- "is BG3's process gone" (wowbg3_offscreen.rs): the process cannot be opened or has an exit code.
+- positioned reads and writes of the link files in one module (wowbg3_fileat.rs), used by the camera record's writer
+  and reader, the portrait stream and the frame slots: these were Unix-only blocks that compiled to nothing elsewhere;
+- the frame slots' writer on Windows: the slot file marked temporary and shared, mapped with a file mapping view.
+`cargo check --release --no-default-features` passes for x86_64-pc-windows-msvc and natively (2026-11-19). Not run on Windows.
+
+diff --git a/crates/benilla-app/src/lib.rs b/crates/benilla-app/src/lib.rs
+index cfea099..4594670 100644
+--- a/crates/benilla-app/src/lib.rs
++++ b/crates/benilla-app/src/lib.rs
+@@ -192,6 +192,7 @@ mod wowbg3_chatcmd;
+ mod wowbg3_create;
+ mod wowbg3_cursors;
+ mod wowbg3_fight;
++mod wowbg3_fileat;
+ mod wowbg3_frames;
+ #[cfg(target_os = "macos")]
+ mod wowbg3_iosurf;
+diff --git a/crates/benilla-app/src/portrait/wowbg3.rs b/crates/benilla-app/src/portrait/wowbg3.rs
+index 34f4f34..1381da8 100644
+--- a/crates/benilla-app/src/portrait/wowbg3.rs
++++ b/crates/benilla-app/src/portrait/wowbg3.rs
+@@ -340,7 +340,6 @@ fn encode_body(shot: &Image) -> Option<(u32, u32, Vec<u8>, Option<[u32; 4]>)> {
+ impl Stream {
+     /// One frame into the slot not read last, then the header (the sequence moves last).
+     fn write(&mut self, dir: &Path, w: u32, h: u32, display: u32, px: &[u8], bb: Option<[u32; 4]>) -> std::io::Result<()> {
+-        use std::os::unix::fs::FileExt;
+         let frame = (w * h * 4) as u64;
+         if self.file.is_none() {
+             // One name per link folder, so a new run reuses it rather than adding another.
+@@ -364,7 +363,7 @@ impl Stream {
+         }
+         let file = self.file.as_ref().expect("opened above");
+         let slot = 1 - self.slot;
+-        file.write_at(px, 64 + slot as u64 * frame)?;
++        crate::wowbg3_fileat::write_all_at(file, px, 64 + slot as u64 * frame)?;
+         self.slot = slot;
+         self.seq = self.seq.wrapping_add(1);
+         let bbox = if self.bbox[2] > self.bbox[0] { self.bbox } else { [0, 0, 0, 0] };
+@@ -377,7 +376,7 @@ impl Stream {
+         for v in bbox.into_iter().chain([display, 0, 0, 0]) {
+             hdr.extend_from_slice(&v.to_le_bytes());
+         }
+-        file.write_at(&hdr, 0)?;
++        crate::wowbg3_fileat::write_all_at(file, &hdr, 0)?;
+         self.written += 1;
+         Ok(())
+     }
+diff --git a/crates/benilla-app/src/wowbg3.rs b/crates/benilla-app/src/wowbg3.rs
+index 1adf60f..f002339 100644
+--- a/crates/benilla-app/src/wowbg3.rs
++++ b/crates/benilla-app/src/wowbg3.rs
+@@ -210,13 +210,9 @@ fn stream_camera(
+         map.as_ref().map_or(u32::MAX, |m| m.0 as u32),
+         flags,
+     );
+-    #[cfg(unix)]
+-    {
+-        use std::os::unix::fs::FileExt;
+-        if let Some(f) = s.file.as_ref() {
+-            if f.write_all_at(&rec, 0).is_err() {
+-                s.file = None;
+-            }
++    if let Some(f) = s.file.as_ref() {
++        if crate::wowbg3_fileat::write_all_at(f, &rec, 0).is_err() {
++            s.file = None;
+         }
+     }
+ }
+diff --git a/crates/benilla-app/src/wowbg3_fileat.rs b/crates/benilla-app/src/wowbg3_fileat.rs
+new file mode 100644
+index 0000000..95122b7
+--- /dev/null
++++ b/crates/benilla-app/src/wowbg3_fileat.rs
+@@ -0,0 +1,47 @@
++//! WOW-BG3 (local fork): reads and writes at a place in a file, the file's own position left alone.
++//!
++//! The link files (the camera record, the frame slots, the portrait stream) are rewritten in place many times a
++//! second by one side and read by the other, each at fixed offsets. Unix has `pread`/`pwrite` for that; Windows has
++//! its own positioned read and write.
++use std::fs::File;
++use std::io;
++
++/// All of `bytes` into `f` at `at`.
++#[cfg(unix)]
++pub(crate) fn write_all_at(f: &File, bytes: &[u8], at: u64) -> io::Result<()> {
++    use std::os::unix::fs::FileExt;
++    f.write_all_at(bytes, at)
++}
++#[cfg(windows)]
++pub(crate) fn write_all_at(f: &File, mut bytes: &[u8], mut at: u64) -> io::Result<()> {
++    use std::os::windows::fs::FileExt;
++    while !bytes.is_empty() {
++        let n = f.seek_write(bytes, at)?;
++        if n == 0 {
++            return Err(io::ErrorKind::WriteZero.into());
++        }
++        bytes = &bytes[n..];
++        at += n as u64;
++    }
++    Ok(())
++}
++
++/// `out` filled from `f` at `at`; an error when the file ends first.
++#[cfg(unix)]
++pub(crate) fn read_exact_at(f: &File, out: &mut [u8], at: u64) -> io::Result<()> {
++    use std::os::unix::fs::FileExt;
++    f.read_exact_at(out, at)
++}
++#[cfg(windows)]
++pub(crate) fn read_exact_at(f: &File, mut out: &mut [u8], mut at: u64) -> io::Result<()> {
++    use std::os::windows::fs::FileExt;
++    while !out.is_empty() {
++        let n = f.seek_read(out, at)?;
++        if n == 0 {
++            return Err(io::ErrorKind::UnexpectedEof.into());
++        }
++        out = &mut out[n..];
++        at += n as u64;
++    }
++    Ok(())
++}
+diff --git a/crates/benilla-app/src/wowbg3_frames.rs b/crates/benilla-app/src/wowbg3_frames.rs
+index 594c133..3ba75f5 100644
+--- a/crates/benilla-app/src/wowbg3_frames.rs
++++ b/crates/benilla-app/src/wowbg3_frames.rs
+@@ -103,11 +103,11 @@ pub(crate) fn set_near_rect(rect: Option<[f32; 4]>) {
+     }
+ }
+ 
++use crate::wowbg3_fileat::write_all_at;
++
+ /// Writes the near plane over [`NEAR_RECT`] in a slot file's depth rows (at `at`, `dbpr` bytes a
+ /// row, `len` bytes in all, `width` texels wide); true when there is nothing to do or it worked.
+-#[cfg(unix)]
+ fn write_near_rect(f: &std::fs::File, at: usize, dbpr: usize, len: usize, width: usize) -> bool {
+-    use std::os::unix::fs::FileExt;
+     let Some([x, y, w, h]) = NEAR_RECT.lock().ok().and_then(|r| *r) else { return true };
+     if dbpr == 0 {
+         return true;
+@@ -121,7 +121,7 @@ fn write_near_rect(f: &std::fs::File, at: usize, dbpr: usize, len: usize, width:
+         return true;
+     }
+     let row: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), x1 - x0).flatten().collect();
+-    (y0..y1).all(|r| f.write_all_at(&row, (at + r * dbpr + x0 * 4) as u64).is_ok())
++    (y0..y1).all(|r| write_all_at(f, &row, (at + r * dbpr + x0 * 4) as u64).is_ok())
+ }
+ /// Patch 0139: the same over depth rows in memory (`dbpr` bytes a row, `width` texels wide).
+ fn near_rect_rows(depth: &mut [u8], dbpr: usize, width: usize) {
+@@ -708,27 +708,66 @@ struct FileMap(usize, usize);
+ impl Drop for FileMap {
+     fn drop(&mut self) {
+         // SAFETY: the address and length are this mapping's own (mmap below); nothing else unmaps it.
+-        unsafe { libc::munmap(self.0 as *mut libc::c_void, self.1) };
++        #[cfg(unix)]
++        unsafe {
++            libc::munmap(self.0 as *mut libc::c_void, self.1)
++        };
++        // Windows: the view of the slot file (write_parallel below).
++        #[cfg(windows)]
++        {
++            unsafe extern "system" {
++                fn UnmapViewOfFile(base: *const core::ffi::c_void) -> i32;
++            }
++            // SAFETY: the address is this mapping's own view; nothing else unmaps it.
++            unsafe { UnmapViewOfFile(self.0 as *const core::ffi::c_void) };
++            let _ = self.1;
++        }
++    }
++}
++
++/// The first `end` bytes of the open file `f` mapped shared and writable: its address, or None.
++#[cfg(unix)]
++fn map_shared(f: &std::fs::File, end: usize) -> Option<usize> {
++    use std::os::unix::io::AsRawFd;
++    // SAFETY: a shared, writable mapping of `end` bytes of this open file (at least that long).
++    let p = unsafe { libc::mmap(std::ptr::null_mut(), end, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
++    (p != libc::MAP_FAILED).then_some(p as usize)
++}
++#[cfg(windows)]
++fn map_shared(f: &std::fs::File, end: usize) -> Option<usize> {
++    use core::ffi::c_void;
++    use std::os::windows::io::AsRawHandle;
++    unsafe extern "system" {
++        fn CreateFileMappingW(file: *mut c_void, security: *const c_void, protect: u32, size_high: u32, size_low: u32, name: *const u16) -> *mut c_void;
++        fn MapViewOfFile(mapping: *mut c_void, access: u32, offset_high: u32, offset_low: u32, bytes: usize) -> *mut c_void;
++        fn CloseHandle(handle: *mut c_void) -> i32;
++    }
++    const PAGE_READWRITE: u32 = 4;
++    const FILE_MAP_WRITE: u32 = 2;
++    // SAFETY: a mapping object over this open file and one view of its first `end` bytes; the view keeps the
++    // object alive, so its handle is closed at once. The file is at least `end` bytes long.
++    unsafe {
++        let mapping = CreateFileMappingW(f.as_raw_handle().cast(), std::ptr::null(), PAGE_READWRITE, (end as u64 >> 32) as u32, end as u32, std::ptr::null());
++        if mapping.is_null() {
++            return None;
++        }
++        let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, end);
++        CloseHandle(mapping);
++        (!view.is_null()).then_some(view as usize)
+     }
+ }
+ 
+ /// Patch 0124: colour at `ca` and depth at `da` copied into the slot file's shared mapping, two halves of each on four
+ /// threads at once (copies into the mapping take no file lock; four `pwrite`s of one file ran one after another).
+-#[cfg(unix)]
+ fn write_parallel(map: &mut Option<FileMap>, f: &std::fs::File, color: &[u8], ca: u64, depth: &[u8], da: u64) -> bool {
+-    use std::os::unix::io::AsRawFd;
+     let end = (da as usize).max(ca as usize + color.len()).max(da as usize + depth.len());
+     if map.as_ref().is_none_or(|m| m.1 < end) {
+         *map = None;
+         if f.metadata().map_or(true, |m| (m.len() as usize) < end) && f.set_len(end as u64).is_err() {
+             return false;
+         }
+-        // SAFETY: a shared, writable mapping of `end` bytes of this open file (now at least that long).
+-        let p = unsafe { libc::mmap(std::ptr::null_mut(), end, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0) };
+-        if p == libc::MAP_FAILED {
+-            return false;
+-        }
+-        *map = Some(FileMap(p as usize, end));
++        let Some(p) = map_shared(f, end) else { return false };
++        *map = Some(FileMap(p, end));
+     }
+     let base = map.as_ref().map_or(0, |m| m.0);
+     let half = |b: &[u8]| (b.len() / 2) & !4095;
+@@ -792,6 +831,13 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+                 use std::os::unix::fs::OpenOptionsExt;
+                 o.mode(0o644);
+             }
++            // Windows has no RAM disk for the slot files: a file marked temporary stays in the system's cache
++            // while there is memory for it, and the reader may open it while it is open here.
++            #[cfg(windows)]
++            {
++                use std::os::windows::fs::OpenOptionsExt;
++                o.attributes(0x100 /* FILE_ATTRIBUTE_TEMPORARY */).share_mode(7 /* read, write, delete */);
++            }
+             let p = path.with_extension(if slot == 0 { "a.bin" } else { "b.bin" });
+             match o.open(&p) {
+                 Ok(f) => files[slot] = Some(f),
+@@ -833,9 +879,7 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+                 maps[slot] = None;
+             }
+         }
+-        #[cfg(unix)]
+         if ok && job.shared.is_none() {
+-            use std::os::unix::fs::FileExt;
+             if let Some(f) = files[slot].as_ref() {
+                 let cbytes = job.color.slice(..).get_mapped_range();
+                 let dbytes = job.depth.slice(..).get_mapped_range();
+@@ -846,11 +890,11 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+                 let mut whole = job.header;
+                 let dbpr = u32::from_le_bytes(job.header[24..28].try_into().unwrap()) as usize;
+                 let width = u32::from_le_bytes(job.header[8..12].try_into().unwrap()) as usize;
+-                let written = f.write_all_at(&torn, 0).is_ok()
++                let written = write_all_at(f, &torn, 0).is_ok()
+                     && write_parallel(&mut maps[slot], f, &cbytes, HEADER as u64, &dbytes, (HEADER + cbytes.len()) as u64)
+                     && write_near_rect(f, HEADER + cbytes.len(), dbpr, dbytes.len(), width);
+                 tag_header(&mut whole, &job.tag, crate::wowbg3_pace::mono_seconds());
+-                ok = written && f.write_all_at(&whole, 0).is_ok();
++                ok = written && write_all_at(f, &whole, 0).is_ok();
+                 drop(cbytes);
+                 drop(dbytes);
+                 if !ok {
+diff --git a/crates/benilla-app/src/wowbg3_lead.rs b/crates/benilla-app/src/wowbg3_lead.rs
+index 2a4f0d3..fb42d17 100644
+--- a/crates/benilla-app/src/wowbg3_lead.rs
++++ b/crates/benilla-app/src/wowbg3_lead.rs
+@@ -1030,14 +1030,10 @@ fn follow_bg3(
+     if let Some(packet) = pace.as_deref().and_then(crate::wowbg3_pace::packet_camera) {
+         rec = packet;
+     } else {
+-        #[cfg(unix)]
+-        {
+-            use std::os::unix::fs::FileExt;
+-            let ok = s.file.as_ref().is_some_and(|f| f.read_exact_at(&mut rec, 0).is_ok());
+-            if !ok {
+-                s.file = None;
+-                return;
+-            }
++        let ok = s.file.as_ref().is_some_and(|f| crate::wowbg3_fileat::read_exact_at(f, &mut rec, 0).is_ok());
++        if !ok {
++            s.file = None;
++            return;
+         }
+     }
+     if let Some((seq, pose)) = decode(&rec) {
+diff --git a/crates/benilla-app/src/wowbg3_offscreen.rs b/crates/benilla-app/src/wowbg3_offscreen.rs
+index cf8c9cb..9a57968 100644
+--- a/crates/benilla-app/src/wowbg3_offscreen.rs
++++ b/crates/benilla-app/src/wowbg3_offscreen.rs
+@@ -245,9 +245,7 @@ fn exit_with(mut state: ResMut<ExitWith>, mut exit: MessageWriter<AppExit>, mut
+         return;
+     }
+     state.next = now + Duration::from_secs(1);
+-    // SAFETY: kill with signal 0 only checks that the process exists.
+-    let gone = unsafe { libc::kill(pid, 0) } != 0
+-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
++    let gone = process_gone(pid);
+     if gone {
+         info!("wowbg3 offscreen: process {pid} is gone; exiting");
+         state.pid = None;
+@@ -271,3 +269,33 @@ fn bound_gpu(mut q: ResMut<InFlight>, device: Res<RenderDevice>, queue: Res<Rend
+         });
+     }
+ }
++
++/// Whether process `pid` no longer exists.
++#[cfg(unix)]
++fn process_gone(pid: i32) -> bool {
++    // SAFETY: kill with signal 0 only checks that the process exists.
++    let failed = unsafe { libc::kill(pid, 0) } != 0;
++    failed && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
++}
++/// Windows: the process cannot be opened any more, or it has an exit code.
++#[cfg(windows)]
++fn process_gone(pid: i32) -> bool {
++    unsafe extern "system" {
++        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut core::ffi::c_void;
++        fn GetExitCodeProcess(process: *mut core::ffi::c_void, code: *mut u32) -> i32;
++        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
++    }
++    const QUERY_LIMITED: u32 = 0x1000;
++    const STILL_ACTIVE: u32 = 259;
++    // SAFETY: a handle opened here is closed here; GetExitCodeProcess writes the one integer it is given.
++    unsafe {
++        let handle = OpenProcess(QUERY_LIMITED, 0, pid as u32);
++        if handle.is_null() {
++            return true;
++        }
++        let mut code = 0u32;
++        let known = GetExitCodeProcess(handle, &mut code) != 0;
++        CloseHandle(handle);
++        known && code != STILL_ACTIVE
++    }
++}
+diff --git a/crates/benilla-app/src/wowbg3_pace.rs b/crates/benilla-app/src/wowbg3_pace.rs
+index 14b599e..8d123be 100644
+--- a/crates/benilla-app/src/wowbg3_pace.rs
++++ b/crates/benilla-app/src/wowbg3_pace.rs
+@@ -145,12 +145,29 @@ fn stamp_schedule<const K: usize>() {
+ static PACKET_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ /// CLOCK_MONOTONIC in seconds (the clock BG3's layer and plugin stamp with).
++#[cfg(unix)]
+ pub(crate) fn mono_seconds() -> f64 {
+     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+     // SAFETY: clock_gettime writes the timespec it is given.
+     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+     ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+ }
++/// Windows: the performance counter in seconds, which is what the plugins' monotonic clock is there
++/// (plugins/win/wowbg3_posix.h), so both sides stamp with one clock.
++#[cfg(windows)]
++pub(crate) fn mono_seconds() -> f64 {
++    unsafe extern "system" {
++        fn QueryPerformanceCounter(count: *mut i64) -> i32;
++        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
++    }
++    let (mut count, mut frequency) = (0i64, 1i64);
++    // SAFETY: both calls write the one integer they are given.
++    unsafe {
++        QueryPerformanceFrequency(&mut frequency);
++        QueryPerformanceCounter(&mut count);
++    }
++    (count / frequency) as f64 + (count % frequency) as f64 / frequency as f64
++}
+ 
+ pub(crate) fn build(app: &mut App) {
+     if std::env::var_os("WOW_BG3_LEAD").is_none() {
+@@ -190,11 +207,20 @@ pub(crate) fn build(app: &mut App) {
+ }
+ 
+ /// (inode, mtime ns) of the file, cheap enough to check every [`POLL`].
++#[cfg(unix)]
+ fn stamp(path: &std::path::Path) -> Option<(u64, i64)> {
+     use std::os::unix::fs::MetadataExt;
+     let md = std::fs::metadata(path).ok()?;
+     Some((md.ino(), md.mtime() * 1_000_000_000 + md.mtime_nsec()))
+ }
++/// Windows: (when the file was made, when it was last written), in its own 100 ns units: a file put in place by a
++/// rename is a new file with a new making time, as it has a new inode elsewhere.
++#[cfg(windows)]
++fn stamp(path: &std::path::Path) -> Option<(u64, i64)> {
++    use std::os::windows::fs::MetadataExt;
++    let md = std::fs::metadata(path).ok()?;
++    Some((md.creation_time(), md.last_write_time() as i64))
++}
+ 
+ /// A new packet, if the pose file changed and holds one.
+ fn take_packet(p: &mut Pace) -> Option<Packet> {

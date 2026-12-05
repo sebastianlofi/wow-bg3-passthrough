@@ -43,7 +43,6 @@ use std::{
     collections::{HashSet, VecDeque},
     fs,
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -1189,10 +1188,40 @@ pub fn units(v: &Value) -> Vec<Combatant> {
 }
 fn random_hex() -> Result<String, Error> {
     let mut random = [0u8; 16];
-    fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random))
-        .map_err(|e| e.to_string())?;
+    os_random(&mut random)?;
     Ok(random.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The system's random generator: /dev/urandom on Linux and macOS, BCryptGenRandom on Windows (which has no
+/// /dev/urandom: every fight bridge start failed there with "cannot find the path specified").
+#[cfg(unix)]
+pub fn os_random(buf: &mut [u8]) -> Result<(), Error> {
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(buf))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+pub fn os_random(buf: &mut [u8]) -> Result<(), Error> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(alg: *mut std::ffi::c_void, buf: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    // SAFETY: a null algorithm handle with BCRYPT_USE_SYSTEM_PREFERRED_RNG and a buffer of `len` bytes we own.
+    let status = unsafe {
+        BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed: {status:#x}"));
+    }
+    Ok(())
+}
+
+/// The Python the tools run under: WOWBG3_PYTHON (the release's coordinator sets it to its own interpreter; Windows
+/// has no python3 on PATH, and the release ships its own), else python3.
+fn python() -> std::ffi::OsString {
+    std::env::var_os("WOWBG3_PYTHON").unwrap_or_else(|| "python3".into())
 }
 
 /// A new request in `link/faction.txt` (`SEQ SIDE`, SIDE horde, alliance or own), once per SEQ.
@@ -1244,7 +1273,7 @@ fn arena(
         .project
         .join("tmp")
         .join(format!("bridge-arena-{}", random_hex()?));
-    let status = Command::new("python3")
+    let status = Command::new(python())
         .arg(o.project.join("link/tools/wow_arena.py"))
         .arg(&out)
         .args(["--wow", &hero.0.to_string(), &hero.1.to_string()])
@@ -1870,7 +1899,7 @@ pub fn party_step(
 }
 
 pub fn run(o: &Options) -> Result<(), Error> {
-    fs::set_permissions(&o.link, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    crate::private::make_private(&o.link).map_err(|e| e.to_string())?;
     crate::mirror::catch_stop();
     let run_id = current_run(o)?;
     let stats = CreatureStats::load(&o.stats);

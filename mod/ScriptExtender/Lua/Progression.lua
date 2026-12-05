@@ -38,7 +38,7 @@ M.FIRST_EARN = 5   -- every WoW level from here on: one level-up
 
 -- The curve is this one table, a party of four at BG3 level Cap at WoW 60. One level-up per WoW level from 5 and a second at every Every-th, counted back
 -- from 60: 56 + 4 = 60 = 4 x 15 level-ups for 4x16 (doubles at 18, 32, 46, 60), so all four can be 15 at WoW 57 and
--- a party of four reaches BG3 12 at WoW 46. the maintainer's choice (2026-11-14): BG3 16 over 18 gives most classes a feat
+-- a party of four reaches BG3 12 at WoW 46. The maintainer's choice: BG3 16 over 18 gives most classes a feat
 -- only, so the level-15 spells come into play. 4x18 was Cap = 18, Every = 5 (68). BG3's own party limit follows the
 -- slots, and the popups below explain it all.
 M.WOW_MAX = 60

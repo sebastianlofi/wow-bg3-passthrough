@@ -285,9 +285,11 @@ function M.Start(runId)
             local ok, err = pcall(errandTick)
             if not ok and ticks % 300 == 0 then Ext.Log.Print("WOW-BG3 errand: " .. tostring(err)) end
         end
-        if ticks % 15 ~= 0 or Ext.Utils.GetGameState() ~= "Running" then return end
+        -- Read every tick (was every 15: each command waited up to half a second); an unchanged file is not parsed again.
+        if Ext.Utils.GetGameState() ~= "Running" then return end
         local raw = Ext.IO.LoadFile("wow-bg3/stand-in-command.json")
-        if not raw or #raw > 4096 then return end
+        if not raw or #raw > 4096 or raw == M.LastCommandText then return end
+        M.LastCommandText = raw
         local parsed, c = pcall(Ext.Json.Parse, raw)
         if not parsed or type(c) ~= "table" or c.RunId ~= runId then return end
         if math.type(c.Sequence) ~= "integer" or c.Sequence <= sequence or c.Sequence > 4096 then return end
@@ -490,7 +492,9 @@ function M.Start(runId)
                 -- The hero's summons come along, BG3's default (its story helpers pass summons 1): with 0 a familiar
                 -- stayed where the save had it, off WoW's ground, at every world mode Start after a load.
                 local summons = uuid == Hero.Uuid() and 1 or 0
-                Osi.TeleportToPosition(uuid, p[1], p[2], p[3], "", 0, 0, summons, 0, c.Snap == false and 0 or 1)
+                -- LeaveCombat (a move asked for in a fight, WorldMode.lua's Stop with LeaveFight): BG3's teleport takes
+                -- her out of its combat as it moves her. Otherwise she keeps her fight (a Start into a saved one).
+                Osi.TeleportToPosition(uuid, p[1], p[2], p[3], "", 0, 0, summons, c.LeaveCombat == true and 1 or 0, c.Snap == false and 0 or 1)
                 -- On the log's clock: the server stopped for seconds soon after some of these (plugin op 70's trace).
                 Ext.Log.Print(string.format("WOW-BG3 stand-ins: %s %s to %.1f %.1f %.1f, snap %s", c.Action,
                     uuid == Hero.Uuid() and "the hero" or uuid, p[1], p[2], p[3], tostring(c.Snap ~= false)))

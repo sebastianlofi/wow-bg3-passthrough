@@ -36,9 +36,11 @@ IO = ROOT / "bg3/private/home/.local/share/Larian Studios/Baldur's Gate 3/Script
 SAVES = ROOT / "bg3/private/home/.local/share/Larian Studios/Baldur's Gate 3/PlayerProfiles/Public/Savegames/Story"
 sys.path.insert(0, str(ROOT / 'link/tools'))
 import wowchar  # noqa: E402
+import osproc  # noqa: E402
 import wowsave  # noqa: E402
 import wowaccount  # noqa: E402  (one hidden WoW account per BG3 playthrough)
 import crashreport  # noqa: E402
+import threading  # noqa: E402
 
 # Server verbs for party characters (server patch 0010; the m5-server-handoff notes "Patch 0010"):
 # the console's `wowbg3 HERO VERB ...` runs a `.wowbg3` verb as the online hero HERO, through
@@ -118,6 +120,10 @@ def set_side(side):
 def benilla_runs():
     """A live process named benilla, on this machine (or in this runtime's view of it). One that crashed stays
     in the list as a zombie until the coordinator waits for it (seen in a test), and counts as gone."""
+    if not os.path.isdir('/proc/self'):  # macOS: no /proc, ps says the same (state Z = zombie)
+        r = subprocess.run(['ps', '-axo', 'stat=,comm='], capture_output=True, text=True)
+        return any(os.path.basename(l.split(None, 1)[1]) == 'benilla' and not l.split()[0].startswith('Z')
+                   for l in r.stdout.splitlines() if len(l.split(None, 1)) == 2)
     for c in glob.glob('/proc/[0-9]*/stat'):
         try:
             head, _, rest = Path(c).read_text().rpartition(')')
@@ -553,6 +559,36 @@ class Life:
         self.phase(session, 'up' if self.up['world'] else 'failed', Char=hero_char, Chars=self.chars)
         return self.up['world']
 
+    def early_tiles(self, member):
+        """Starts the movement tiles round the place a new WoW character of this member's race and class begins at
+        (the server's own table). Never in the way: any failure is logged and the bridge builds them as before."""
+        try:
+            spec = wowchar.mapping(member)
+            key = (spec['RaceId'], spec['ClassId'])
+            done = self.__dict__.setdefault('tiles_started', set())
+            if key in done:
+                return
+            done.add(key)
+            import wow_arena
+            import wow_stand
+            row = wowsave.sql('select map, position_x, position_y from mangos.playercreateinfo where race = %d and '
+                              'class = %d;' % (spec['RaceId'], spec['ClassId'])).split()
+            map_id, x, y = int(row[0]), float(row[1]), float(row[2])
+            maps, mmaps = wow_stand.data_dir('WOW_BG3_MAPS', 'maps'), wow_stand.data_dir('WOW_BG3_MMAPS', 'mmaps')
+            # 110 yd: the four squares a Start cuts round the place, and what each cut reaches past its square. Its part
+            # first (tile_parts.py: the ground round the place, seconds), the whole tiles behind it on spare cores.
+            # (WOWBG3_TILE_PARTS=1; else the whole tiles, a few seconds each since vmangos 0036.)
+            import tile_parts
+            if tile_parts.PARTS:
+                whole = self.__dict__.setdefault('whole_tiles', tile_parts.Whole(mmaps))
+                for tx, ty in sorted({tile_parts.adt(px, py) for px in (x - 110, x + 110) for py in (y - 110, y + 110)}):
+                    if (Path(maps) / ('%03d%02d%02d.map' % (map_id, tx, ty))).exists() or wow_arena.bare(maps, map_id):
+                        whole.start(map_id, tx, ty)
+            threading.Thread(target=wow_arena.ensure_mmtiles, args=(mmaps, maps, map_id, x, y, 110.0), daemon=True).start()
+            log('movement tiles for %s %s\'s start (map %d %.0f %.0f): started' % (spec['Race'], spec['Class'], map_id, x, y))
+        except Exception as e:  # noqa: BLE001
+            log('movement tiles ahead of the first place: not started (%r)' % e)
+
     def match_life(self, hero, members, verbs):
         """Every member's WoW character brought to BG3's state of the loaded game (
         BG3 decides who lives): alive in BG3 -> alive in WoW at BG3's HP fraction (a WoW character that died
@@ -777,9 +813,19 @@ class Life:
             self.death(session)
             self.joined(lc_)
             return None
+        # A new game's first place: its movement tiles are started as soon as BG3 runs the level and the hero's race
+        # says where the WoW character will stand, not when the bridge first asks (6 s later: the session's settle,
+        # the account, the character's creation). The first loading screen waited the whole build, 8 s for a tile.
+        # Not in character creation: the member listed there is BG3's placeholder (a Human Warrior whatever is
+        # picked; tried, it built Northshire's tile for a Night Elf).
+        if (lc_.get('State') == 'Running' and lc_.get('NewGame') and not lc_.get('SaveId') and lc_.get('Members')
+                and lc_.get('Region') == host_region()):
+            self.early_tiles(lc_['Members'][0])
         hero = read('hero.json')
+        # SaveLooked: the mod has looked up the loaded save's id (WowSave.lua); starting before that would skip the
+        # save's snapshot. A pak from before the field does not send it and waited 3 s on every load instead.
         ready = (hero and hero.get('RunId') == run and hero.get('Session') == session and hero.get('Ready')
-                 and lc_.get('State') == 'Running' and lc_.get('Members'))
+                 and lc_.get('State') == 'Running' and lc_.get('Members') and lc_.get('SaveLooked', True))
         if not ready or time.time() - self.failed.get(session, 0) < 60:
             return None
         if not self.bring_up(lc_, hero):
@@ -801,8 +847,7 @@ def main():
     assert re.fullmatch(r'[0-9]{6}', a.tag) and (not a.char or re.fullmatch(r'[A-Za-z]{2,12}', a.char))
     life = Life(a)
     stop = {'now': False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
-    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    osproc.on_stop(lambda: stop.update(now=True))
     log('lifecycle for %s (tag %s, hero character for unnamed saves: %s)' % (a.launcher, a.tag, a.char or 'made from the hero'))
     while not stop['now']:
         try:

@@ -1,0 +1,42 @@
+WBREC 1 entries 78 size 960x540
+layout_make id=1 bindings 2 push 64 stages 2
+buf_make id=2 bytes=256 use=65
+img_make id=3 960x540x1 mips 1 layers 1 samples 1 fmt 7 usage 5
+view_make id=4 i=3 fmt=7 mip=0 layer=0
+sampler_make id=6 linear=1 clamp=1
+set_make id=7 l=1
+pipe_make id=8 vs demo_vert (20) fs demo_frag (16) layout=1 outs 1 depth 1/0 cmp 4 host_pass=0 keep 0
+pipe_make id=9 vs demo_vert (20) fs demo_frag (16) layout=1 outs 1 depth 1/0 cmp 4 host_pass=8000000000000002 keep 1
+compute_make id=a cs demo_comp (12) layout=1
+cmd_make id=b host_queue=8000000000000003
+fence_make id=c signalled=1
+set_write s=7 2 writes
+HOST_PASS c=8000000000000004 targets 2 [8000000000000005 state 3] [8000000000000006 state 4] 960x540
+bind_pipe c=8000000000000004 p=9
+bind_set c=8000000000000004 l=1 index=0 s=7
+push c=8000000000000004 l=1 stages=2 off=0 16 bytes
+viewport c=8000000000000004 x=0 y=0 w=960 h=540
+scissor c=8000000000000004 x=0 y=0 w=960 h=540
+draw c=8000000000000004 vertices=3 instances=1 first_vertex=0 first_instance=0
+host_restore c=8000000000000004
+HOST_PASS_END 8000000000000004
+pass_begin c=8000000000000004 1 colour depth 0
+bind_pipe c=8000000000000004 p=8
+bind_vbuf c=8000000000000004 binding=0 b=2 off=16
+bind_set_dyn c=8000000000000004 l=1 index=0 s=7 1 offsets
+draw c=8000000000000004 vertices=6 instances=2 first_vertex=0 first_instance=0
+pass_end c=8000000000000004
+TAP 0 id=3 mip 0 layer 0 000-d2743c6c303e
+copy_host_img c=8000000000000004 h=8000000000000005 api_state=3 dst=3 w=960 hgt=540
+copy_host_img_regions c=8000000000000004 h=8000000000000005 api_state=3 dst=2 2 regions
+SUBMIT 8000000000000004
+cmd_begin_present c=b present=8000000000000007
+bind_pipe c=b p=a
+bind_set c=b l=1 index=0 s=7
+dispatch c=b x=120 y=68 z=1
+host_fill c=b h=8000000000000007 api_state=8 rgba=1,1,1,1 pic=3 src=0,0,960,540 dst=0,0,960,540
+fence_reset f=c
+present_submit present=8000000000000007 c=b f=c
+img_make id=d 960x540x1 mips 1 layers 1 samples 1 fmt 7 usage 5
+view_free v=4
+PRESENT 8000000000000007

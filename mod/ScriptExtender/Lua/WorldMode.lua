@@ -13,7 +13,8 @@
 --          ground (pool subgrids placed as 64 m squares of WoW ground on the level's one lattice, the files
 --          wow-bg3/section-<K>.bin and arena-triangles.bin written by the WoW side) + teleport + lead
 --   Stream {Cells, Rays}                  Tav walked on: move those pool subgrids, swap the triangles
---   Stop   {}                             Tav back, party back, ground and camera restored
+--   Stop   {LeaveFight}                   Tav back, party back, ground and camera restored. LeaveFight (a move asked
+--                                         for): the party leaves its BG3 fights first, as a flee does
 -- The party: the hero's companions come along (Party.lua Gather at Start, with its
 -- upkeep; back next to the hero at Stop) and WoW draws them like the hero (TavPlan.lua figures).
 -- Music: Start turns BG3's exploration music off (BG3's own Music_Off event
@@ -88,32 +89,41 @@ function M.Start(runId)
     -- The modifier keys held now (BGI3 bits: 1 Shift, 2 Ctrl, 4 Alt; from BG3's key events) and on
     -- the newest forwarded click.
     local heldMods, clickMods = 0, 0
-    -- BG3's window size for BGI3 (the test harness writes window.json at each launch; 1280x720 for harness runs).
+    -- BG3's window size for BGI3, the space of WindowCursorPos: BG3's own (the HotBar's ScreenResolution, ActionProbe
+    -- WindowSize), looked at every SIZE_EVERY ticks, so a resolution or aspect ratio changed in BG3's options while
+    -- playing reaches benilla's picking (it scales the cursor by its window over this size). window.json (the
+    -- coordinator's, from graphicSettings.lsx; the harness writes it at each launch) only until BG3's HUD answers.
     local win = readJson("window.json") or {}
     local W, H = tonumber(win.Width) or 1280, tonumber(win.Height) or 720
+    local SIZE_EVERY = 15
+    M.ScreenSize = function() return W, H end
 
     local function wait(n)
         local due = ticks + n
         while ticks < due do coroutine.yield() end
+    end
+    -- After a teleport of the controlled character: until this client sees her within 3 m (flat) of the spot S, the
+    -- teleport having reached it, and `most` ticks at the longest (what every such wait used to be, a fixed second
+    -- under a loading screen or a move's cover). Never under 2 ticks.
+    local function waitAt(S, most)
+        local due, first = ticks + most, ticks + 2
+        while ticks < due do
+            coroutine.yield()
+            local ok, p = pcall(Probe.HostPosition)
+            if ticks >= first and ok and type(p) == "table" and tonumber(p[1]) and tonumber(p[3]) then
+                local dx, dz = p[1] - S[1], p[3] - S[3]
+                if dx * dx + dz * dz <= 9 then return true end
+            end
+        end
+        return false
     end
     local function command(stem, c, results)
         local old = readJson(stem .. ".json")
         local seq = (old and old.RunId == runId and math.type(old.Sequence) == "integer") and old.Sequence + 1 or 1
         c.RunId, c.Sequence = runId, seq
         Ext.IO.SaveFile("wow-bg3/" .. stem .. ".json", Ext.Json.Stringify(c))
-        local due, got = ticks + 300, {}
-        while true do
-            local all = true
-            for _, name in ipairs(results) do
-                if not got[name] then
-                    local r = readJson(name)
-                    if r and r.RunId == runId and r.Sequence == seq then got[name] = r else all = false end
-                end
-            end
-            if all then break end
-            if ticks > due then error(c.Action .. ": no result", 0) end
-            coroutine.yield()
-        end
+        -- In wall time (Results.lua): the server answers on its own tick, which this side's ticks do not measure.
+        local got = Ext.Require("Results.lua").Wait(readJson, runId, seq, c.Action, results, function() return ticks end)
         for _, name in ipairs(results) do
             if got[name].OK ~= true then error(c.Action .. " failed: " .. tostring(got[name].Value), 0) end
         end
@@ -213,10 +223,10 @@ function M.Start(runId)
     local lastExtra, report = {}, {}
     local function writeStatus(r)
         if r then report, lastExtra = r, {} end
-        local s = {RunId = runId, Tick = ticks, Active = state ~= nil, Jobs = #jobs, PointerHook = M.InputHook,
+        local s = {RunId = runId, Tick = ticks, Active = state ~= nil, Owner = state and state.Owner or nil, Jobs = #jobs, PointerHook = M.InputHook,
             PointerEvents = M.InputEvents or 0, Clicks = clicks, RightClicks = rclicks,
             WindowClicks = M.WindowClicks or 0, LastWindow = M.LastWindow, ModsHook = M.ModsHook,
-            ClickMods = clickMods}
+            ClickMods = clickMods, WindowSize = {W, H}}
         for k, v in pairs(lastExtra) do s[k] = v end
         for k, v in pairs(report) do s[k] = v end
         s.LevelBounds = M.LevelBounds
@@ -256,7 +266,14 @@ function M.Start(runId)
     -- (WoW's sound quiet, benilla 0030), so the WoW body stands still and the bridge holds its squares
     -- with no change on either side. A big jump is held back until Camp.lua has said what it is: one
     -- record of the camp's position through the mapping is what sent the WoW body 3.3 km away.
-    local camp = {Switch = Camp.On(), Seq = 0, In = false, Last = nil, Hold = nil}
+    -- Own: world mode's own jump (jump(): the spot it sends the hero to, and until when). Landing there is no trip and
+    -- is never held back. jump() used to clear Last and Hold for that, but the Move it then waits for takes ticks, the
+    -- publish in them took the old spot as Last again, and the landing was held like any other: tav.bin kept the
+    -- spot left for CAMP_HOLD ticks (3.5 s at 60 a second) after every jump over CAMP_JUMP. The main plugin builds
+    -- the camera from tav.bin where BG3's own look point is off WoW's squares, so BG3's eye and WoW's stayed at the
+    -- place left, and BG3 drew no figure and no surface at the new one (Mac 0.2.0.4: a cast of Grease after two
+    -- 512 m jumps drew nothing; bg3cam.bin's eye stood at Goldshire with the hero in Northshire).
+    local camp = {Switch = Camp.On(), Seq = 0, In = false, Last = nil, Hold = nil, Own = nil}
     local CAMP_JUMP, CAMP_HOLD = Camp.JUMP, Camp.PENDING + 30
     -- In a level of our own camp is another BG3 level (Camp.lua's startOwn: INT_Main_A), and no trip record is
     -- published: the hero's level in hero.json (the server's, every 15 to 30 ticks) says it. Away from the
@@ -298,6 +315,7 @@ function M.Start(runId)
             Ext.Log.Print("WOW-BG3 world: back from camp")
         end
     end
+    local fightSaid = 0 -- tav.bin's flag 1 as last logged
     local function publishTav()
         local ok, p = pcall(Probe.HostPosition)
         if not ok or not state then return end
@@ -308,9 +326,18 @@ function M.Start(runId)
             elseif camp.Hold then
                 if ticks < camp.Hold then return end
                 camp.Hold = nil -- a long teleport, not a trip
+                Ext.Log.Print(string.format("WOW-BG3 world: the jump was no trip to camp: the hero's place goes to the WoW side again (%.1f %.1f %.1f)",
+                    p[1], p[2], p[3]))
             elseif camp.Last and (p[1] - camp.Last[1]) ^ 2 + (p[3] - camp.Last[3]) ^ 2 > CAMP_JUMP * CAMP_JUMP then
-                camp.Hold = ticks + CAMP_HOLD
-                return
+                local o = camp.Own
+                if o and ticks <= o.Until and (p[1] - o.S[1]) ^ 2 + (p[3] - o.S[3]) ^ 2 <= 25 then
+                    camp.Own = nil -- world mode's own jump has landed: sent at once
+                else
+                    camp.Hold = ticks + CAMP_HOLD
+                    Ext.Log.Print(string.format("WOW-BG3 world: the hero jumped %.0f m and not by world mode: her place is held back from the WoW side for %d ticks, or until Camp.lua says it is a trip to camp",
+                        math.sqrt((p[1] - camp.Last[1]) ^ 2 + (p[3] - camp.Last[3]) ^ 2), CAMP_HOLD))
+                    return
+                end
             end
             if not camp.In then camp.Last = p end
         end
@@ -319,6 +346,12 @@ function M.Start(runId)
         local flags = 0
         local okc, tb = pcall(function() return Hero.Entity().TurnBased end)
         if okc and tb and tb.IsInCombat_M then flags = flags | 1 end
+        -- Said when it changes: this is the client's view of the fight (her TurnBased component), and how long it
+        -- trails the server's ("fight music", "turns: fight begins") was not in any log.
+        if (flags & 1) ~= fightSaid then
+            fightSaid = flags & 1
+            Ext.Log.Print("WOW-BG3 world: the hero's fight flag for the WoW side (tav.bin 1) is " .. (flags & 1 == 1 and "on" or "off"))
+        end
         if bg3Muted() or camp.In then flags = flags | 2 end
         flags = flags | MusicRule.Flags(runId, camp.In)
         local rec = string.pack("<c4I4fffffffI4I4", "TAV1", tavSeq, w[1], w[2], w[3], p[1], p[2], p[3], 0.0, flags, tavSeq)
@@ -341,6 +374,14 @@ function M.Start(runId)
         inSeq = inSeq + 1
         Ext.IO.SaveFile("wow-bg3/link/bg3input.bin",
             string.pack("<c4I4ffffI4I4I4I4", "BGI3", inSeq, c[1], c[2], W, H, clicks, rclicks, clickMods, inSeq))
+    end
+    -- BG3's window size followed (see W, H); a change is sent at once (the same click counts: no click replayed).
+    local function followSize()
+        local ok, w, h = pcall(Probe.WindowSize)
+        if not ok or not w or (w == W and h == H) then return end
+        Ext.Log.Print(string.format("WOW-BG3 world: BG3's window is %dx%d (was %dx%d): the cursor's size follows", w, h, W, H))
+        W, H = w, h
+        if not M.InCamp() then publishInput(true) end
     end
     local function wowFlags()
         local raw = Ext.IO.LoadFile("wow-bg3/link/wowhover.bin")
@@ -576,7 +617,16 @@ function M.Start(runId)
         local okFlag, flagOn = pcall(function() return Ext.Require("WorldFlag.lua").On() end)
         assert(okFlag and flagOn == true, "world mode is off for this game (WorldFlag: "
             .. (okFlag and tostring(flagOn) or tostring(flagOn)) .. ")")
-        state = {Centre = c.Centre, Spot = vec(c.Spot, 3) and c.Spot or c.Centre, WowOrigin = c.WowOrigin, Layer = tonumber(c.Layer) or -15.262, At = ticks}
+        -- One session at a time, owned by the bridge that started it (Bridge: its pid and start time, from
+        -- world_bridge.py). A Start while one runs used to replace it: its pool was still placed, so the new
+        -- Pool was refused ("the pool is in use") and the failed start's Stop ran on the new state, never the old.
+        -- A bridge ended by force (its coordinator killed) sends no Stop; the next bridge reads Owner in
+        -- world-status.json, sees that process gone and sends that Stop itself before its own Start.
+        if state then
+            error("world mode is running for bridge " .. tostring(state.Owner or "unknown") .. ": Stop it first", 0)
+        end
+        state = {Centre = c.Centre, Spot = vec(c.Spot, 3) and c.Spot or c.Centre, WowOrigin = c.WowOrigin, Layer = tonumber(c.Layer) or -15.262, At = ticks,
+            Owner = type(c.Bridge) == "string" and c.Bridge or nil}
         -- A start that fails part way is taken back whole. The pool is taken and the squares are placed before
         -- the rays and the hero's teleport; a failure after that (Ironforge: the plugin refused the triangles)
         -- left them so, every later Start answered "the pool is in use", and world mode could not come up
@@ -627,7 +677,7 @@ function M.Start(runId)
         -- The hero at Start goes to the void; Stop brings that one back (Hero.lua: the controlled character).
         state.Hero = Hero.Assert()
         standIn({Action = "Teleport", Target = state.Hero, Position = {S[1], S[2] + 1, S[3]}, Near = S})
-        wait(30)
+        waitAt(S, 30)
         pcall(standIn, {Action = "Away"})
         -- A move keeps BG3's Centre: nothing left there comes along to the new WoW place.
         pcall(standIn, {Action = "ClearSurfaces", Target = state.Hero})
@@ -687,15 +737,28 @@ function M.Start(runId)
         assert(state and state.Started, "world mode not started")
         local S = c.Spot
         assert(type(S) == "table" and #S == 3 and tonumber(S[1]) and tonumber(S[2]) and tonumber(S[3]), "Spot required")
+        -- A jump over 3 km is refused here (Place measures a square's 3 km from the controlled character, and no
+        -- Near is sent) and the bridge moves by a Stop and a Start. Not to be lifted by sending Near = S: tried
+        -- on a player install, the party arrived in 4.6 s, 6 s later the hero stood at the old place again (cause
+        -- not found) and BG3 crashed (signal 11 at bg3+0x73b507e) under the Streams refused there.
+        -- In a BG3 fight the Move itself ends the fight for those it takes and then moves them (Party.lua move).
         stream(c)
         state.Spot = S
-        camp.Last, camp.Hold = nil, nil -- the teleport is no trip to camp
-        party({Action = "Move", Position = {S[1], S[2] + 1, S[3]}})
-        wait(30)
+        -- The teleport is no trip to camp: where it lands is sent to the WoW side at once (camp.Own, publishTav).
+        camp.Last, camp.Hold, camp.Own = nil, nil, {S = S, Until = ticks + 600}
+        local okm, errm = pcall(party, {Action = "Move", Position = {S[1], S[2] + 1, S[3]}})
+        if not okm then
+            camp.Own = nil -- nobody was sent there: a jump of BG3's own from here on (a flee, a trip to camp) is not this one
+            error(errm, 0)
+        end
+        waitAt(S, 30)
         Ext.Log.Print("WOW-BG3 world: jumped to " .. Ext.Json.Stringify(S))
     end
-    stop = function()
+    -- c.LeaveFight (the bridge's Stop of a move asked for, world_bridge.py move): the party leaves its BG3 fights
+    -- first, the way a flee does (Party.lua LeaveFight), and the hero's own teleport back leaves combat too.
+    stop = function(c)
         if not state then return end
+        local leave = type(c) == "table" and c.LeaveFight == true
         -- Stop publishing first: Tav is sent back to her BG3 position below, and benilla would
         -- otherwise walk the WoW character toward that spot's mapping while Stop runs.
         state.Started = false
@@ -706,7 +769,8 @@ function M.Start(runId)
             function() arena({Action = "Lead", On = false}) end,
             function() standIn({Action = "ClearSurfaces", Target = state.Hero or Hero.Uuid()}) end,
             function() standIn({Action = "Back"}) end,
-            function() standIn({Action = "Return", Target = state.Hero or Hero.Uuid()}) end,
+            function() if leave then party({Action = "LeaveFight"}) end end,
+            function() standIn({Action = "Return", Target = state.Hero or Hero.Uuid(), LeaveCombat = leave or nil}) end,
             function() wait(30) end,
             -- The companions go with the hero, before the void's ground goes home.
             function() party({Action = "Gather", Upkeep = false}) end,
@@ -772,6 +836,7 @@ function M.Start(runId)
                 local ok, err = pcall(readErrand)
                 if not ok then lastExtra.ErrandError = tostring(err) end
             end
+            if ticks % SIZE_EVERY == 4 then P("wm followSize", followSize) end
             if not M.InCamp() then P("wm publishInput", publishInput, false) end
             if ticks % 600 == 0 then writeStatus() end
             -- Tav's meshes and poses for WoW (TavPlan.lua), checked every TavPlan.Every ticks (since
@@ -805,9 +870,14 @@ function M.Start(runId)
                 end)}
             end
         end
-        if ticks % 15 ~= 0 then return end
-        local c = readJson("world-command.json")
-        if not c or c.RunId ~= runId or math.type(c.Sequence) ~= "integer" or c.Sequence <= sequence then return end
+        -- Read every tick: on a 15-tick poll each command waited a quarter second on average before it began,
+        -- and a load's Start is one of them. An unchanged file is not parsed again.
+        local rawCommand = Ext.IO.LoadFile("wow-bg3/world-command.json")
+        if not rawCommand or rawCommand == M.LastCommandText then return end
+        M.LastCommandText = rawCommand
+        local okc, c = pcall(Ext.Json.Parse, rawCommand)
+        if not okc or type(c) ~= "table" then return end
+        if c.RunId ~= runId or math.type(c.Sequence) ~= "integer" or c.Sequence <= sequence then return end
         sequence = c.Sequence
         local fn = ({Start = start, Stream = stream, Jump = jump, Stop = stop, Research = research})[c.Action]
         if not fn then writeStatus({Last = tostring(c.Action), Seq = c.Sequence, OK = false, Error = "unknown action"}); return end

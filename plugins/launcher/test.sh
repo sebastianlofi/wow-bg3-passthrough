@@ -5,20 +5,26 @@
 # stop on request (SIGTERM reaches the child), loading-screen gate and input hold, release by
 # setting, by file and by timeout, SIGTERM to children at exit(), and at SIGKILL of the host
 # (PR_SET_PDEATHSIG). Prints PASS/FAIL lines; exit 1 on any FAIL.
+# On macOS (the .dylib for bg3se-macos, test_host built with the system clang) the same checks run with
+# Mac BG3's folders; instead of PR_SET_PDEATHSIG (none on macOS) it checks that the extender's
+# DYLD_INSERT_LIBRARIES does not reach the children.
 set -uo pipefail
 plugin="$(readlink -f "$1")"; host="$(readlink -f "$2")"
 t="$(mktemp -d)"; fail=0
 pass() { echo "PASS: $*"; }
 bad() { echo "FAIL: $*"; fail=1; }
 export HOME="$t/home" XDG_DATA_HOME="$t/home/.local/share"
+mac=0; [[ "$(uname)" == Darwin ]] && mac=1
 prof="$HOME/.local/share/Larian Studios/Baldur's Gate 3"
+[[ $mac == 1 ]] && prof="$HOME/Documents/Larian Studios/Baldur's Gate 3"
+unset WOWBG3_DATA
 mkdir -p "$prof/PlayerProfiles/Public" "$t/WOW-BG3"
 echo '<save><node id="Mods"></node></save>' > "$prof/PlayerProfiles/Public/modsettings.lsx"
 head -c 4096 /dev/urandom > "$t/WOW-BG3/WOW-BG3.pak"
 cat > "$t/WOW-BG3/stub.sh" <<'STUB'
 #!/usr/bin/env bash
 # stub child: logs its start, its environment's essentials and any SIGTERM, then exits
-echo "start $1 pid $$ LD_PRELOAD=${LD_PRELOAD:-} HOME=$WOWBG3_HOME DATA=$WOWBG3_DATA EXTRA=${EXTRA:-}"
+echo "start $1 pid $$ LD_PRELOAD=${LD_PRELOAD:-} DYLD=${DYLD_INSERT_LIBRARIES:-} HOME=$WOWBG3_HOME DATA=$WOWBG3_DATA EXTRA=${EXTRA:-}"
 echo "release env RUN=${WOW_BG3_RUN_ID:-} SHM=${WOWBG3_SHM:-} TAV=${WOWBG3_TAV_DIR:-} CAP=${WOWBG3_CAPTURE_DIR:-}"
 trap 'echo "TERM $1"; sleep 1; echo "clean exit $1"; exit 0' TERM
 while :; do sleep 0.2; done
@@ -44,7 +50,13 @@ CONF
 printf '#!/usr/bin/env bash\necho "job ran $$"\nexit 0\n' > "$t/WOW-BG3/job.sh"; chmod +x "$t/WOW-BG3/job.sh"
 export WOWBG3_HOME="$t/WOW-BG3" LD_PRELOAD= WOWBG3_ANY_EXE=1  # test_host is not bg3
 data="$WOWBG3_HOME/data"  # the mod's own folder; nothing in $XDG_DATA_HOME/wow-bg3
-enable() { sed -i 's#<node id="Mods">#<node id="Mods"><attribute id="UUID" value="a97c1258-37c3-434c-9309-c982f6cea252"/>#' "$prof/PlayerProfiles/Public/modsettings.lsx"; }
+# macOS: the extender's variable in the host, as in BG3 (an empty stand-in library: dyld stops on a missing one)
+if [[ $mac == 1 ]]; then
+    echo 'int wowbg3_test_stand_in;' | /usr/bin/clang -x c -dynamiclib -o "$t/stand-in-extender.dylib" -
+    export DYLD_INSERT_LIBRARIES="$t/stand-in-extender.dylib"
+fi
+sedi() { if [[ $mac == 1 ]]; then sed -i '' "$@"; else sed -i "$@"; fi; }
+enable() { sedi 's#<node id="Mods">#<node id="Mods"><attribute id="UUID" value="a97c1258-37c3-434c-9309-c982f6cea252"/>#' "$prof/PlayerProfiles/Public/modsettings.lsx"; }
 
 # 1: pak, enable, request, gate, release by setting, reset at unload, exit()
 "$host" "$plugin" > "$t/out1" 2>&1 <<S &
@@ -97,7 +109,7 @@ grep -q "get mod_enabled = 1" "$out" && pass "enabling in modsettings.lsx seen" 
 [[ $(grep "get server_pid" "$out" | sed -n 2p | awk '{print $4}') -gt 0 ]] && pass "server started once enabled" || bad "server not started"
 [[ $(grep "get benilla_pid" "$out" | sed -n 1p | awk '{print $4}') -gt 0 ]] && pass "benilla started on request" || bad "benilla not started"
 grep -q "get benilla_pid = 0" "$out" && grep -q "TERM benilla" "$logs/benilla.log" && pass "benilla stopped on request with SIGTERM" || bad "benilla stop"
-grep -q "LD_PRELOAD= HOME=$t/WOW-BG3" "$logs/server.log" && grep -q "EXTRA=x1" "$logs/server.log" && pass "child env: no LD_PRELOAD, WOWBG3_HOME, own env" || bad "child env"
+grep -q "LD_PRELOAD= DYLD= HOME=$t/WOW-BG3" "$logs/server.log" && grep -q "EXTRA=x1" "$logs/server.log" && pass "child env: no LD_PRELOAD, WOWBG3_HOME, own env" || bad "child env"
 [[ "$(grep 'gate LoadLevel->StopLoading' "$out" | awk '{print $3}' | tr '\n' ' ')" == "1 1 0 1 1 " ]] && pass "gate: hold while unknown, hold world, release on ready, hold again next load" || bad "gate sequence: $(grep 'gate ' "$out" | tr '\n' '|')"
 [[ "$(grep 'key kept' "$out" | awk '{print $5}' | tr '\n' ' ')" == "1 0 " ]] && pass "input held only while holding" || bad "input hold"
 grep -q "get world = -1" "$out" && pass "world reset at UnloadLevel" || bad "world reset"
@@ -137,7 +149,12 @@ rm -f "$data/run/ready"
 gates="$(grep 'gate LoadLevel->StopLoading' "$out" | awk '{print $3}' | tr '\n' ' ')"
 [[ "$gates" == "1 0 1 0 " ]] && pass "release by ready file, then by timeout" || bad "file/timeout gates: $gates"
 grep -q "still not ready" "$out" && pass "timeout logged as a warning" || bad "timeout warning"
-grep -q "TERM server" "$data/logs/server.log" && pass "server got SIGTERM when the host was SIGKILLed (PDEATHSIG)" || bad "no PDEATHSIG"
+if [[ $mac == 1 ]]; then  # no parent-death signal: the children watch WOWBG3_BG3_PID themselves (coordinator, server script)
+    pkill -f "$t/WOW-BG3/stub.sh" 2>/dev/null   # the stub has no such watch: end it here
+    pass "macOS: no PDEATHSIG check (the WoW side's own programs stop when WOWBG3_BG3_PID is gone)"
+else
+    grep -q "TERM server" "$data/logs/server.log" && pass "server got SIGTERM when the host was SIGKILLed (PDEATHSIG)" || bad "no PDEATHSIG"
+fi
 [[ ! -f "$data/logs/datagen.log" ]] && pass "once job not run again on the next start" || bad "once job ran again"
 
 # 4: release by the lifecycle's phase "up" for this session; bg3-state.json at a load start
@@ -223,7 +240,7 @@ gates="$(grep '^gate ' "$t/out6" | awk '{print $3}' | tr '\n' ' ')"
 # 7 (0.3.0): the release's environment reaches the children; a held loading
 # screen waits past hold_timeout while the coordinator reports Busy (the server's first start).
 env1="$(grep -m1 '^release env' "$t/oldlogs/run1/server.log")"
-run="$(sed 's/.*RUN=\([^ ]*\).*/\1/' <<<"$env1")"; shm="$(sed 's/.*SHM=\([^ ]*\).*/\1/' <<<"$env1")"
+run="$(sed 's/.*RUN=\([^ ]*\).*/\1/' <<<"$env1")"; shm="$(sed 's/.*SHM=\(.*\) TAV=.*/\1/' <<<"$env1")"  # up to TAV= (macOS paths have spaces)
 [[ "$run" =~ ^[0-9a-f]{32}$ && -d "$shm" && -d "$shm/tav" && "$env1" == *"CAP=$data/capture"* && -d "$data/capture" ]] \
     && pass "release env: run id $run, frames $shm, Tav $shm/tav, capture $data/capture" || bad "release env: $env1"
 busy() { while [ -f "$t/busy.on" ]; do printf '{"Format": 1, "Phase": "server-init", "Busy": true}' > "$data/run/coord.json"; sleep 1; done
@@ -266,7 +283,7 @@ mv "$data/run/stop" "$t/stop.done"
 # 9 (0.4.0): a "start = session" child waits through BG3's menu and starts when the client leaves it.
 mv "$data/logs" "$t/oldlogs/run8" 2>/dev/null
 cp "$t/WOW-BG3/launcher.conf" "$t/launcher.conf.orig"
-sed -i '0,/start = enabled/s//start = session/' "$t/WOW-BG3/launcher.conf"
+perl -0pi -e 's/start = enabled/start = session/' "$t/WOW-BG3/launcher.conf"  # first one only; GNU sed's 0,/re/ is not in macOS sed
 "$host" "$plugin" > "$t/out9" 2>&1 <<S
 state Menu
 frame

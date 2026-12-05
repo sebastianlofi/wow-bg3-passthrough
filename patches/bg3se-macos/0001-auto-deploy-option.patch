@@ -1,0 +1,22 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0ba67b6..6e89a39 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -406,12 +406,15 @@ add_custom_target(test-inject
+     COMMENT "Testing injection..."
+ )
+ 
+-# Print info about the built dylib and auto-deploy to Steam
++# Print info about the built dylib and auto-deploy to Steam (BG3SE_AUTO_DEPLOY=OFF: build only, never touch the game)
++option(BG3SE_AUTO_DEPLOY "Copy the built dylib into the installed game after each build" ON)
+ add_custom_command(TARGET bg3se POST_BUILD
+     COMMAND echo "Built: ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libbg3se.dylib"
+     COMMAND file ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libbg3se.dylib
+-    COMMAND ${CMAKE_SOURCE_DIR}/scripts/deploy.sh
+ )
++if(BG3SE_AUTO_DEPLOY)
++    add_custom_command(TARGET bg3se POST_BUILD COMMAND ${CMAKE_SOURCE_DIR}/scripts/deploy.sh)
++endif()
+ 
+ # ============================================
+ # Optional: ImGui standalone test tool

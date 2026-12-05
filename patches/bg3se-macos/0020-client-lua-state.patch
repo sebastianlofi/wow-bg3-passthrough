@@ -1,0 +1,1342 @@
+diff --git a/src/console/console.c b/src/console/console.c
+index 6a9aaf8..2ae3526 100644
+--- a/src/console/console.c
++++ b/src/console/console.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "console.h"
++#include "../lua/lua_slot.h"
+ #include "../core/logging.h"
+ #include "../lua/lua_events.h"
+ #include "../lua/lua_runtime.h"
+@@ -76,8 +77,20 @@ typedef struct {
+     int lua_callback_ref;
+ } ConsoleCommand;
+ 
+-static ConsoleCommand s_commands[MAX_CONSOLE_COMMANDS];
+-static int s_command_count = 0;
++// One set per Lua state (patch 0020): a command's callback is a reference of the state that registered it.
++// The console runs the server's state, so it reaches the server's commands.
++static ConsoleCommand s_commands_of[LUA_SLOTS][MAX_CONSOLE_COMMANDS];
++#define s_commands (s_commands_of[lua_slot()])
++static int s_command_count_of[LUA_SLOTS];
++#define s_command_count (s_command_count_of[lua_slot()])
++
++// "!client <lua>": Lua for the client's state, run by the client's own tick on its game thread
++// (console_run_client_queue). The console itself is the server's.
++#define CLIENT_LUA_QUEUE 8
++#define CLIENT_LUA_MAX 4096
++static pthread_mutex_t s_client_lua_mutex = PTHREAD_MUTEX_INITIALIZER;
++static char s_client_lua[CLIENT_LUA_QUEUE][CLIENT_LUA_MAX];
++static int s_client_lua_count = 0;
+ 
+ // ============================================================================
+ // Thread-safe Overlay Command Queue (drained from console_poll on Lua thread)
+@@ -637,6 +650,17 @@ static void process_line(lua_State *L, char *line, int client_slot) {
+         return;
+     }
+ 
++    if (strncmp(line, "!client ", 8) == 0) {
++        pthread_mutex_lock(&s_client_lua_mutex);
++        if (s_client_lua_count < CLIENT_LUA_QUEUE && strlen(line + 8) < CLIENT_LUA_MAX) {
++            strcpy(s_client_lua[s_client_lua_count++], line + 8);
++        } else {
++            console_error("!client: queue full or line too long");
++        }
++        pthread_mutex_unlock(&s_client_lua_mutex);
++        return;
++    }
++
+     // Check for console command (! prefix)
+     if (line[0] == '!') {
+         LOG_CONSOLE_DEBUG("! %s", line + 1);
+@@ -684,6 +708,33 @@ static void process_line(lua_State *L, char *line, int client_slot) {
+     lifetime_lua_end_scope(L);
+ }
+ 
++void console_run_client_queue(lua_State *client_L) {
++    if (!client_L) return;
++    for (;;) {
++        char code[CLIENT_LUA_MAX];
++        pthread_mutex_lock(&s_client_lua_mutex);
++        if (s_client_lua_count == 0) {
++            pthread_mutex_unlock(&s_client_lua_mutex);
++            return;
++        }
++        strcpy(code, s_client_lua[0]);
++        memmove(s_client_lua[0], s_client_lua[1], (size_t)(s_client_lua_count - 1) * CLIENT_LUA_MAX);
++        s_client_lua_count--;
++        pthread_mutex_unlock(&s_client_lua_mutex);
++
++        LOG_CONSOLE_DEBUG("client> %s", code);
++        LifetimeHandle scope = lifetime_lua_begin_scope(client_L);
++        (void)scope;
++        if (luaL_dostring(client_L, code) != LUA_OK) {
++            const char *err = lua_tostring(client_L, -1);
++            console_error("Error (client): %s", err ? err : "(unknown)");
++            LOG_CONSOLE_ERROR("Error (client): %s", err ? err : "(unknown)");
++            lua_pop(client_L, 1);
++        }
++        lifetime_lua_end_scope(client_L);
++    }
++}
++
+ // ============================================================================
+ // Socket Input Processing
+ // ============================================================================
+diff --git a/src/console/console.h b/src/console/console.h
+index 6cfe48a..a62bcc9 100644
+--- a/src/console/console.h
++++ b/src/console/console.h
+@@ -140,4 +140,10 @@ void console_queue_lua_command(const char *command);
+  */
+ bool console_execute_lua(const char *command);
+ 
++/**
++ * Run the Lua queued with "!client <lua>" in the client's state. Called by the client's tick, on the client's
++ * game thread, with the Lua gate held for the client's state (WOW-BG3 patch 0020).
++ */
++void console_run_client_queue(lua_State *client_L);
++
+ #endif // CONSOLE_H
+diff --git a/src/entity/ecs_system_update.c b/src/entity/ecs_system_update.c
+index e3cf88f..072aa76 100644
+--- a/src/entity/ecs_system_update.c
++++ b/src/entity/ecs_system_update.c
+@@ -515,7 +515,7 @@ static void dispatch_callbacks(uint16_t hook_slot, bool post_update,
+      * that safety Medium until live stress testing; keep this body defensive,
+      * bounded, and free of game-memory traversal beyond the saved registry.
+      */
+-    lua_gate_lock();
++    lua_gate_lock_for(context);  /* the callbacks are references of this context's state */
+     lua_State *state = lua_runtime_state_for(context); /* resolve under gate */
+     if (!state || atomic_load_explicit(&g_in_transition, memory_order_acquire)) {
+         lua_gate_unlock();
+@@ -632,7 +632,7 @@ static const char *attach_status_message(EcsAttachStatus status) {
+ }
+ 
+ static int lua_subscribe(lua_State *L, bool post_update) {
+-    lua_gate_lock();
++    lua_gate_lock_for(lua_runtime_context_of(L));  /* the calling state's own */
+     LuaContext context = lua_runtime_context_of(L);
+     lua_State *owned_state = lua_runtime_state_for(context); /* resolve under gate */
+     if (!owned_state) {
+@@ -734,7 +734,7 @@ static int lua_on_system_post_update(lua_State *L) {
+ }
+ 
+ static int lua_unsubscribe(lua_State *L) {
+-    lua_gate_lock();
++    lua_gate_lock_for(lua_runtime_context_of(L));  /* the calling state's own */
+     LuaContext context = lua_runtime_context_of(L);
+     lua_State *owned_state = lua_runtime_state_for(context); /* resolve under gate */
+     if (!owned_state) {
+@@ -766,7 +766,7 @@ static int lua_unsubscribe(lua_State *L) {
+ void ecs_system_update_register_lua(lua_State *L, int entity_table_index) {
+     if (!L) return;
+ 
+-    lua_gate_lock();
++    lua_gate_lock_for(lua_runtime_context_of(L));  /* the calling state's own */
+     LuaContext context = lua_runtime_context_of(L);
+     lua_State *owned_state = lua_runtime_state_for(context); /* resolve under gate */
+     if (!owned_state) {
+diff --git a/src/entity/entity_events.c b/src/entity/entity_events.c
+index 18dfa08..f7b1f79 100644
+--- a/src/entity/entity_events.c
++++ b/src/entity/entity_events.c
+@@ -29,6 +29,7 @@
+ 
+ #include "../core/safe_memory.h"
+ #include "../core/version_detect.h"
++#include "../lua/lua_slot.h"
+ 
+ // ============================================================================
+ // Configuration
+@@ -114,6 +115,7 @@ typedef struct {
+     uint16_t type_index;        // ComponentTypeIndex
+     uint64_t entity;            // EntityHandle (0 = global)
+     int lua_ref;                // luaL_ref registry reference
++    int owner_slot;             // the Lua state that subscribed (lua_slot.h; patch 0020)
+     uint16_t salt;              // Salt for safe handle reuse (matches packed format)
+     bool active;                // false when freed
+ } ComponentHook;
+@@ -653,6 +655,8 @@ static void call_lua_handler(lua_State *L, ComponentHook *hook,
+                               uint32_t event, void *component) {
+     (void)component;  // Reserved for future Signal integration (pass component data to Lua)
+     if (!L || !hook->active || hook->lua_ref == LUA_NOREF) return;
++    // The callback is a reference of the state that subscribed: only that state runs it.
++    if (hook->owner_slot != lua_slot()) return;
+ 
+     // Push the callback function
+     lua_rawgeti(L, LUA_REGISTRYINDEX, hook->lua_ref);
+@@ -794,8 +798,8 @@ static void unsubscribe_by_packed(uint32_t packed, lua_State *L) {
+         }
+     }
+ 
+-    // Release Lua callback reference
+-    if (L && hook->lua_ref != LUA_NOREF && hook->lua_ref != LUA_REFNIL) {
++    // Release Lua callback reference (in the state that made it)
++    if (L && hook->owner_slot == lua_slot() && hook->lua_ref != LUA_NOREF && hook->lua_ref != LUA_REFNIL) {
+         luaL_unref(L, LUA_REGISTRYINDEX, hook->lua_ref);
+     }
+     hook->lua_ref = LUA_NOREF;
+@@ -920,6 +924,7 @@ EntitySubscriptionId entity_events_subscribe(
+     hook->type_index = component_type_index;
+     hook->entity = entity_handle;
+     hook->lua_ref = lua_callback_ref;
++    hook->owner_slot = lua_slot();
+ 
+     uint32_t packed = pool_pack(slot);
+ 
+@@ -1126,7 +1131,7 @@ void entity_events_cleanup(lua_State *L) {
+     // Release all active Lua callback references
+     for (int i = 0; i < MAX_SUBSCRIPTIONS; i++) {
+         if (g_hooks[i].active) {
+-            if (L && g_hooks[i].lua_ref != LUA_NOREF && g_hooks[i].lua_ref != LUA_REFNIL) {
++            if (L && g_hooks[i].owner_slot == lua_slot() && g_hooks[i].lua_ref != LUA_NOREF && g_hooks[i].lua_ref != LUA_REFNIL) {
+                 luaL_unref(L, LUA_REGISTRYINDEX, g_hooks[i].lua_ref);
+             }
+             g_hooks[i].active = false;
+diff --git a/src/game/engine_state.c b/src/game/engine_state.c
+index 5adf3a8..bcbec60 100644
+--- a/src/game/engine_state.c
++++ b/src/game/engine_state.c
+@@ -149,11 +149,20 @@ static void release_held_states(void) {
+     pthread_mutex_unlock(&g_held_lock);
+ }
+ 
++static void (*g_client_listener)(const char *from, const char *to);
++
++bool engine_state_known(void) { return g_name_count > 0 && g_client_ptr != 0; }
++
++void engine_state_on_client_change(void (*listener)(const char *from, const char *to)) { g_client_listener = listener; }
++
+ void engine_state_client_frame(void) {
+     static const char *last = NULL;
+     release_held_states();
+     const char *now = engine_state_client();
+-    if (now != NULL && last != NULL && now != last) LOG_GAME_INFO("gamestate: client %s -> %s", last, now);
++    if (now != NULL && last != NULL && now != last) {
++        LOG_GAME_INFO("gamestate: client %s -> %s", last, now);
++        if (g_client_listener != NULL) g_client_listener(last, now);
++    }
+     if (now != NULL) last = now;
+ }
+ 
+diff --git a/src/game/engine_state.h b/src/game/engine_state.h
+index 2f6cf58..8260b31 100644
+--- a/src/game/engine_state.h
++++ b/src/game/engine_state.h
+@@ -24,5 +24,11 @@ void engine_state_client_frame(void);
+ // engine has one. Any thread.
+ const char *engine_state_client(void);
+ const char *engine_state_server(void);
++// Whether the engine's own states are readable here (the client's names were found): game states and their
++// changes then come from the engine, not from events.
++bool engine_state_known(void);
++// Called on the client's game thread at every change of the client's state, with the names (patch 0020:
++// the client's Lua gets its GameStateChanged from it).
++void engine_state_on_client_change(void (*listener)(const char *from, const char *to));
+ // Whether a gate can hold the client's switch from -> to in this build.
+ bool engine_state_can_hold(const char *from, const char *to);
+diff --git a/src/imgui/imgui_objects.c b/src/imgui/imgui_objects.c
+index 4afc719..11725e1 100644
+--- a/src/imgui/imgui_objects.c
++++ b/src/imgui/imgui_objects.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "imgui_objects.h"
++#include "../lua/lua_slot.h"
+ #include "../lua/lua_imgui.h"
+ #include "logging.h"
+ #include <stdlib.h>
+@@ -193,6 +194,7 @@ static void clear_object(ImguiObject* obj) {
+     }
+ 
+     obj->user_data_ref = -1;
++    obj->owner_slot = lua_slot();
+ 
+     // Reset object state
+     obj->in_use = false;
+@@ -381,6 +383,7 @@ static void init_object_defaults(ImguiObject* obj, ImguiObjectType type) {
+         obj->events[i].enabled = false;
+     }
+     obj->user_data_ref = -1;
++    obj->owner_slot = lua_slot();
+ }
+ 
+ ImguiHandle imgui_object_create(ImguiObjectType type, const char* label) {
+diff --git a/src/imgui/imgui_objects.h b/src/imgui/imgui_objects.h
+index 66011c1..700b852 100644
+--- a/src/imgui/imgui_objects.h
++++ b/src/imgui/imgui_objects.h
+@@ -409,6 +409,7 @@ typedef struct ImguiObject {
+ 
+     // User data (Lua reference to arbitrary table)
+     int user_data_ref;
++    int owner_slot;     // the Lua state that made the object: its callbacks are that state's (patch 0020)
+ 
+     // Style overrides
+     struct {
+diff --git a/src/injector/main.c b/src/injector/main.c
+index e705736..8d1239a 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -71,6 +71,7 @@ extern "C" {
+ // Lua modules
+ #include "lua_ext.h"
+ #include "lua_gate.h"
++#include "lua_slot.h"
+ #include "lua_context.h"
+ #include "lua_runtime.h"
+ #include "lua_json.h"
+@@ -196,6 +197,10 @@ static void osi_dialog_request_stop(const char *dialog);
+ // Original function pointers (filled by Dobby)
+ static void *orig_InitGame = NULL;
+ static void *orig_Load = NULL;
++// The client's Lua state (patch 0020; defined with client_tick below).
++static atomic_bool g_client_session_events;
++static void server_state_poll(lua_State *L);
++static void client_state_changed(const char *from, const char *to);
+ static void *orig_DeleteAllData = NULL;
+ 
+ // WOW-BG3 patch 0018: whether Osiris holds a story, as upstream BG3SE's OsirisExtender keeps it
+@@ -656,7 +661,9 @@ static void setup_mod_namespace(lua_State *L, const char *mod_table, const char
+ // g_mod_env_ref holds a registry ref to the current mod's environment table
+ // (== Mods.<ModTable>, given an { __index = _G } metatable). It is installed onto
+ // each freshly loaded mod chunk via mod_env_apply() before the chunk runs.
+-static int g_mod_env_ref = LUA_NOREF;
++// One per Lua state (patch 0020): the reference is in the registry of the state whose chunks are loading.
++static int g_mod_env_ref_of[LUA_SLOTS] = {LUA_NOREF, LUA_NOREF};
++#define g_mod_env_ref (g_mod_env_ref_of[lua_slot()])
+ 
+ // Make Mods.<mod_table> the active per-mod _ENV for subsequently loaded chunks.
+ // Ensures the table exists, carries an { __index = _G } metatable, and has its
+@@ -981,6 +988,14 @@ static int lua_ext_utils_get_game_state(lua_State *L) {
+     // GameStateChanged's ToState) so mods can compare GetGameState() against
+     // Ext.Enums.ClientGameState.X with ==. MCM's IsMainMenu / open-on-start
+     // checks rely on this; a bare string never equals the EnumValue.
++    //
++    // WOW-BG3 patch 0020: the calling state's own machine, read from the engine (src/game/engine_state.h):
++    // the client's state in the client's Lua (an Ext.Enums.ClientGameState value), the server's in the
++    // server's (Ext.Enums.ServerGameState), as on Windows and bg3le. Before the engine has a machine, or
++    // when its states could not be found, the state inferred from events as before.
++    const bool client = lua_slot() == 1;
++    const char *name = client ? engine_state_client() : engine_state_server();
++    if (name && events_push_game_state_named(L, client, name)) return 1;
+     events_push_client_gamestate(L, events_get_current_game_state());
+     return 1;
+ }
+@@ -1083,8 +1098,8 @@ static void register_ext_api(lua_State *L) {
+     lua_mod_register(L, -1);
+ 
+     // Ext.Net namespace (network messaging - Issue #6)
+-    // Note: is_server is determined by context, for now use true as we're server-side
+-    lua_net_register(L, -1, true);
++    // The server's state gets the server-only functions (patch 0020: this runs once per state).
++    lua_net_register(L, -1, lua_slot() == 0);
+ 
+     // Ext.Level namespace (physics raycasting, tile queries)
+     lua_level_register(L, -1);
+@@ -2836,19 +2851,36 @@ static void load_mod_scripts(lua_State *L) {
+         lua_settop(L, stack_base);
+     }
+ 
+-    // Phase 2: Load all client bootstraps (in CLIENT context)
++    // Clear the per-mod loader state: without this, the last-loaded mod's
++    // environment, current-mod paths, and ModuleUUID leak into everything that
++    // runs afterwards (console Ext.Require would resolve as that mod).
++    mod_env_set(L, NULL, NULL);
++    mod_set_current(NULL, NULL, NULL);
++    lua_pushnil(L);
++    lua_setglobal(L, "ModuleUUID");
++
++    // Phase 2: every client bootstrap, in the client's own state (WOW-BG3 patch 0020). Entered as the
++    // client's, so what the scripts register (events, timers, hotkeys) is the client's and runs on the
++    // client's game thread. Without a client state (allocation failed) they load into this one, as before.
+     LOG_LUA_INFO("=== Loading Client Bootstraps ===");
+-    lua_context_set(LUA_CONTEXT_CLIENT);
++    lua_State *server_state = L;
++    lua_State *client_state = lua_runtime_client()->L;
++    const bool own_client = client_state != NULL && client_state != server_state;
++    if (own_client) {
++        lua_gate_lock_client();
++        L = client_state;
++    }
+ 
+     for (int i = 0; i < se_count; i++) {
+         const char *mod_dir = mod_get_se_dir(i);
+         if (!mod_dir || !mod_dir[0]) mod_dir = mod_get_se_name(i);
+         const char *mod_uuid = mod_get_se_uuid(i);
+ 
+-        // Re-activate this mod's per-mod _ENV for the client phase (the server
+-        // phase left the ref pointing at the last-loaded mod).
++        // The client's state has its own Mods table: set this mod's namespace up there too, then make it
++        // the active _ENV for the mod's chunks.
+         char *mod_table = get_mod_table_name(mod_dir);
+         if (mod_table) {
++            if (own_client) setup_mod_namespace(L, mod_table, mod_uuid);
+             mod_env_set(L, mod_table, mod_uuid);
+             free(mod_table);
+         }
+@@ -2866,13 +2898,14 @@ static void load_mod_scripts(lua_State *L) {
+         lua_settop(L, stack_base);
+     }
+ 
+-    // Clear the per-mod loader state: without this, the last-loaded mod's
+-    // environment, current-mod paths, and ModuleUUID leak into everything that
+-    // runs afterwards (console Ext.Require would resolve as that mod).
+     mod_env_set(L, NULL, NULL);
+     mod_set_current(NULL, NULL, NULL);
+     lua_pushnil(L);
+     lua_setglobal(L, "ModuleUUID");
++    if (own_client) {
++        lua_gate_unlock();
++        L = server_state;
++    }
+ 
+     // Stay in CLIENT context after loading (we're on a client machine)
+     LOG_MOD_INFO("=== Mod Script Loading Complete (final context=Client) ===");
+@@ -3084,18 +3117,46 @@ static void init_lua(void) {
+     lua_State *client_L = luaL_newstate();
+     if (client_L) {
+         luaL_openlibs(client_L);
+-        lua_newtable(client_L);
+-        lua_pushcfunction(client_L, lua_ext_context_isserver);
+-        lua_setfield(client_L, -2, "IsServer");
+-        lua_pushcfunction(client_L, lua_ext_context_isclient);
+-        lua_setfield(client_L, -2, "IsClient");
+-        lua_pushcfunction(client_L, lua_ext_context_getcontext);
+-        lua_setfield(client_L, -2, "GetContext");
+-        lua_pushcfunction(client_L, lua_global_print);
+-        lua_setfield(client_L, -2, "Print");
+-        lua_setglobal(client_L, "Ext");
+         lua_runtime_register(LUA_CONTEXT_CLIENT, client_L);
+-        LOG_LUA_INFO("Client VM registered (script-empty until E2.3)");
++        // WOW-BG3 patch 0020: the client's own state, with the same Ext as the server's. Built inside the
++        // gate as the client's, so everything it registers lands
++        // in the client's registries. Mods' BootstrapClient.lua load into it (load_mod_scripts) and the
++        // client's game thread ticks it (client_tick).
++        lua_gate_lock_client();
++        lifetime_lua_init(client_L);
++        enum_register_metatables(client_L);
++        register_ext_api(client_L);
++        // Ext.Osiris and Osi exist in the client's state too, as in bg3le's (mods probe for them); the
++        // story is the server's, so a listener registered here is kept apart and not called.
++        lua_osiris_register(client_L);
++        register_osi_namespace(client_L);
++        register_global_functions(client_L);
++        entity_register_lua(client_L);
++        lua_getglobal(client_L, "Ext");
++        if (lua_istable(client_L, -1)) {
++            lua_input_register(client_L, lua_gettop(client_L));
++            lua_math_register(client_L, lua_gettop(client_L));
++            lua_getfield(client_L, -1, "Entity");
++            if (lua_istable(client_L, -1)) {
++                lua_pushcfunction(client_L, lua_entity_get_discovered_players);
++                lua_setfield(client_L, -2, "GetDiscoveredPlayers");
++            }
++            lua_pop(client_L, 1);
++        }
++        lua_pop(client_L, 1);
++        luaL_dostring(client_L,
++            "Ext.Utils.Random = Ext.Math.Random\n"
++            "Ext.Utils.Round = Ext.Math.Round\n");
++        entity_events_register_lua(client_L);
++        lua_getglobal(client_L, "Ext");
++        lua_getfield(client_L, -1, "Entity");
++        if (lua_istable(client_L, -1)) {
++            entity_tracing_register_lua(client_L, lua_gettop(client_L));
++            ecs_system_update_register_lua(client_L, lua_gettop(client_L));
++        }
++        lua_pop(client_L, 2);
++        lua_gate_unlock();
++        LOG_LUA_INFO("Client Lua state ready (its own Ext; client bootstraps load into it)");
+     } else {
+         LOG_LUA_WARN("Client VM allocation failed — continuing single-VM");
+     }
+@@ -3329,6 +3390,8 @@ static bool deferred_session_init_tick(void) {
+     game_state_on_session_loaded(L);  // LoadSession → Running
+     events_fire(L, EVENT_SESSION_LOADED);
+     events_fire(L, EVENT_MODULE_RESUME);
++    // The client's state gets the same events from its own tick, on its own thread (client_tick).
++    atomic_store(&g_client_session_events, true);
+ 
+     // Step 6: Now net hooks can proceed (state is Running)
+     net_hooks_request_deferred_init();
+@@ -4016,8 +4079,11 @@ static void server_tick(void) {
+         events_poll_oneframe_components(L);
+ 
+         // Process pending network messages (Issue #6: NetChannel API)
+-        // Note: In full implementation, client_L would be the client Lua state
+-        lua_net_process_messages(L, L);  // Both server and client in same process for now
++        // The messages for the server; the client's own tick delivers the client's (client_tick).
++        lua_net_process_messages(L, lua_runtime_client()->L ? NULL : L);
++
++        // GameStateChanged from the server's own state machine (patch 0020).
++        server_state_poll(L);
+ 
+         // Drain IMGUI event callbacks (OnClick/OnChange/OnClose) on the main
+         // thread — they are queued from the render thread to avoid racing the
+@@ -4042,8 +4108,72 @@ static void server_tick(void) {
+     }
+ }
+ 
++// ---- the client's Lua state (WOW-BG3 patch 0020) ----
++//
++// Mods' BootstrapClient.lua run in a state of their own, as on Windows and bg3le, and that state is run by
++// the client's game thread: once per client frame (the client world's update) it gets its key events, its
++// timers, Tick, the net messages for the client, its widgets' callbacks, and, after a session's init, the
++// session's events. Its GameStateChanged comes from the engine's client state machine at each change.
++
++// Server tick -> client tick: the session's events are due in the client's state.
++static atomic_bool g_client_session_events = false;
++
++// GameStateChanged in the server's state, from the server's own state machine.
++static void server_state_poll(lua_State *L) {
++    static const char *last = NULL;
++    if (!engine_state_known()) return;
++    const char *now = engine_state_server();
++    if (now != NULL && last != NULL && now != last) {
++        LOG_GAME_INFO("gamestate: server %s -> %s", last, now);
++        events_fire_game_state_named(L, false, last, now);
++    }
++    if (now != NULL) last = now;
++}
++
++// On the client's game thread, at each change of the client's state (engine_state_client_frame).
++static void client_state_changed(const char *from, const char *to) {
++    if (!lua_runtime_client()->L) return;
++    lua_gate_lock_client();
++    lua_State *L = lua_runtime_client()->L;
++    if (L) events_fire_game_state_named(L, true, from, to);
++    lua_gate_unlock();
++}
++
++static void client_tick(void) {
++    static double last_ms = 0;
++    if (!lua_runtime_client()->L) return;
++    lua_gate_lock_client();
++    lua_State *L = lua_runtime_client()->L;
++    if (!L) {
++        lua_gate_unlock();
++        return;
++    }
++    input_poll(L);
++    console_run_client_queue(L);
++    timer_update(L);
++    timer_update_persistent(L);
++
++    double now = timer_get_monotonic_ms();
++    if (last_ms == 0) last_ms = now;
++    float delta_seconds = (float)((now - last_ms) / 1000.0);
++    last_ms = now;
++    events_fire_tick(L, delta_seconds);
++
++    lua_net_process_messages(NULL, L);
++    lua_imgui_process_events(L);
++
++    if (atomic_exchange(&g_client_session_events, false)) {
++        events_fire(L, EVENT_STATS_STRUCTURE_LOADED);
++        events_fire(L, EVENT_STATS_LOADED);
++        events_fire(L, EVENT_SESSION_LOADED);
++        events_fire(L, EVENT_MODULE_RESUME);
++    }
++    lua_gate_unlock();
++}
++
+ // ecs::EntityWorld::Update(ls::GameTime const&): the server's world drives server_tick, the client's world the
+-// native plugins' frame handlers (bg3le calls them once per client frame on the client's game thread).
++// client's Lua state and the native plugins' frame handlers (bg3le calls them once per client frame on the
++// client's game thread).
+ static void fake_EntityWorldUpdate(void *world, const void *game_time) {
+     ((void (*)(void *, const void *))orig_EntityWorldUpdate)(world, game_time);
+     int side = entity_world_side(world);
+@@ -4052,6 +4182,7 @@ static void fake_EntityWorldUpdate(void *world, const void *game_time) {
+         server_tick();
+     } else if (side == 2) {
+         engine_state_client_frame();
++        client_tick();
+         plugins_dispatch_frame();
+     }
+ }
+@@ -4560,6 +4691,9 @@ init_subsystems:
+                     // The client's and server's game states and the plugins' state gates (patch 0014), by the game's
+                     // own symbol names.
+                     engine_state_install();
++                    // Game states and their changes from the engine's own machines, per side (patch 0020).
++                    engine_state_on_client_change(client_state_changed);
++                    events_use_engine_game_states(engine_state_known());
+ 
+                     // Initialize stats manager
+                     stats_manager_init(binary_base);
+diff --git a/src/input/input_hooks.m b/src/input/input_hooks.m
+index 58871d7..37f87d6 100644
+--- a/src/input/input_hooks.m
++++ b/src/input/input_hooks.m
+@@ -20,6 +20,7 @@
+ #include "../lua/lua_events.h"
+ #include "../imgui/imgui_metal_backend.h"
+ #include "../lua/lua_runtime.h"
++#include "../lua/lua_slot.h"
+ #include "../plugins/plugin_host.h"
+ 
+ // ============================================================================
+@@ -56,9 +57,11 @@
+ } QueuedKeyEvent;
+ 
+ static pthread_mutex_t s_event_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
+-static QueuedKeyEvent s_event_queue[INPUT_EVENT_QUEUE_CAPACITY];
+-static uint32_t s_event_queue_head = 0;
+-static uint32_t s_event_queue_tail = 0;
++// One queue per Lua state (patch 0020): a key goes into both and each state's own tick drains its own, so
++// the client's handlers run on the client's game thread and the server's on the server's.
++static QueuedKeyEvent s_event_queue_of[LUA_SLOTS][INPUT_EVENT_QUEUE_CAPACITY];
++static uint32_t s_event_queue_head_of[LUA_SLOTS];
++static uint32_t s_event_queue_tail_of[LUA_SLOTS];
+ 
+ /**
+  * Enqueue a key event for later Lua dispatch.
+@@ -66,23 +69,25 @@
+ static void enqueue_key_event(int keyCode, bool pressed, int modifiers, const char *character) {
+     pthread_mutex_lock(&s_event_queue_mutex);
+ 
+-    uint32_t next_tail = (s_event_queue_tail + 1) % INPUT_EVENT_QUEUE_CAPACITY;
+-    if (next_tail == s_event_queue_head) {
+-        // Queue full: drop oldest to preserve most recent input
+-        s_event_queue_head = (s_event_queue_head + 1) % INPUT_EVENT_QUEUE_CAPACITY;
+-    }
++    for (int slot = 0; slot < LUA_SLOTS; slot++) {
++        uint32_t next_tail = (s_event_queue_tail_of[slot] + 1) % INPUT_EVENT_QUEUE_CAPACITY;
++        if (next_tail == s_event_queue_head_of[slot]) {
++            // Queue full: drop oldest to preserve most recent input
++            s_event_queue_head_of[slot] = (s_event_queue_head_of[slot] + 1) % INPUT_EVENT_QUEUE_CAPACITY;
++        }
+ 
+-    QueuedKeyEvent *dst = &s_event_queue[s_event_queue_tail];
+-    dst->keyCode = keyCode;
+-    dst->pressed = pressed;
+-    dst->modifiers = modifiers;
+-    dst->character[0] = '\0';
+-    if (character && character[0]) {
+-        strncpy(dst->character, character, sizeof(dst->character) - 1);
+-        dst->character[sizeof(dst->character) - 1] = '\0';
+-    }
++        QueuedKeyEvent *dst = &s_event_queue_of[slot][s_event_queue_tail_of[slot]];
++        dst->keyCode = keyCode;
++        dst->pressed = pressed;
++        dst->modifiers = modifiers;
++        dst->character[0] = '\0';
++        if (character && character[0]) {
++            strncpy(dst->character, character, sizeof(dst->character) - 1);
++            dst->character[sizeof(dst->character) - 1] = '\0';
++        }
+ 
+-    s_event_queue_tail = next_tail;
++        s_event_queue_tail_of[slot] = next_tail;
++    }
+     pthread_mutex_unlock(&s_event_queue_mutex);
+ }
+ 
+@@ -93,15 +98,16 @@ void input_poll(lua_State *L) {
+     if (!L) return;
+     if (!s_initialized) return;
+ 
+-    // Drain without holding the lock during Lua calls.
++    // Drain without holding the lock during Lua calls. The queue is the calling state's.
++    const int slot = lua_slot();
+     while (1) {
+         QueuedKeyEvent ev;
+         bool have_event = false;
+ 
+         pthread_mutex_lock(&s_event_queue_mutex);
+-        if (s_event_queue_head != s_event_queue_tail) {
+-            ev = s_event_queue[s_event_queue_head];
+-            s_event_queue_head = (s_event_queue_head + 1) % INPUT_EVENT_QUEUE_CAPACITY;
++        if (s_event_queue_head_of[slot] != s_event_queue_tail_of[slot]) {
++            ev = s_event_queue_of[slot][s_event_queue_head_of[slot]];
++            s_event_queue_head_of[slot] = (s_event_queue_head_of[slot] + 1) % INPUT_EVENT_QUEUE_CAPACITY;
+             have_event = true;
+         }
+         pthread_mutex_unlock(&s_event_queue_mutex);
+diff --git a/src/input/lua_input.c b/src/input/lua_input.c
+index 3a4aff7..d9faaa6 100644
+--- a/src/input/lua_input.c
++++ b/src/input/lua_input.c
+@@ -8,6 +8,7 @@
+ #include "../core/logging.h"
+ #include "../lua/lua_gate.h"
+ #include "../lua/lua_runtime.h"
++#include "../lua/lua_slot.h"
+ 
+ #include <lua.h>
+ #include <lauxlib.h>
+@@ -24,6 +25,7 @@ typedef struct {
+     int callback_ref;       // Lua registry reference
+     int handle;             // C hotkey handle
+     bool active;
++    int owner_slot;         // the Lua state that registered it (lua_slot.h; patch 0020)
+ } LuaHotkey;
+ 
+ static LuaHotkey s_lua_hotkeys[MAX_LUA_HOTKEYS];
+@@ -38,14 +40,12 @@ static int s_lua_hotkey_count = 0;
+ static void lua_hotkey_callback(void *userData) {
+     int idx = (int)(intptr_t)userData;
+     if (idx < 0 || idx >= MAX_LUA_HOTKEYS) return;
+-    if (!lua_runtime_state_for(LUA_CONTEXT_SERVER)) return;
+-
+     // May fire from the input hook thread - serialize Lua access (lua_gate.h).
+     // Resolve state and slot only under the gate: shutdown unregisters the
+     // runtime while holding it, so a waiter blocked here must re-resolve
+-    // instead of using a captured (possibly freed) state.
+-    lua_gate_lock();
+-    lua_State *L = lua_runtime_state_for(LUA_CONTEXT_SERVER);
++    // instead of using a captured (possibly freed) state. The callback is a
++    // reference of the state that registered the hotkey: that state runs it.
++    lua_State *L = lua_enter_slot(s_lua_hotkeys[idx].owner_slot);
+     if (!L || !s_lua_hotkeys[idx].active) {
+         lua_gate_unlock();
+         return;
+@@ -325,6 +325,7 @@ static int lua_input_register_hotkey(lua_State *L) {
+     // Store in our registry
+     s_lua_hotkeys[idx].callback_ref = ref;
+     s_lua_hotkeys[idx].handle = handle;
++    s_lua_hotkeys[idx].owner_slot = lua_slot();
+     s_lua_hotkeys[idx].active = true;
+     s_lua_hotkey_count++;
+ 
+@@ -344,7 +345,7 @@ static int lua_input_unregister_hotkey(lua_State *L) {
+ 
+     // Find and remove
+     for (int i = 0; i < MAX_LUA_HOTKEYS; i++) {
+-        if (s_lua_hotkeys[i].active && s_lua_hotkeys[i].handle == handle) {
++        if (s_lua_hotkeys[i].active && s_lua_hotkeys[i].handle == handle && s_lua_hotkeys[i].owner_slot == lua_slot()) {
+             luaL_unref(L, LUA_REGISTRYINDEX, s_lua_hotkeys[i].callback_ref);
+             s_lua_hotkeys[i].active = false;
+             s_lua_hotkey_count--;
+diff --git a/src/lua/lua_context.c b/src/lua/lua_context.c
+index 5b38eb1..01a4f71 100644
+--- a/src/lua/lua_context.c
++++ b/src/lua/lua_context.c
+@@ -44,14 +44,8 @@ void lua_context_set(LuaContext ctx) {
+         return;
+     }
+ 
+-    LuaContext old_ctx = g_current_context;
++    // Set by the Lua gate on every lock and unlock (two states, patch 0020): not logged.
+     g_current_context = ctx;
+-
+-    if (old_ctx != ctx) {
+-        LOG_LUA_INFO("Lua context changed: %s -> %s",
+-                    lua_context_get_name(old_ctx),
+-                    lua_context_get_name(ctx));
+-    }
+ }
+ 
+ LuaContext lua_context_get(void) {
+@@ -87,9 +81,10 @@ const char* lua_context_get_name(LuaContext ctx) {
+  * bootstraps are still single-VM.
+  */
+ static LuaContext effective_context(lua_State *L) {
++    // The calling state's own context: each state is the server's or the client's for good.
+     LuaRuntime *rt = lua_runtime_for_state(L);
+-    if (rt && rt->context == LUA_CONTEXT_CLIENT) {
+-        return LUA_CONTEXT_CLIENT;
++    if (rt) {
++        return rt->context;
+     }
+     return g_current_context;
+ }
+diff --git a/src/lua/lua_events.c b/src/lua/lua_events.c
+index e2c3d5a..a5c2441 100644
+--- a/src/lua/lua_events.c
++++ b/src/lua/lua_events.c
+@@ -20,6 +20,7 @@
+ #include <stdatomic.h>
+ #include <string.h>
+ #include <mach/mach_time.h>
++#include "lua_slot.h"
+ 
+ // ============================================================================
+ // Constants
+@@ -50,10 +51,16 @@ typedef struct {
+ // Static State
+ // ============================================================================
+ 
+-static EventHandler g_handlers[EVENT_MAX][MAX_EVENT_HANDLERS];
+-static int g_handler_counts[EVENT_MAX] = {0};
++// Two Lua states (patch 0020): the handlers, their counts, the dispatch depth and the deferred
++// unsubscriptions are kept once per state and picked by the state the Lua gate's holder runs
++// (lua_slot.h), so a state fires and removes only what it subscribed.
++static EventHandler g_handlers_of[LUA_SLOTS][EVENT_MAX][MAX_EVENT_HANDLERS];
++#define g_handlers (g_handlers_of[lua_slot()])
++static int g_handler_counts_of[LUA_SLOTS][EVENT_MAX];
++#define g_handler_counts (g_handler_counts_of[lua_slot()])
+ static uint64_t g_next_handler_id = 1;  // Global counter, never reuse
+-static int g_dispatch_depth[EVENT_MAX] = {0};  // Reentrancy tracking
++static int g_dispatch_depth_of[LUA_SLOTS][EVENT_MAX];  // Reentrancy tracking
++#define g_dispatch_depth (g_dispatch_depth_of[lua_slot()])
+ static int g_initialized = 0;
+ static bool g_trace_enabled = false;  // Event tracing for debugging
+ static int g_current_game_state = 0;  // Cached from GameStateChanged (for Ext.Utils.GetGameState)
+@@ -75,8 +82,10 @@ static ModHealthEntry g_mod_health[MAX_MOD_HEALTH];
+ static int g_mod_health_count = 0;
+ 
+ // Deferred unsubscriptions (processed after dispatch completes)
+-static DeferredUnsubscribe g_deferred_unsubs[MAX_DEFERRED_OPERATIONS];
+-static int g_deferred_unsub_count = 0;
++static DeferredUnsubscribe g_deferred_unsubs_of[LUA_SLOTS][MAX_DEFERRED_OPERATIONS];
++#define g_deferred_unsubs (g_deferred_unsubs_of[lua_slot()])
++static int g_deferred_unsub_count_of[LUA_SLOTS];
++#define g_deferred_unsub_count (g_deferred_unsub_count_of[lua_slot()])
+ 
+ // Event names for logging and Lua
+ static const char *g_event_names[EVENT_MAX] = {
+@@ -328,11 +337,11 @@ void events_init(void) {
+     // Initialize handler counts and dispatch depth
+     // Note: g_handlers array doesn't need initialization - only slots up to
+     // g_handler_counts[e] are ever accessed, and they're properly filled on Subscribe
+-    memset(g_handler_counts, 0, sizeof(g_handler_counts));
+-    memset(g_dispatch_depth, 0, sizeof(g_dispatch_depth));
++    memset(g_handler_counts_of, 0, sizeof(g_handler_counts_of));
++    memset(g_dispatch_depth_of, 0, sizeof(g_dispatch_depth_of));
+ 
+     g_next_handler_id = 1;
+-    g_deferred_unsub_count = 0;
++    memset(g_deferred_unsub_count_of, 0, sizeof(g_deferred_unsub_count_of));
+     g_initialized = 1;
+ 
+     // Initialise the one-frame poll cache (sets component_name pointers)
+@@ -564,11 +573,88 @@ void events_push_client_gamestate(lua_State *L, int internal_state) {
+     lua_pushinteger(L, server_state_to_ecl(internal_state));
+ }
+ 
++// WOW-BG3 patch 0020: a state by its engine name, as the calling side's enum value
++// (Ext.Enums.ClientGameState.X or Ext.Enums.ServerGameState.X), or the name itself when the enum has no
++// such label. Always pushes one value.
++bool events_push_game_state_named(lua_State *L, bool client, const char *name) {
++    if (!name) return false;
++    int base = lua_gettop(L);
++    lua_getglobal(L, "Ext");
++    if (lua_istable(L, -1)) {
++        lua_getfield(L, -1, "Enums");
++        if (lua_istable(L, -1) || lua_isuserdata(L, -1)) {
++            lua_getfield(L, -1, client ? "ClientGameState" : "ServerGameState");
++            if (lua_istable(L, -1) || lua_isuserdata(L, -1)) {
++                lua_getfield(L, -1, name);
++                if (!lua_isnil(L, -1)) {
++                    lua_insert(L, base + 1);
++                    lua_settop(L, base + 1);
++                    return true;
++                }
++            }
++        }
++    }
++    lua_settop(L, base);
++    lua_pushstring(L, name);
++    return true;
++}
++
++static bool g_engine_states = false;  // GameStateChanged comes from the engine's own states (below)
++
++void events_use_engine_game_states(bool on) { g_engine_states = on; }
++
++// GameStateChanged of one side, from the engine's own state names: fired in the server's state at the
++// server's changes and in the client's at the client's (each on its own thread).
++void events_fire_game_state_named(lua_State *L, bool client, const char *from, const char *to) {
++    if (!L || !from || !to) return;
++    if (g_handler_counts[EVENT_GAME_STATE_CHANGED] == 0) return;
++    g_dispatch_depth[EVENT_GAME_STATE_CHANGED]++;
++    for (int i = 0; i < g_handler_counts[EVENT_GAME_STATE_CHANGED]; i++) {
++        EventHandler *h = &g_handlers[EVENT_GAME_STATE_CHANGED][i];
++        if (h->callback_ref == LUA_NOREF || h->callback_ref == LUA_REFNIL) continue;
++        ModHealthEntry *mh = mod_health_get_or_create(h->mod_name);
++        if (mh && mh->soft_disabled) continue;
++        mod_set_current(h->mod_name, NULL, NULL);
++        lua_rawgeti(L, LUA_REGISTRYINDEX, h->callback_ref);
++        if (!lua_isfunction(L, -1)) {
++            lua_pop(L, 1);
++            mod_set_current(NULL, NULL, NULL);
++            continue;
++        }
++        lua_newtable(L);
++        events_push_game_state_named(L, client, from);
++        lua_setfield(L, -2, "FromState");
++        events_push_game_state_named(L, client, to);
++        lua_setfield(L, -2, "ToState");
++        if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
++            const char *err = lua_tostring(L, -1);
++            LOG_EVENTS_ERROR("GameStateChanged handler error (id=%llu, mod=%s): %s",
++                       h->handler_id, h->mod_name, err ? err : "unknown");
++            mod_health_record_error(h->mod_name, err);
++            lua_pop(L, 1);
++        } else {
++            mod_health_record_success(h->mod_name);
++        }
++        mod_set_current(NULL, NULL, NULL);
++        if (h->once && g_deferred_unsub_count < MAX_DEFERRED_OPERATIONS) {
++            g_deferred_unsubs[g_deferred_unsub_count++] =
++                (DeferredUnsubscribe){EVENT_GAME_STATE_CHANGED, h->handler_id};
++        }
++    }
++    g_dispatch_depth[EVENT_GAME_STATE_CHANGED]--;
++    if (g_dispatch_depth[EVENT_GAME_STATE_CHANGED] == 0) {
++        process_deferred_unsubscribes(L, EVENT_GAME_STATE_CHANGED);
++    }
++}
++
+ void events_fire_game_state_changed(lua_State *L, int fromState, int toState) {
+     // Cache the current game state for Ext.Utils.GetGameState()
+     g_current_game_state = toState;
+ 
+     if (!L) return;
++    // The engine's own states are readable: GameStateChanged is fired from them
++    // (events_fire_game_state_named), not from this state inferred from events.
++    if (g_engine_states) return;
+ 
+     int count = g_handler_counts[EVENT_GAME_STATE_CHANGED];
+     if (count == 0) return;
+@@ -1913,7 +1999,8 @@ void events_fire_net_message(lua_State *L, const char *channel, const char *payl
+ 
+ // Registry key for the per-channel listener table
+ // Layout: g_net_listener_registry_ref -> { [channel] = { callback1, callback2, ... } }
+-static int g_net_listener_registry_ref = LUA_NOREF;
++static int g_net_listener_registry_ref_of[LUA_SLOTS] = {LUA_NOREF, LUA_NOREF};
++#define g_net_listener_registry_ref (g_net_listener_registry_ref_of[lua_slot()])
+ 
+ void events_register_net_listener(lua_State *L, const char *channel, int callback_ref) {
+     if (!L || !channel) return;
+diff --git a/src/lua/lua_events.h b/src/lua/lua_events.h
+index df65a37..3cb0a6f 100644
+--- a/src/lua/lua_events.h
++++ b/src/lua/lua_events.h
+@@ -132,6 +132,11 @@ void events_push_client_gamestate(lua_State *L, int internal_state);
+  * @param modifiers Modifier bitmask (shift/ctrl/alt/cmd)
+  * @param character Character string (if printable)
+  */
++// WOW-BG3 patch 0020: game states by the engine's own names, per side (see lua_events.c).
++bool events_push_game_state_named(lua_State *L, bool client, const char *name);
++void events_use_engine_game_states(bool on);
++void events_fire_game_state_named(lua_State *L, bool client, const char *from, const char *to);
++
+ void events_fire_key_input(lua_State *L, int keyCode, bool pressed, int modifiers, const char *character);
+ 
+ /**
+diff --git a/src/lua/lua_gate.c b/src/lua/lua_gate.c
+index d63d539..652c5b5 100644
+--- a/src/lua/lua_gate.c
++++ b/src/lua/lua_gate.c
+@@ -1,4 +1,5 @@
+ #include "lua_gate.h"
++#include "lua_context.h"
+ 
+ #include <pthread.h>
+ 
+@@ -13,16 +14,45 @@ static void gate_init(void) {
+     pthread_mutexattr_destroy(&attr);
+ }
+ 
++/* The context each lock found, put back by its unlock. Touched only by the gate's holder. */
++#define GATE_MAX_DEPTH 64
++static LuaContext s_found[GATE_MAX_DEPTH];
++static int s_depth = 0;
++
++static void gate_entered(LuaContext context) {
++    if (s_depth < GATE_MAX_DEPTH) s_found[s_depth] = lua_context_get();
++    s_depth++;
++    lua_context_set(context);
++}
++
+ void lua_gate_lock(void) {
+     pthread_once(&s_gate_once, gate_init);
+     pthread_mutex_lock(&s_gate);
++    gate_entered(LUA_CONTEXT_SERVER);
+ }
+ 
+ int lua_gate_trylock(void) {
+     pthread_once(&s_gate_once, gate_init);
+-    return pthread_mutex_trylock(&s_gate) == 0;
++    if (pthread_mutex_trylock(&s_gate) != 0) return 0;
++    gate_entered(LUA_CONTEXT_SERVER);
++    return 1;
++}
++
++void lua_gate_lock_client(void) {
++    pthread_once(&s_gate_once, gate_init);
++    pthread_mutex_lock(&s_gate);
++    gate_entered(LUA_CONTEXT_CLIENT);
++}
++
++void lua_gate_lock_for(int context) {
++    if (context == LUA_CONTEXT_CLIENT) lua_gate_lock_client();
++    else lua_gate_lock();
+ }
+ 
+ void lua_gate_unlock(void) {
++    if (s_depth > 0) {
++        s_depth--;
++        if (s_depth < GATE_MAX_DEPTH) lua_context_set(s_found[s_depth]);
++    }
+     pthread_mutex_unlock(&s_gate);
+ }
+diff --git a/src/lua/lua_gate.h b/src/lua/lua_gate.h
+index 9aff4ce..1bd9591 100644
+--- a/src/lua/lua_gate.h
++++ b/src/lua/lua_gate.h
+@@ -19,12 +19,28 @@
+  * a nested event dispatch).
+  */
+ 
++/*
++ * WOW-BG3 patch 0020: two Lua states, one gate. The gate also says which state its holder is running: the
++ * current context (lua_context_get) is set on every lock and put back on the unlock, so it is the server's
++ * inside lua_gate_lock and the client's inside lua_gate_lock_client, whatever thread holds it and however
++ * the locks nest. Every registry of Lua references is kept once per state and picked by it
++ * (src/lua/lua_slot.h), so no state ever resolves a reference the other one made.
++ */
++
++/* Enter the server's state. */
+ void lua_gate_lock(void);
+ 
+-/* Returns 1 and holds the gate on success, 0 if another thread holds it.
++/* Returns 1 and holds the gate (server's state) on success, 0 if another thread holds it.
+  * For periodic pollers that can just retry on their next tick. */
+ int lua_gate_trylock(void);
+ 
++/* Enter the client's state (the client's game thread: its frame, its events). */
++void lua_gate_lock_client(void);
++
++/* Enter the state of `context` (LUA_CONTEXT_CLIENT: the client's; anything else: the server's). For
++ * callbacks that belong to the state that registered them. */
++void lua_gate_lock_for(int context);
++
+ void lua_gate_unlock(void);
+ 
+ #endif // LUA_GATE_H
+diff --git a/src/lua/lua_imgui.c b/src/lua/lua_imgui.c
+index 9093775..d0fb5c5 100644
+--- a/src/lua/lua_imgui.c
++++ b/src/lua/lua_imgui.c
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "lua_imgui.h"
++#include "lua_slot.h"
+ #include "lua_gate.h"
+ #include "lua_runtime.h"
+ #include "imgui_metal_backend.h"
+@@ -2589,9 +2590,11 @@ typedef struct {
+ } ImguiQueuedEvent;
+ 
+ #define IMGUI_EVENT_QUEUE_MAX 512
+-static ImguiQueuedEvent s_imgui_event_queue[IMGUI_EVENT_QUEUE_MAX];
+-static int s_imgui_event_head = 0;
+-static int s_imgui_event_tail = 0;
++// One queue per Lua state (patch 0020): an event waits in the queue of the state that made its widget and
++// that state's own tick runs the callback.
++static ImguiQueuedEvent s_imgui_event_queue_of[LUA_SLOTS][IMGUI_EVENT_QUEUE_MAX];
++static int s_imgui_event_head_of[LUA_SLOTS];
++static int s_imgui_event_tail_of[LUA_SLOTS];
+ static pthread_mutex_t s_imgui_event_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ void lua_imgui_fire_event(ImguiHandle handle, ImguiEventType event, ...) {
+@@ -2604,14 +2607,17 @@ void lua_imgui_fire_event(ImguiHandle handle, ImguiEventType event, ...) {
+         has_arg = 1;
+     }
+ 
++    ImguiObject *owner = imgui_object_get(handle);
++    const int slot = owner && owner->owner_slot == 1 ? 1 : 0;
+     pthread_mutex_lock(&s_imgui_event_mutex);
+-    int next = (s_imgui_event_tail + 1) % IMGUI_EVENT_QUEUE_MAX;
+-    if (next != s_imgui_event_head) {  // drop if full rather than block the render thread
+-        s_imgui_event_queue[s_imgui_event_tail].handle = handle;
+-        s_imgui_event_queue[s_imgui_event_tail].event = event;
+-        s_imgui_event_queue[s_imgui_event_tail].has_arg = has_arg;
+-        s_imgui_event_queue[s_imgui_event_tail].arg = arg;
+-        s_imgui_event_tail = next;
++    int next = (s_imgui_event_tail_of[slot] + 1) % IMGUI_EVENT_QUEUE_MAX;
++    if (next != s_imgui_event_head_of[slot]) {  // drop if full rather than block the render thread
++        ImguiQueuedEvent *q = &s_imgui_event_queue_of[slot][s_imgui_event_tail_of[slot]];
++        q->handle = handle;
++        q->event = event;
++        q->has_arg = has_arg;
++        q->arg = arg;
++        s_imgui_event_tail_of[slot] = next;
+     }
+     pthread_mutex_unlock(&s_imgui_event_mutex);
+ }
+@@ -2656,39 +2662,31 @@ static void imgui_run_event(lua_State *L, const ImguiQueuedEvent *ev) {
+ // enqueueing without deadlock.
+ void lua_imgui_process_events(lua_State *L) {
+     if (!L) return;
++    const int slot = lua_slot();  // the calling state's queue
+     for (;;) {
+         pthread_mutex_lock(&s_imgui_event_mutex);
+-        if (s_imgui_event_head == s_imgui_event_tail) {
++        if (s_imgui_event_head_of[slot] == s_imgui_event_tail_of[slot]) {
+             pthread_mutex_unlock(&s_imgui_event_mutex);
+             break;
+         }
+-        ImguiQueuedEvent ev = s_imgui_event_queue[s_imgui_event_head];
+-        s_imgui_event_head = (s_imgui_event_head + 1) % IMGUI_EVENT_QUEUE_MAX;
++        ImguiQueuedEvent ev = s_imgui_event_queue_of[slot][s_imgui_event_head_of[slot]];
++        s_imgui_event_head_of[slot] = (s_imgui_event_head_of[slot] + 1) % IMGUI_EVENT_QUEUE_MAX;
+         pthread_mutex_unlock(&s_imgui_event_mutex);
+         imgui_run_event(L, &ev);
+     }
+ }
+ 
+ void lua_imgui_cleanup_refs(ImguiHandle handle) {
+-    // IMGUI is client-owned (E2.0 audit 1.2), but its refs are created by
+-    // mod code running in the bootstrap VM — resolve SERVER until E2.3
+-    // splits bootstraps and Category-2 owner tags land, or the refs would
+-    // be unref'd against the wrong (script-empty) client VM.
+-    if (!lua_runtime_state_for(LUA_CONTEXT_SERVER)) {
+-        return;
+-    }
+-
++    // The references belong to the state that made the object (patch 0020): release them there.
+     // Reached both from Lua (already gate-admitted; the gate is recursive)
+     // and from native ImGui teardown, which must serialize + revalidate.
+-    lua_gate_lock();
+-    lua_State *L = lua_runtime_state_for(LUA_CONTEXT_SERVER);
+-    if (!L) {
+-        lua_gate_unlock();
+-        return;
+-    }
+-
+     ImguiObject *obj = imgui_object_get(handle);
+     if (!obj) {
++        return;
++    }
++    lua_State *L = lua_enter_slot(obj->owner_slot);
++    obj = imgui_object_get(handle);
++    if (!L || !obj) {
+         lua_gate_unlock();
+         return;
+     }
+diff --git a/src/lua/lua_net.c b/src/lua/lua_net.c
+index c0ffde6..c90aeba 100644
+--- a/src/lua/lua_net.c
++++ b/src/lua/lua_net.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "lua_net.h"
++#include "lua_slot.h"
+ #include "lua_net_scripts.h"
+ #include "../network/message_bus.h"
+ #include "../network/callback_registry.h"
+@@ -22,7 +23,8 @@
+ // Static State
+ // ============================================================================
+ 
+-static bool s_is_server_context = false;
++// The calling state's side: the gate's holder runs the server's state or the client's (patch 0020).
++#define s_is_server_context (lua_slot() == 0)
+ static bool s_initialized = false;
+ 
+ // ============================================================================
+@@ -311,7 +313,6 @@ void lua_net_init(void) {
+ }
+ 
+ void lua_net_register(lua_State *L, int ext_table_index, bool is_server) {
+-    s_is_server_context = is_server;
+ 
+     // Convert to absolute index before pushing new values onto stack
+     int abs_ext_index = lua_absindex(L, ext_table_index);
+diff --git a/src/lua/lua_osiris.c b/src/lua/lua_osiris.c
+index 5194f7a..60d07a5 100644
+--- a/src/lua/lua_osiris.c
++++ b/src/lua/lua_osiris.c
+@@ -8,6 +8,7 @@
+ #include "lua_context.h"
+ #include "custom_functions.h"
+ #include "logging.h"
++#include "lua_slot.h"
+ 
+ #include <string.h>
+ 
+@@ -39,8 +40,13 @@ static int check_osiris_context(const char *operation) {
+ // Internal State
+ // ============================================================================
+ 
+-static OsirisListener osiris_listeners[MAX_OSIRIS_LISTENERS];
+-static int osiris_listener_count = 0;
++// One set per Lua state (patch 0020): a listener's callback is a reference of the state that registered it.
++// Osiris events are dispatched in the server's state (the story is the server's), so the server's listeners
++// are the ones called.
++static OsirisListener osiris_listeners_of[LUA_SLOTS][MAX_OSIRIS_LISTENERS];
++#define osiris_listeners (osiris_listeners_of[lua_slot()])
++static int osiris_listener_count_of[LUA_SLOTS];
++#define osiris_listener_count (osiris_listener_count_of[lua_slot()])
+ 
+ // ============================================================================
+ // Lua C API Functions
+diff --git a/src/lua/lua_slot.h b/src/lua/lua_slot.h
+new file mode 100644
+index 0000000..875cdb8
+--- /dev/null
++++ b/src/lua/lua_slot.h
+@@ -0,0 +1,24 @@
++// lua_slot.h: which of the two Lua states the Lua gate's holder is running (WOW-BG3 patch 0020).
++//
++// 0 the server's, 1 the client's: the gate sets the context on every lock (lua_gate.h). A module that keeps Lua
++// registry references (callbacks, per-state tables) keeps them once per state and picks the set with
++// lua_slot(), usually through a macro over its old name:
++//     static Handler g_handlers_of[LUA_SLOTS][MAX];
++//     #define g_handlers (g_handlers_of[lua_slot()])
++// so the code that walks them stays as it was and a state only ever sees its own.
++#pragma once
++#include "lua_context.h"
++#include "lua_gate.h"
++#include "lua_runtime.h"
++
++#define LUA_SLOTS 2
++
++static inline int lua_slot(void) { return lua_context_get() == LUA_CONTEXT_CLIENT ? 1 : 0; }
++
++// Take the gate for the state of `slot` and give that state, or NULL when it is not up. The caller unlocks
++// the gate (lua_gate_unlock) in both cases. For callbacks that arrive on other threads (a hotkey, a widget's
++// teardown) and belong to the state that made them.
++static inline lua_State *lua_enter_slot(int slot) {
++    lua_gate_lock_for(slot == 1 ? LUA_CONTEXT_CLIENT : LUA_CONTEXT_SERVER);
++    return lua_runtime_state_for(slot == 1 ? LUA_CONTEXT_CLIENT : LUA_CONTEXT_SERVER);
++}
+diff --git a/src/network/message_bus.c b/src/network/message_bus.c
+index eaf01e5..2879ed2 100644
+--- a/src/network/message_bus.c
++++ b/src/network/message_bus.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "message_bus.h"
++#include "../lua/lua_slot.h"
+ #include "callback_registry.h"
+ #include "peer_manager.h"
+ #include "../core/logging.h"
+@@ -168,11 +169,17 @@ int message_bus_process(lua_State *server_L, lua_State *client_L) {
+ 
+     int processed = 0;
+ 
+-    while (!queue_is_empty()) {
+-        NetMessage *msg = &s_message_queue[s_queue_head];
++    // Two Lua states (patch 0020): each side's own tick delivers the messages for that side, on its own
++    // thread: the server's tick those for the server, the client's those for a user, the client or all
++    // clients. The others stay queued, in order, for the other side's tick.
++    const bool for_client = lua_slot() == 1;
++    for (int at = s_queue_head; at != s_queue_tail; at = (at + 1) % MAX_PENDING_MESSAGES) {
++        NetMessage *msg = &s_message_queue[at];
+ 
+         if (!msg->active) {
+-            s_queue_head = (s_queue_head + 1) % MAX_PENDING_MESSAGES;
++            continue;
++        }
++        if ((msg->dest_type != MSG_DEST_SERVER) != for_client) {
+             continue;
+         }
+ 
+@@ -242,10 +249,12 @@ cleanup:
+             msg->payload = NULL;
+         }
+         msg->active = false;
+-
+-        s_queue_head = (s_queue_head + 1) % MAX_PENDING_MESSAGES;
+         processed++;
+     }
++    // Drop what has been delivered from the front; what waits for the other side stays.
++    while (s_queue_head != s_queue_tail && !s_message_queue[s_queue_head].active) {
++        s_queue_head = (s_queue_head + 1) % MAX_PENDING_MESSAGES;
++    }
+ 
+     if (processed > 0) {
+         LOG_NET_DEBUG("Processed %d messages", processed);
+diff --git a/src/timer/timer.c b/src/timer/timer.c
+index 87932ac..602dcfb 100644
+--- a/src/timer/timer.c
++++ b/src/timer/timer.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "timer.h"
++#include "../lua/lua_slot.h"
+ #include "../core/logging.h"
+ 
+ #include <stdlib.h>
+@@ -43,13 +44,19 @@ typedef struct {
+ // ============================================================================
+ 
+ // Timer pool
+-static Timer s_timers[TIMER_MAX_COUNT];
+-static int s_timer_count = 0;
++// Two Lua states (patch 0020): each has its own timers and queue, picked by the state the Lua gate's
++// holder runs (lua_slot.h); a timer's callback is a reference in the registry of the state that made it.
++static Timer s_timers_of[LUA_SLOTS][TIMER_MAX_COUNT];
++#define s_timers (s_timers_of[lua_slot()])
++static int s_timer_count_of[LUA_SLOTS];
++#define s_timer_count (s_timer_count_of[lua_slot()])
+ 
+ // Priority queue (min-heap)
+ #define QUEUE_MAX_SIZE 512
+-static TimerQueueEntry s_queue[QUEUE_MAX_SIZE];
+-static int s_queue_size = 0;
++static TimerQueueEntry s_queue_of[LUA_SLOTS][QUEUE_MAX_SIZE];
++#define s_queue (s_queue_of[lua_slot()])
++static int s_queue_size_of[LUA_SLOTS];
++#define s_queue_size (s_queue_size_of[lua_slot()])
+ 
+ // Time conversion
+ static mach_timebase_info_data_t s_timebase_info;
+@@ -210,14 +217,15 @@ void timer_init(void) {
+     init_timebase();
+ 
+     // Clear timer pool
+-    memset(s_timers, 0, sizeof(s_timers));
+-    for (int i = 0; i < TIMER_MAX_COUNT; i++) {
+-        s_timers[i].callback_ref = LUA_NOREF;
++    memset(s_timers_of, 0, sizeof(s_timers_of));
++    for (int slot = 0; slot < LUA_SLOTS; slot++) {
++        for (int i = 0; i < TIMER_MAX_COUNT; i++) {
++            s_timers_of[slot][i].callback_ref = LUA_NOREF;
++        }
++        s_timer_count_of[slot] = 0;
++        // Clear queue
++        s_queue_size_of[slot] = 0;
+     }
+-    s_timer_count = 0;
+-
+-    // Clear queue
+-    s_queue_size = 0;
+ 
+     LOG_TIMER_INFO("Timer system initialized");
+ }
+@@ -466,16 +474,22 @@ typedef struct {
+ 
+ #define PERSISTENT_HANDLER_MAX 32
+ 
+-static PersistentHandler s_handlers[PERSISTENT_HANDLER_MAX];
+-static int s_handler_count = 0;
++static PersistentHandler s_handlers_of[LUA_SLOTS][PERSISTENT_HANDLER_MAX];
++#define s_handlers (s_handlers_of[lua_slot()])
++static int s_handler_count_of[LUA_SLOTS];
++#define s_handler_count (s_handler_count_of[lua_slot()])
+ 
+-static PersistentTimer s_persistent_timers[PERSISTENT_TIMER_MAX];
+-static int s_persistent_timer_count = 0;
++static PersistentTimer s_persistent_timers_of[LUA_SLOTS][PERSISTENT_TIMER_MAX];
++#define s_persistent_timers (s_persistent_timers_of[lua_slot()])
++static int s_persistent_timer_count_of[LUA_SLOTS];
++#define s_persistent_timer_count (s_persistent_timer_count_of[lua_slot()])
+ 
+ // Persistent timer queue (separate from regular timers)
+ #define PERSISTENT_QUEUE_MAX 128
+-static TimerQueueEntry s_persistent_queue[PERSISTENT_QUEUE_MAX];
+-static int s_persistent_queue_size = 0;
++static TimerQueueEntry s_persistent_queue_of[LUA_SLOTS][PERSISTENT_QUEUE_MAX];
++#define s_persistent_queue (s_persistent_queue_of[lua_slot()])
++static int s_persistent_queue_size_of[LUA_SLOTS];
++#define s_persistent_queue_size (s_persistent_queue_size_of[lua_slot()])
+ 
+ // ============================================================================
+ // Persistent Queue Operations

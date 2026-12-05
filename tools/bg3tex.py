@@ -148,7 +148,7 @@ class TileSet:
         self.page_files = []
         for i in range(num_pf):
             o = pf_off + i * (512 + 4 + 16 + 4)
-            name = b[o:o + 512].decode('utf-16-le').split('\0')[0]
+            name = b[o:o + 512].decode('utf-16-le', 'surrogatepass').split('\0')[0]
             self.page_files.append(name)
         self.textures = self._fourcc(b, cc_off, cc_size)
         self._gtp = {}
@@ -166,7 +166,10 @@ class TileSet:
                 if fmt == 1:
                     val = read(o, o + ln)
                 elif fmt == 2:
-                    val = b[o:o + ln - 2].decode('utf-16-le')
+                    # 'surrogatepass': a string is kept as the file holds it. The build note (BINF) of Mac BG3's
+                    # Albedo_Normal_Physical_5.gts has half a surrogate pair in it, and a strict decode refused the
+                    # whole tile set over that note: every texture in it fell back to BG3's constants.
+                    val = b[o:o + ln - 2].decode('utf-16-le', 'surrogatepass')
                 elif fmt == 3:
                     (val,) = struct.unpack_from('<I', b, o)
                 else:

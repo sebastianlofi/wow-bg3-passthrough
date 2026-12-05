@@ -1,0 +1,54 @@
+{
+ "name": "party-night",
+ "title": "A party of four at night",
+ "tiers": [
+  1,
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "00:30",
+  "faction": "own",
+  "party": [
+   "hero",
+   "follower1",
+   "follower2",
+   "follower3"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "A party of four at night"
+}

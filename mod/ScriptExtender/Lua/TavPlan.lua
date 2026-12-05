@@ -90,7 +90,43 @@ local function hasStream0Position(list)
     return false
 end
 
-local function handleOf(obj) return p64(obj) end
+-- The graphics API's own handle of an engine buffer object, the one a draw call gets and the render plugin compares
+-- and copies from. Where it is in the engine's object depends on the build's graphics API and on the kind of
+-- object: "ib" an index buffer, "vb" a vertex buffer (a skinned mesh's vertex source is one), "buf" a skinned
+-- mesh's blend weights, counted from the object SkinnedModelData points at. The wowbg3 plugin says where (settings
+-- "ib_native_at", "vb_native_at", "buf_native_at", read from the game's own code where that differs by build).
+-- -1: not known for this build (no handle); a plugin without the setting: Vulkan's 0, 0 and 56.
+local NATIVE_DEFAULT = {ib = 0, vb = 0, buf = 56}
+local nativeAt = {}
+local function nativeOffset(kind)
+    local v = nativeAt[kind]
+    if v == nil then
+        local ok, r = pcall(Ext.Plugins.Get, "wowbg3", kind .. "_native_at")
+        v = ok and type(r) == "number" and math.floor(r) or NATIVE_DEFAULT[kind]
+        nativeAt[kind] = v
+        if v ~= NATIVE_DEFAULT[kind] then
+            Ext.Utils.Print("WOW-BG3 keep: " .. kind .. " handles are read " .. v .. " bytes into the engine's object")
+        end
+    end
+    return v
+end
+-- Where a vertex buffer object holds its size (plugin setting "vb_size_at"): Vulkan's 0x1c; -1 where the object holds
+-- none (Metal), and the render plugin checks the buffer's size itself when it copies it. A plugin without the setting:
+-- Vulkan's.
+local vbSizeAt
+local function vbSizeOk(obj, bytes)
+    if vbSizeAt == nil then
+        local ok, r = pcall(Ext.Plugins.Get, "wowbg3", "vb_size_at")
+        vbSizeAt = ok and type(r) == "number" and math.floor(r) or 0x1c
+    end
+    if vbSizeAt < 0 then return true end
+    return u32(obj + vbSizeAt) == bytes
+end
+local function handleOf(obj, kind)
+    local at = nativeOffset(kind)
+    if not obj or at < 0 then return nil end
+    return p64(obj + at)
+end
 
 -- Whether an applied material is an effect material (by its resource's source file), cached.
 local effectMat = {}
@@ -122,7 +158,7 @@ local function line(ren, part, figure, lod)
     local list, at = attributes(m)
     local uvoff = uv0Offset(list)
     if not uvoff then return nil, "no uv0 in stream 0" end
-    local vb, ib = handleOf(p64(at + 16)), handleOf(p64(at + 24))
+    local vb, ib = handleOf(p64(at + 16), "vb"), handleOf(p64(at + 24), "ib")
     if not vb or not ib then return nil, "no buffers" end
     local wt = A(ren, "AnimatableObject", "WorldTransform")
     local kind, src, skin, mb
@@ -132,22 +168,22 @@ local function line(ren, part, figure, lod)
         local bsd = A(m, "TransformingVertexModel", "BlendShapeModelData")
         local smd = bsd and p64(bsd - 8)
         if not smd then return nil, "no skinned model data" end
-        src = handleOf(p64(smd))
+        src = handleOf(p64(smd), "vb")
         -- Blend-shape models (the origin characters' faces, Lae'zel's, Astarion's, Gale's
         -- as the hero too): their SkinnedModelData has no source; the 20-byte vertex source is the buffer
         -- of BlendShapeModelData +0x10 (an object laid out like the source's: VkBuffer at +0, its size at
-        -- +0x1c, vcount x 20). Left out, BG3 drew those faces itself, composited from its own frame: they
+        -- +0x1c, vcount x 20; on the Mac no size in the object: vbSizeOk). Left out, BG3 drew those faces itself, composited from its own frame: they
         -- lagged the WoW-drawn head and vanished when zoomed out, and Astarion's showed a black shell.
         if not src then
             local bv = p64(bsd)
             local bo = bv and p64(bv + 0x10)
-            if bo and u32(bo + 0x1c) == vcount * 20 then
-                src = handleOf(bo)
+            if bo and vbSizeOk(bo, vcount * 20) then
+                src = handleOf(bo, "vb")
                 M.BlendShapeSources = M.BlendShapeSources + 1
             end
         end
         local so = p64(smd + 8)
-        skin = so and p64(so + 56)  -- the VkBuffer itself
+        skin = so and handleOf(so, "buf")  -- Vulkan: the buffer object is part of this one, 56 bytes in
         mb = p64(A(ren, "AnimatableObject", "Mesh"))
         if not src or not skin or not mb then return nil, "no source, skin or binding" end
         kind = 0
@@ -250,7 +286,7 @@ function M.Lines(uuid, figure)
                 local ok, ib = pcall(function()
                     if isEffectMaterial(materialOf(ren)) then return nil end
                     local m = p64(A(ren, "AnimatableObject", "Model"))
-                    return m and handleOf(p64(A(m, "Model", "Attributes") + 24))
+                    return m and handleOf(p64(A(m, "Model", "Attributes") + 24), "ib")
                 end)
                 if ok and ib then lods[#lods + 1] = string.format("H %x", ib) end
             end
@@ -380,6 +416,7 @@ local function sayHidden(e, from, to, out, parts)
         end
     end
 end
+local function ibHandleOf(obj) return handleOf(obj, "ib") end
 local function indexBuffers(e, out, parts)
     local part = 0
     local handle = tonumber(tostring(e):match("Entity %((%x+)%)"), 16)
@@ -391,7 +428,8 @@ local function indexBuffers(e, out, parts)
         for j = 0, (count or 0) - 1 do
             pcall(function()
                 local m = p64(A(p64(buf + j * 16), "AnimatableObject", "Model"))
-                local ib = m and handleOf(p64(A(m, "Model", "Attributes") + 24))
+                local ibo = m and p64(A(m, "Model", "Attributes") + 24)
+                local ib = ibo and ibHandleOf(ibo)
                 if ib then
                     out[#out + 1] = string.format("%x", ib)
                     if parts then parts[#out] = part end

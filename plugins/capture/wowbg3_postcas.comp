@@ -21,6 +21,24 @@ layout(push_constant) uniform PC { uint dbg; uint mode; } pc;  // dbg: word wdpc
 // screen and BG3 scales it up before its display transform) the one it was scaled from. nob, wdsp and late are the scene's.
 ivec2 msz, osz;
 ivec2 m(ivec2 p) { return min((p * msz) / osz, msz - 1); }
+bool pure_n(float n) { return n > 1.5 || (n > 0.35 && n < 0.45); }
+// The mask's class for a pixel of the screen. Without upscaling the scene's pixel's. With it, BG3's upscaler (FSR) made
+// the screen pixel from the scene's pixels around it, not from the nearest one alone: where the nearest is pure WoW
+// ground but one of the four it is filtered from (the bilinear footprint) is BG3's own pixel, the screen pixel holds
+// part of a figure's edge, and it is BG3's own pixel here too (0). Taking the nearest one's class painted WoW's ground
+// over the outer ring of every upscaled figure (the maintainer's report on 0.2.0.11: "FSR gets rid of some pixels in edges of
+// characters"). A decal's pixel (below 0) in the footprint leaves the class as it was.
+float n_at(ivec2 p) {
+    float n = imageLoad(nob, m(p)).r;
+    if (msz == osz || !pure_n(n)) return n;
+    ivec2 b = ivec2(floor((vec2(p) + 0.5) * vec2(msz) / vec2(osz) - 0.5));
+    for (int j = 0; j < 2; j++)
+        for (int i = 0; i < 2; i++) {
+            float t = imageLoad(nob, clamp(b + ivec2(i, j), ivec2(0), msz - 1)).r;
+            if (t >= 0.0 && t < 0.25) return 0.0;
+        }
+    return n;
+}
 // WoW's own colour for a pixel of the screen: the scene's pixel's, filtered between the scene's pixels where they all are
 // WoW's own (alpha 1), so an upscaled WoW ground is not in blocks.
 vec4 wow_at(ivec2 p) {
@@ -33,7 +51,7 @@ void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy), sz;
     msz = imageSize(nob); osz = imageSize(cout); sz = osz;
     if (q.x >= sz.x || q.y >= sz.y) return;
-    float n = imageLoad(nob, m(q)).r;
+    float n = pc.dbg != 0u ? imageLoad(nob, m(q)).r : n_at(q);
     vec4 w = wow_at(q);
     // Mode 1, after BG3's CAS (FidelityFX Sharpening on): everything below already ran on the display transform's output,
     // which is CAS's input; CAS sharpened all of it. Where the pixel is WoW's own colour (with what BG3 drew over it)
@@ -67,7 +85,7 @@ void main() {
             // A glossy decal (water) is wet ground on WoW's: darker by at most WET. BG3 draws water by what it reflects,
             // over an albedo near black and a forward layer that takes away what is behind it; in our level it has no sky
             // over WoW's ground to reflect, and its albedo's change and that layer took WoW's ground to black (a check on
-            // both PCs, 0.1.2358). the maintainer's choice, 2026-11-14: a wet-ground look. What BG3's light added over the fed
+            // both PCs, 0.1.2358). The maintainer's choice: a wet-ground look. What BG3's light added over the fed
             // colour there stays on it (its sheen). A rough decal (ash, blood) keeps all of its change (blmask: gloss).
             const float WET = 0.55;
             float gl = clamp(gn.a, 0.0, 1.0);
@@ -82,15 +100,19 @@ void main() {
         // it, which is not the ground shown beside it (WoW's own colour, darker at night; BG3's is washed near white
         // during a bright cast): a light ring around every figure. Where a neighbour is pure WoW ground, the pixel's
         // share of ground is found from the three colours BG3 displayed (this pixel, the ground beside it, the figure
-        // two pixels further in) and BG3's ground in it is changed for WoW's.
+        // two pixels further in) and BG3's ground in it is changed for WoW's. With upscaling a figure's edge is up to
+        // two screen pixels wide (n_at), so the ground beside it is looked for one and two pixels away.
         vec3 o = imageLoad(cout, q).rgb;
         const ivec2 D[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
         vec3 pg = vec3(0.0), wg = vec3(0.0); vec2 dir = vec2(0.0); float k = 0.0;
         for (int i = 0; i < 4; i++) {
-            ivec2 r = clamp(q + D[i], ivec2(0), sz - 1);
-            vec4 wr = wow_at(r);
-            float nr = imageLoad(nob, m(r)).r;
-            if ((nr > 1.5 || (nr > 0.35 && nr < 0.45)) && wr.a > 0.5 && wr.a < 1.5) { pg += texelFetch(cin, r, 0).rgb; wg += wr.rgb; dir += vec2(D[i]); k += 1.0; }
+            for (int d = 1; d <= (msz == osz ? 1 : 2); d++) {
+                ivec2 r = clamp(q + D[i] * d, ivec2(0), sz - 1);
+                vec4 wr = wow_at(r);
+                float nr = n_at(r);
+                if (pure_n(nr) && wr.a > 0.5 && wr.a < 1.5) { pg += texelFetch(cin, r, 0).rgb; wg += wr.rgb; dir += vec2(D[i]); k += 1.0; break; }
+                if (!(nr == 0.0 && pure_n(imageLoad(nob, m(r)).r))) break;  // past an upscaled edge pixel only
+            }
         }
         if (k > 0.5 && k < 3.5) {
             pg /= k; wg /= k;

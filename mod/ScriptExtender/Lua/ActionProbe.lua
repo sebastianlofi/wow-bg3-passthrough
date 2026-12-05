@@ -92,24 +92,54 @@ end
 -- (harness ClickWorld, LinkLive's aim and preview cancel) landed at the wrong pixel. Integral
 -- numbers of either kind are taken; the UI root's size is the next source (Noesis lays out at the
 -- window's pixels).
-local function screenSize(dc)
-    local function size(w, h)
-        w, h = tonumber(w), tonumber(h)
-        if w and h and w >= 1 and h >= 1 and w == math.floor(w) and h == math.floor(h) then
-            return math.tointeger(w), math.tointeger(h)
-        end
+local function size(w, h)
+    w, h = tonumber(w), tonumber(h)
+    if w and h and w >= 1 and h >= 1 and w == math.floor(w) and h == math.floor(h) then
+        return math.tointeger(w), math.tointeger(h)
     end
+end
+local function hotbarResolution(dc)
     local ok, res = pcall(function() return dc.Data.ScreenResolution end)
-    if ok and type(res) == "table" then
-        local w, h = size(res[1], res[2])
-        if w then return w, h end
-    end
-    local okr, w, h = pcall(function()
+    if ok and type(res) == "table" then return size(res[1], res[2]) end
+end
+local function screenSize(dc)
+    local w, h = hotbarResolution(dc)
+    if w then return w, h end
+    local okr
+    okr, w, h = pcall(function()
         local root = Ext.UI.GetRoot()
         return size(root.ActualWidth, root.ActualHeight)
     end)
     if okr and w then return w, h end
     return 1280, 720
+end
+-- BG3's window size now, from the HotBar's own view model (BG3 keeps ScreenResolution current, so a resolution or
+-- aspect ratio changed in its options while playing is followed); nil when the HotBar or its number is not there.
+-- World mode sends it with the cursor (bg3input.bin) and the map page's rectangle (bg3ui.bin): both were read once
+-- from window.json, the size graphicSettings.lsx held when the coordinator started, so after a change in BG3's options
+-- benilla scaled BG3's cursor by the old size and WoW picked and clicked the wrong place. The widget is found by a
+-- shallow walk (widgets sit within a few levels of the root and do not nest, as RenderScreen.lua walks them), looked
+-- up afresh at each call so a rebuilt HUD is followed. The UI root is not a source here: its size may be in the
+-- interface's design units, not pixels.
+local function windowSize()
+    local found
+    local function walk(node, depth)
+        if found or not node or depth > 6 then return end
+        local okt, t = pcall(function() return node.Type end)
+        if okt and t == "ls.UIWidget" then
+            local okn, name = pcall(function() return node.Name end)
+            if okn and name == "HotBar" then found = node end
+            return
+        end
+        local okc, n = pcall(function() return node.VisualChildrenCount end)
+        for i = 1, math.min(okc and n or 0, 128) do walk(node:VisualChild(i), depth + 1) end
+    end
+    local okr, root = pcall(Ext.UI.GetRoot)
+    walk(okr and root or nil, 0)
+    if not found then return nil end
+    local ok, dc = pcall(function() return found.DataContext end)
+    if not ok or not dc then return nil end
+    return hotbarResolution(dc)
 end
 -- In this game build the rf::Camera matrices sit 16 bytes before bg3le's declared offsets
 -- (observed: the View read ends in its translation column followed by
@@ -270,6 +300,7 @@ end
 
 -- Shared with LinkLive.lua (same client context). Never use both channels at once.
 M.PickInfo, M.ScreenSize, M.HostPosition, M.FindUnique = pickInfo, screenSize, hostPosition, findUnique
+M.WindowSize = windowSize
 M.SAFE, M.Safe, M.EXPECTED_REGION, M.Hero = SAFE, safeArea, EXPECTED_REGION, Hero
 
 function M.Start(runId)

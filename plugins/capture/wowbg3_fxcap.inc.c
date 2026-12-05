@@ -234,6 +234,7 @@ static ShaderInfo* shader_info(uint64_t module) {
     free(code);
     return sh;
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* ci,
                                                                const VkAllocationCallbacks* alloc, VkShaderModule* out) {
     DeviceData* d = device_for(device);
@@ -254,12 +255,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateShaderModule(VkDevice device, 
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
 
 // ---- samplers
 typedef struct { uint64_t h; uint64_t key; } SampInfo;
 #define SAMP_CAP (1u << 14)
 static SampInfo* g_samp;
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSampler(VkDevice device, const VkSamplerCreateInfo* ci,
                                                           const VkAllocationCallbacks* alloc, VkSampler* out) {
     DeviceData* d = device_for(device);
@@ -284,6 +287,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateSampler(VkDevice device, const
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
 static uint64_t sampler_key(uint64_t h) {
     SampInfo* s = (g_samp && h) ? TABLE_FIND(g_samp, SAMP_CAP, h, 0) : NULL;
     return s ? s->key : 0;
@@ -301,6 +305,7 @@ static int (*g_layout_recover)(uint64_t pipeline_layout);  // fills g_pl and g_d
 #define PL_CAP (1u << 14)
 static PlInfo* g_pl;
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDescriptorSetLayout(VkDevice device, const VkDescriptorSetLayoutCreateInfo* ci,
                                                                      const VkAllocationCallbacks* alloc, VkDescriptorSetLayout* out) {
     DeviceData* d = device_for(device);
@@ -349,6 +354,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreatePipelineLayout(VkDevice device
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
 
 // ---- pipeline recipes (allocated per pipeline; libraries merge into the linked pipeline)
 typedef struct {
@@ -383,6 +389,7 @@ static void recipe_meta(Recipe* r, const uint16_t skin[4], int nskin, int clus) 
         if (!dup && r->nskin < 4) r->skin[r->nskin++] = skin[k];
     }
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static void recipe_from(Recipe* r, const VkGraphicsPipelineCreateInfo* ci) {
     VkGraphicsPipelineLibraryFlagsEXT parts = 0;
     for (const VkBaseInStructure* e = ci->pNext; e; e = e->pNext)
@@ -529,6 +536,7 @@ static void recipe_from(Recipe* r, const VkGraphicsPipelineCreateInfo* ci) {
         }
     }
 }
+#endif  // !WOWBG3_METAL
 
 // ---- BG3's route line (BG3's white path line, shown in turn-based mode and
 // while sneaking, on WoW's ground). BG3 draws it into a screen-size offscreen target of its own
@@ -573,6 +581,7 @@ static int route_pipe(uint64_t pipe) {
     return 0;
 }
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static void recipe_record(const VkGraphicsPipelineCreateInfo* ci, VkPipeline out) {
     Recipe* r = calloc(1, sizeof *r);
     if (!r) return;
@@ -586,6 +595,7 @@ static void recipe_record(const VkGraphicsPipelineCreateInfo* ci, VkPipeline out
     free(ri->r);
     ri->r = r;
 }
+#endif  // !WOWBG3_METAL
 
 // Whether a recipe is whole: every stage's SPIR-V known, and every
 // descriptor binding its stages read present in a known set layout. Through the render plugin a pipeline
@@ -904,18 +914,7 @@ static uint64_t fxc_texkey(uint64_t view) {
 }
 
 // A mapped uniform range of a bound set slot (dynamic offsets applied), or NULL.
-static const uint8_t* fxc_slot_cpu(uint32_t set, uint32_t binding, uint32_t need) {
-    if (set >= 8 || binding >= DESC_SLOTS || !t_set[set]) return NULL;
-    SetInfo* si = set_find(t_set[set]);
-    if (!si) return NULL;
-    DescSlot* sl = &si->slot[binding];
-    if (!sl->res) return NULL;
-    uint64_t off = sl->off, left = 0;
-    const int at = set_dyn_at(t_set[set], si, binding);
-    if (at >= 0 && (uint32_t)at < t_ndyn[set] && at < 8) off += t_dyn[set][at];
-    const uint8_t* p = buf_cpu(sl->res, off, &left);
-    return p && left >= need ? p : NULL;
-}
+static const uint8_t* fxc_slot_cpu(uint32_t set, uint32_t binding, uint32_t need) { return host_slot_bytes(0, set, binding, need); }
 
 // Where a draw is placed (BG3 world metres, `at`) and how: 1 by the object constants (set 1,
 // binding 0: a 16-byte offset from the eye at w = 1, or a row-major 4x4 object matrix whose last
@@ -1177,8 +1176,8 @@ static void route_present(int on) {
 // fxc_gpu_fill).
 #define SIGHT_FS 0xf9ac3c52a928d4f4ull
 #define SIGHT_INLINE 0xc000000000000000ull
-static uint64_t fxc_image_regions(const ImgInfo* i, VkBufferImageCopy* regs, uint32_t* nreg, uint32_t* bs_out, uint32_t* bw_out);
-typedef struct { uint64_t image; uint32_t blob, size; VkBufferImageCopy reg; } SightImg;
+static uint64_t fxc_image_regions(const ImgInfo* i, wb_region* regs, uint32_t* nreg, uint32_t* bs_out, uint32_t* bw_out);
+typedef struct { uint64_t image; uint32_t blob, size; wb_region reg; } SightImg;
 static SightImg g_simg[32];
 static uint32_t g_nsimg;  // this frame's (g_fxl_lock)
 static __thread uint64_t t_sight_pipe;
@@ -1205,7 +1204,7 @@ static uint64_t sight_inline(uint64_t view) {
     if (!i) return 3;
     for (uint32_t k = 0; k < g_nsimg; k++)
         if (g_simg[k].image == image) return SIGHT_INLINE | (uint64_t)g_simg[k].size << 32 | g_simg[k].blob;
-    VkBufferImageCopy regs[16 * 6];
+    wb_region regs[16 * 6];
     uint32_t nreg = 0, bs = 0, bw = 1;
     uint64_t total = fxc_image_regions(i, regs, &nreg, &bs, &bw);
     static int said;
@@ -1347,7 +1346,7 @@ static void glow_forget(void) {  // a load: buffers are recycled
 static int glow_draw(VkCommandBuffer cb, const Recipe* r) {
     uint64_t now = __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED);
     uint64_t first = glow_slot(g_glow_buf, GLOW_BUFS, t_ib | 1, now + 1);
-    if (t_fxl_cb != cb || !first || !r->ncolor || !r->blend[0][0] || !r->ztest || r->zwrite) return 0;
+    if (t_fxl_cb != WC(cb) || !first || !r->ncolor || !r->blend[0][0] || !r->ztest || r->zwrite) return 0;
     uint64_t k[2] = {t_ib, (uint64_t)t_pipe};
     uint64_t verdict = glow_slot(g_glow_pair, GLOW_PAIRS, fnv64(k, sizeof k, FNV0) | 1, now + 1 >= first + GLOW_SETTLE ? 2 : 1);
     if (verdict != 2) return 0;
@@ -1366,11 +1365,11 @@ static int ghost_recipe(const Recipe* r) {
     return 0;
 }
 static int fxc_figure_extra(VkCommandBuffer cb) {
-    if ((!g_cc.fxhl && !g_cc.fxglow) || t_bind_cb != cb || !t_pipe) return 0;
+    if ((!g_cc.fxhl && !g_cc.fxglow) || t_bind_cb != WC(cb) || !t_pipe) return 0;
     RecInfo* ri = g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
     Recipe* r = ri ? ri->r : NULL;
     if (!r || !(r->have & 1)) return 0;
-    if (g_cc.fxglow && t_fxl_cb == cb && ghost_recipe(r)) { t_fxc_glow = 1; return 1; }
+    if (g_cc.fxglow && t_fxl_cb == WC(cb) && ghost_recipe(r)) { t_fxc_glow = 1; return 1; }
     if (g_cc.fxglow && glow_draw(cb, r)) return 1;
     return g_cc.fxhl && r->ncolor && r->blend[0][0] && r->ztest && !r->zwrite && !r->nskin;
 }
@@ -1394,12 +1393,12 @@ static void fxc_solid_tex(const Recipe* r, uint32_t set, uint32_t binding, uint6
 }
 static uint64_t g_fx_seen_at;  // present + 1 of the last effects-pass draw near Tav (fxprops' "a spell is on")
 static int fxc_draw(VkCommandBuffer cb, int indexed, uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t fi) {
-    if (!g_fxc_on || t_bind_cb != cb || !t_pipe) return 0;
+    if (!g_fxc_on || t_bind_cb != WC(cb) || !t_pipe) return 0;
     if (route_pipe(t_pipe)) return route_draw(inst, fi);  // BG3's route line, from its own pass
     const int sight = !indexed && g_cc.fxsight && sight_pipe(t_pipe);
     if (sight) {
         if (!sight_wanted()) return 'S';
-    } else if (t_fxl_cb != cb && !(t_dec_cb == cb && g_cc.fxdecals)) {
+    } else if (t_fxl_cb != WC(cb) && !(t_dec_cb == WC(cb) && g_cc.fxdecals)) {
         return 0;
     }
     RecInfo* ri = g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
@@ -1417,10 +1416,10 @@ static int fxc_draw(VkCommandBuffer cb, int indexed, uint32_t count, uint32_t in
         if (g_cc.fxdrop ? (!r->ncolor || !r->ztest || t_fx_surf) : (!solid && !ghost && (!r->ncolor || !r->blend[0][0] || !r->ztest || r->zwrite))) return 'N';
         // A character's or the level's mesh. A spell's solid piece shares its slice with the depth and
         // G-buffer passes BG3 draws it in as well, so this test is for the blended draws.
-        if (g_cc.fxdrop ? (indexed && t_ib_cb == cb && hide_has(t_ib)) : (!solid && !ghost && indexed && t_ib_cb == cb && mesh_draw(count, first, vo))) return 'M';
+        if (g_cc.fxdrop ? (indexed && t_ib_cb == WC(cb) && hide_has(t_ib)) : (!solid && !ghost && indexed && t_ib_cb == WC(cb) && mesh_draw(count, first, vo))) return 'M';
         // Skinning tells a spell's solid piece from a body, not from what a stand-in holds: a sword or a
         // shield is rigid (unskinned) too. The hide list names those by their index buffers.
-        if (solid && indexed && t_ib_cb == cb && hide_has(t_ib)) return 'M';
+        if (solid && indexed && t_ib_cb == WC(cb) && hide_has(t_ib)) return 'M';
         near = fxc_near_tav(r, fi);
         if (!near) { g_fxc.far++; return 'F'; }
         __atomic_store_n(&g_fx_seen_at, __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED) + 1, __ATOMIC_RELAXED);
@@ -1455,7 +1454,7 @@ static int fxc_draw(VkCommandBuffer cb, int indexed, uint32_t count, uint32_t in
     uint32_t isz = t_ibt == VK_INDEX_TYPE_UINT32 ? 4 : 2;
     uint32_t maxv = count;
     uint32_t imin = 0xffffffffu, imax = 0;  // the draw's index range, when its indices are known
-    if (indexed && t_ib && t_ib_cb == cb) {
+    if (indexed && t_ib && t_ib_cb == WC(cb)) {
         uint64_t off = t_ibo + (uint64_t)first * isz, left = 0;
         const uint8_t* ip = buf_cpu(t_ib, off, &left);
         uint8_t* cached = NULL;
@@ -1691,10 +1690,9 @@ typedef struct {
     int kind;                 // 1 frame file, 2 texture export (LUT re-read or new texture)
     int fenced;               // a submitted GPU copy to wait for (changed under g_fxj.m)
     int lost;                 // its fence never signalled: make a new one
-    VkCommandPool pool;
-    VkCommandBuffer cmd;
-    VkFence fence;
-    GBuf st;                  // host-visible copy target
+    wb_cmd cmd;               // a command context and a fence of its own
+    wb_fence fence;
+    WBuf st;                  // host-visible copy target
     Bytes out;                // frame: the whole fxframe.bin, GPU-only ranges still zero
     size_t data_off, post_at;
     uint32_t exp_blob[2];
@@ -1712,7 +1710,7 @@ typedef struct {
     uint64_t key, image;      // its description and copy regions
     ImgInfo info;
     uint32_t bs, bw, nreg;
-    VkBufferImageCopy regs[16 * 6];
+    wb_region regs[16 * 6];
 } FxJob;
 static struct {
     pthread_mutex_t m;
@@ -1723,22 +1721,21 @@ static struct {
     pthread_t th;
     int started;              // 1 running, -1 failed (readbacks wait at the present)
     int stop;
-    DeviceData* d;
-    uint32_t family;
+    uint64_t hq;              // BG3's queue the copies are submitted on
     uint64_t waits, wait_ns;  // present waits for a free job (the GPU four frames behind)
     uint64_t pend[64];        // texture keys submitted lately (not submitted twice while in flight)
     uint32_t npend;
 } g_fxj = {.m = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
 
 static void fxj_lut_done(int which, uint64_t image, uint64_t key);  // after g_post_lut
-static void fxc_image_bytes(Bytes* out, const ImgInfo* i, const VkBufferImageCopy* regs, uint32_t nreg, uint32_t bs, uint32_t bw,
+static void fxc_image_bytes(Bytes* out, const ImgInfo* i, const wb_region* regs, uint32_t nreg, uint32_t bs, uint32_t bw,
                             const uint8_t* map);
 
 static void fxj_finish_frame(FxJob* j, int ok) {
     if (ok) {
         for (uint32_t f = 0; f < j->nfill; f++) {
             const FxFill* x = &j->fill[f];
-            const uint8_t* src = (const uint8_t*)j->st.map + x->at;
+            const uint8_t* src = (const uint8_t*)wbuf_map(&j->st) + x->at;
             memcpy(j->out.p + j->data_off + x->blob, src, x->size);
             if (!x->cache) continue;  // static data (not written by shaders) is kept for the next frames
             uint8_t* copy = malloc(x->size);
@@ -1776,7 +1773,7 @@ static void fxj_finish_frame(FxJob* j, int ok) {
 }
 static void fxj_finish_tex(FxJob* j) {
     Bytes out = {0};
-    fxc_image_bytes(&out, &j->info, j->regs, j->nreg, j->bs, j->bw, j->st.map);
+    fxc_image_bytes(&out, &j->info, j->regs, j->nreg, j->bs, j->bw, wbuf_map(&j->st));
     if (!out.p) return;
     uint64_t key = j->key ? j->key : fnv64(out.p, out.n, FNV0) | 4;
     char path[256];
@@ -1800,7 +1797,7 @@ static void* fxj_main(void* arg) {
         FxJob* j = &g_fxj.j[i];
         int fenced = j->fenced;
         pthread_mutex_unlock(&g_fxj.m);
-        int ok = !fenced || g_fxj.d->WaitForFences(g_fxj.d->device, 1, &j->fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+        int ok = !fenced || GPU->fence_wait(j->fence, 5000000000ull);
         if (!ok) logf_("fxcopy: an effects readback did not finish in 5 s; dropped");
         if (j->kind == 1) fxj_finish_frame(j, ok);
         else if (j->kind == 2 && ok) fxj_finish_tex(j);
@@ -1817,16 +1814,14 @@ static void* fxj_main(void* arg) {
 }
 // A free job for the present thread (it waits while all are in flight), or NULL: readbacks then
 // wait at the present as before.
-static FxJob* fxj_take(QueueData* q) {
-    DeviceData* d = q->dev;
+static FxJob* fxj_take(uint64_t hq) {
     pthread_mutex_lock(&g_fxj.m);
     if (!g_fxj.started) {
-        g_fxj.d = d;
-        g_fxj.family = q->family;
+        g_fxj.hq = hq;
         g_fxj.started = pthread_create(&g_fxj.th, NULL, fxj_main, NULL) == 0 ? 1 : -1;
         if (g_fxj.started < 0) logf_("fxcopy: no readback thread; readbacks wait at the present");
     }
-    if (g_fxj.started != 1 || g_fxj.d != d || g_fxj.family != q->family) {
+    if (g_fxj.started != 1 || g_fxj.hq != hq) {
         pthread_mutex_unlock(&g_fxj.m);
         return NULL;
     }
@@ -1841,17 +1836,10 @@ static FxJob* fxj_take(QueueData* q) {
     if (t0) g_fxj.wait_ns += now_ns() - t0;
     g_fxj.busy[i] = 1;
     FxJob* j = &g_fxj.j[i];
-    if (!j->pool || j->lost) {
-        int ok = 1;
-        if (!j->pool) {
-            VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, q->family};
-            ok = d->CreateCommandPool(d->device, &pci, NULL, &j->pool) == VK_SUCCESS;
-            VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, j->pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-            ok = ok && d->AllocateCommandBuffers(d->device, &ai, &j->cmd) == VK_SUCCESS &&
-                 (!d->setLoaderData || d->setLoaderData(d->device, j->cmd) == VK_SUCCESS);
-        }
-        VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
-        ok = ok && d->CreateFence(d->device, &fci, NULL, &j->fence) == VK_SUCCESS;
+    if (!j->cmd || j->lost) {
+        if (!j->cmd) j->cmd = GPU->cmd_make(hq);
+        j->fence = j->cmd ? GPU->fence_make(0) : 0;  // after a lost one: a new fence, the old may still be waited on
+        const int ok = j->cmd && j->fence;
         if (!ok) {
             g_fxj.busy[i] = 0;
             g_fxj.started = -1;  // the worker idles; readbacks wait at the present from now on
@@ -1906,14 +1894,14 @@ static void fxj_retire_buffer(uint64_t buffer) {
         if (!g_fxj.busy[k] || !j->fenced) continue;
         for (uint32_t f = 0; f < j->nfill; f++)
             if (j->fill[f].buffer == buffer) {
-                g_fxj.d->WaitForFences(g_fxj.d->device, 1, &j->fence, VK_TRUE, 2000000000ull);
+                GPU->fence_wait(j->fence, 2000000000ull);
                 break;
             }
     }
     pthread_mutex_unlock(&g_fxj.m);
 }
-static void fxj_device_gone(DeviceData* d) {
-    if (g_fxj.started != 1 || g_fxj.d != d) return;
+static void fxj_device_gone(void) {
+    if (g_fxj.started != 1) return;
     pthread_mutex_lock(&g_fxj.m);
     g_fxj.stop = 1;
     pthread_cond_broadcast(&g_fxj.cv);
@@ -1921,12 +1909,12 @@ static void fxj_device_gone(DeviceData* d) {
     pthread_join(g_fxj.th, NULL);
     g_fxj.started = 0;
     g_fxj.stop = 0;
-    g_fxj.d = NULL;
+    g_fxj.hq = 0;
 }
 
 // Bytes per block, block width and copy regions of an image (up to 6 layers and 16 mips); the
 // bytes they take, 0 when the format is not exported (*bs 0) or too large.
-static uint64_t fxc_image_regions(const ImgInfo* i, VkBufferImageCopy* regs, uint32_t* nreg, uint32_t* bs_out, uint32_t* bw_out) {
+static uint64_t fxc_image_regions(const ImgInfo* i, wb_region* regs, uint32_t* nreg, uint32_t* bs_out, uint32_t* bw_out) {
     uint32_t bs = 0, bw = 1, f = (uint32_t)i->fmt;
     if (f >= 9 && f <= 15) bs = 1;                     // R8
     else if (f >= 16 && f <= 22) bs = 2;               // R8G8
@@ -1954,7 +1942,7 @@ static uint64_t fxc_image_regions(const ImgInfo* i, VkBufferImageCopy* regs, uin
         for (uint32_t m = 0; m < mips && m < 16; m++) {
             uint32_t w = i->w >> m ? i->w >> m : 1, h = i->hgt >> m ? i->hgt >> m : 1, z = depth >> m ? depth >> m : 1;
             uint64_t sz = (uint64_t)((w + bw - 1) / bw) * ((h + bw - 1) / bw) * bs * z;
-            regs[n++] = (VkBufferImageCopy){total, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, m, l, 1}, {0, 0, 0}, {w, h, z}};
+            regs[n++] = (wb_region){total, m, l, w, h, z};
             total += sz;
             total = (total + 15) & ~15ull;
         }
@@ -1962,7 +1950,7 @@ static uint64_t fxc_image_regions(const ImgInfo* i, VkBufferImageCopy* regs, uin
     return total > (256u << 20) ? 0 : total;
 }
 // FXT1: the image's description and its levels, from its copy at `map`.
-static void fxc_image_bytes(Bytes* out, const ImgInfo* i, const VkBufferImageCopy* regs, uint32_t nreg, uint32_t bs, uint32_t bw,
+static void fxc_image_bytes(Bytes* out, const ImgInfo* i, const wb_region* regs, uint32_t nreg, uint32_t bs, uint32_t bw,
                             const uint8_t* map) {
     int vol = i->type == VK_IMAGE_TYPE_3D;
     uint32_t mips = i->mips ? i->mips : 1, layers = i->layers ? i->layers : 1, depth = vol && i->depth ? i->depth : 1;
@@ -1971,34 +1959,24 @@ static void fxc_image_bytes(Bytes* out, const ImgInfo* i, const VkBufferImageCop
     by_u32(out, mips > 16 ? 16 : mips); by_u32(out, layers > 6 ? 6 : layers);
     by_u32(out, vol ? VK_IMAGE_VIEW_TYPE_3D : layers == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D);
     for (uint32_t k = 0; k < nreg; k++) {
-        uint32_t w = regs[k].imageExtent.width, h = regs[k].imageExtent.height, z = regs[k].imageExtent.depth;
+        uint32_t w = regs[k].w, h = regs[k].hgt, z = regs[k].depth;
         uint64_t sz = (uint64_t)((w + bw - 1) / bw) * ((h + bw - 1) / bw) * bs * z;
-        by_put(out, map + regs[k].bufferOffset, sz);
+        by_put(out, map + regs[k].off, sz);
     }
 }
-// Records the copy of a sampled image (SHADER_READ_ONLY around it) into `cmd`, begun and ended.
-static void fxc_image_record(DeviceData* d, VkCommandBuffer cmd, uint64_t image, VkBuffer dst, const VkBufferImageCopy* regs, uint32_t nreg) {
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    d->BeginCommandBuffer(cmd, &bi);
-    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_QUEUE_FAMILY_IGNORED,
-                              VK_QUEUE_FAMILY_IGNORED, (VkImage)image, {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    d->CmdCopyImageToBuffer(cmd, (VkImage)image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, nreg, regs);
-    b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    d->EndCommandBuffer(cmd);
+// Records the copy of an image BG3 samples into `cmd`, begun here (its submit ends it).
+static void fxc_image_record(wb_cmd cmd, uint64_t image, wb_buf dst, const wb_region* regs, uint32_t nreg) {
+    GPU->cmd_begin(cmd);
+    GPU->copy_host_img_regions(cmd, image, GPU->host_sampled_state(), dst, regs, nreg);
 }
 
 // At present (g_lock held): GPU-only ranges and new textures are read back, the frame written.
 // A texture is written once under `key`; key 0 names it by its content instead (images BG3
 // renders into, re-read now and then: the grading LUT). Returns the key written, 0 on failure.
-static uint64_t fxc_image_export(QueueData* q, uint64_t image, uint64_t key) {
-    DeviceData* d = q->dev;
+static uint64_t fxc_image_export(uint64_t hq, uint64_t image, uint64_t key) {
     ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, image, 0);
-    if (!i || !d->CmdCopyImageToBuffer) return 0;
-    VkBufferImageCopy regs[16 * 6];
+    if (!i) return 0;
+    wb_region regs[16 * 6];
     uint32_t nreg = 0, bs = 0, bw = 1;
     uint64_t total = fxc_image_regions(i, regs, &nreg, &bs, &bw);
     if (!bs) {
@@ -2007,16 +1985,12 @@ static uint64_t fxc_image_export(QueueData* q, uint64_t image, uint64_t key) {
         return 0;
     }
     if (!total) return 0;
-    Staging* st = staging_for(d, q->family, total);
+    WStage* st = wstage_for(hq, total);
     if (!st) return 0;
-    d->ResetCommandBuffer(st->cmd, 0);
-    fxc_image_record(d, st->cmd, image, st->buffer, regs, nreg);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &st->cmd, 0, NULL};
-    d->ResetFences(d->device, 1, &st->fence);
-    if (d->QueueSubmit(q->queue, 1, &si, st->fence) != VK_SUCCESS) return 0;
-    if (d->WaitForFences(d->device, 1, &st->fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) return 0;
+    fxc_image_record(st->cmd, image, st->buf.b, regs, nreg);
+    if (!wstage_run(st)) return 0;
     Bytes out = {0};
-    fxc_image_bytes(&out, i, regs, nreg, bs, bw, st->mapped);
+    fxc_image_bytes(&out, i, regs, nreg, bs, bw, wbuf_map(&st->buf));
     int fresh = !key;
     if (!key) key = fnv64(out.p, out.n, FNV0) | 4;
     char path[256];
@@ -2034,23 +2008,20 @@ static uint64_t fxc_image_export(QueueData* q, uint64_t image, uint64_t key) {
 // under `key`, or by content for a LUT re-read (`which` its g_post_lut slot, fxj_lut_done). The
 // frame that names a new texture is queued after it, so benilla never reads one before its
 // texture. Returns whether it was submitted (else the caller exports it at the present).
-static int fxc_image_export_async(QueueData* q, uint64_t image, int which, uint64_t key) {
-    DeviceData* d = q->dev;
+static int fxc_image_export_async(uint64_t hq, uint64_t image, int which, uint64_t key) {
     ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, image, 0);
-    if (!i || !d->CmdCopyImageToBuffer) return 0;
+    if (!i) return 0;
     if (key) {
         for (uint32_t k = 0; k < g_fxj.npend && k < 64; k++)
             if (g_fxj.pend[k] == key) return 1;  // in flight already
     }
-    FxJob* j = fxj_take(q);
+    FxJob* j = fxj_take(hq);
     if (!j) return 0;
     uint64_t total = fxc_image_regions(i, j->regs, &j->nreg, &j->bs, &j->bw);
-    if (!total || !gbuf_make(d, &j->st, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1)) { fxj_drop(j); return 0; }
-    d->ResetCommandBuffer(j->cmd, 0);
-    fxc_image_record(d, j->cmd, image, j->st.buf, j->regs, j->nreg);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &j->cmd, 0, NULL};
-    d->ResetFences(d->device, 1, &j->fence);
-    if (d->QueueSubmit(q->queue, 1, &si, j->fence) != VK_SUCCESS) { fxj_drop(j); return 0; }
+    if (!total || !wbuf_fit(&j->st, total, WB_BUF_COPY_DST | WB_BUF_HOST)) { fxj_drop(j); return 0; }
+    fxc_image_record(j->cmd, image, j->st.b, j->regs, j->nreg);
+    GPU->fence_reset(j->fence);
+    if (!GPU->cmd_submit(hq, j->cmd, j->fence)) { fxj_drop(j); return 0; }
     j->kind = 2;
     j->which = which;
     j->key = key;
@@ -2064,8 +2035,7 @@ static int fxc_image_export_async(QueueData* q, uint64_t image, int which, uint6
 
 // GPU-only ranges of this frame's draws into the blob (cached static data first). With `job`
 // the copy is submitted and the worker fills the frame file; without, it is waited for here.
-static void fxc_gpu_fill(QueueData* q, FxJob* job) {
-    DeviceData* d = q->dev;
+static void fxc_gpu_fill(uint64_t hq, FxJob* job) {
     uint64_t total = 0;
     pthread_mutex_lock(&g_fxj_data);
     for (uint32_t k = 0; k < g_fxc.ngpu; k++) {
@@ -2077,34 +2047,30 @@ static void fxc_gpu_fill(QueueData* q, FxJob* job) {
     }
     pthread_mutex_unlock(&g_fxj_data);
     for (uint32_t k = 0; k < g_nsimg; k++) total += (g_simg[k].size + 15) & ~15ull;  // BG3's sight textures
-    if (!total || !d->CmdCopyBuffer) return;
+    if (!total) return;
     if (total > (64u << 20)) { logf_("fxcopy: %llu bytes of GPU data, skipped", (unsigned long long)total); return; }
-    VkCommandBuffer cmd;
-    VkBuffer dst;
-    VkFence fence;
-    Staging* st = NULL;
+    wb_cmd cmd;
+    wb_buf dst;
+    wb_fence fence;
+    WStage* st = NULL;
     if (job) {
-        if (!gbuf_make(d, &job->st, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1)) return;
-        cmd = job->cmd; dst = job->st.buf; fence = job->fence;
+        if (!wbuf_fit(&job->st, total, WB_BUF_COPY_DST | WB_BUF_HOST)) return;
+        cmd = job->cmd; dst = job->st.b; fence = job->fence;
     } else {
-        st = staging_for(d, q->family, total);
+        st = wstage_for(hq, total);
         if (!st) return;
-        cmd = st->cmd; dst = st->buffer; fence = st->fence;
+        cmd = st->cmd; dst = st->buf.b; fence = st->fence;
     }
     pthread_mutex_lock(&g_trace_lock);
-    d->ResetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, NULL};
-    d->BeginCommandBuffer(cmd, &bi);
-    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT};
-    d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    GPU->cmd_begin(cmd);
+    GPU->barrier_all(cmd, WB_ST_COPY_SRC);
     uint64_t at = 0;
     for (uint32_t k = 0; k < g_fxc.ngpu; k++) {
         GpuReq* r = &g_fxc.gpu[k];
         if (!r->size) continue;
         BufInfo* b = TABLE_FIND(g_buf, BUF_CAP, r->buffer, 0);
         if (!b || !b->size || r->off + r->size > b->size) { r->size = 0; continue; }
-        VkBufferCopy rg = {r->off, at, r->size};
-        d->CmdCopyBuffer(cmd, (VkBuffer)r->buffer, dst, 1, &rg);
+        GPU->copy_host_buf(cmd, r->buffer, r->off, dst, at, r->size);
         if (job) {
             if (job->nfill == job->capfill) {
                 uint32_t c = job->capfill ? job->capfill * 2 : 64;
@@ -2120,17 +2086,9 @@ static void fxc_gpu_fill(QueueData* q, FxJob* job) {
     for (uint32_t k = 0; k < g_nsimg; k++) {  // the sight textures, after the ranges
         SightImg* s = &g_simg[k];
         if (!TABLE_FIND(g_img, IMG_CAP, s->image, 0)) { s->size = 0; continue; }
-        VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-                                  VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)s->image,
-                                  {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-        d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-        VkBufferImageCopy rg = s->reg;
-        rg.bufferOffset = at;
-        d->CmdCopyImageToBuffer(cmd, (VkImage)s->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &rg);
-        b.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        d->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        wb_region rg = s->reg;
+        rg.off = at;
+        GPU->copy_host_img_regions(cmd, s->image, GPU->host_sampled_state(), dst, &rg, 1);
         if (job) {
             if (job->nfill == job->capfill) {
                 uint32_t c = job->capfill ? job->capfill * 2 : 64;
@@ -2142,23 +2100,20 @@ static void fxc_gpu_fill(QueueData* q, FxJob* job) {
         }
         at += (s->size + 15) & ~15ull;
     }
-    d->EndCommandBuffer(cmd);
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cmd, 0, NULL};
-    d->ResetFences(d->device, 1, &fence);
+    GPU->fence_reset(fence);
     if (job) {
-        fxj_submitted(job, d->QueueSubmit(q->queue, 1, &si, fence) == VK_SUCCESS);
+        fxj_submitted(job, GPU->cmd_submit(hq, cmd, fence));
         pthread_mutex_unlock(&g_trace_lock);
         return;
     }
-    int ok = d->QueueSubmit(q->queue, 1, &si, fence) == VK_SUCCESS &&
-             d->WaitForFences(d->device, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS;
+    int ok = GPU->cmd_submit(hq, cmd, fence) && GPU->fence_wait(fence, 2000000000ull);
     pthread_mutex_unlock(&g_trace_lock);
     if (!ok) return;
     at = 0;
     for (uint32_t k = 0; k < g_fxc.ngpu; k++) {
         GpuReq* r = &g_fxc.gpu[k];
         if (!r->size) continue;
-        const uint8_t* src = (const uint8_t*)st->mapped + at;
+        const uint8_t* src = (const uint8_t*)wbuf_map(&st->buf) + at;
         memcpy(g_fxc.blob.p + r->blob, src, r->size);
         // Static data (not written by shaders) is kept for the next frames.
         BufInfo* b = TABLE_FIND(g_buf, BUF_CAP, r->buffer, 0);
@@ -2177,7 +2132,7 @@ static void fxc_gpu_fill(QueueData* q, FxJob* job) {
     }
     for (uint32_t k = 0; k < g_nsimg; k++) {
         if (!g_simg[k].size) continue;
-        memcpy(g_fxc.blob.p + g_simg[k].blob + 32, (const uint8_t*)st->mapped + at, g_simg[k].size);
+        memcpy(g_fxc.blob.p + g_simg[k].blob + 32, (const uint8_t*)wbuf_map(&st->buf) + at, g_simg[k].size);
         at += (g_simg[k].size + 15) & ~15ull;
     }
 }
@@ -2282,9 +2237,9 @@ static void sight_note(void) {  // g_fxl_lock held
     g_sight_lines--;
 }
 
-static void fb_exposure(const DescSlot* a, uint64_t o0, const DescSlot* b, uint64_t o1);
+static void fb_exposure(const wb_host_slot* a, uint64_t o0, const wb_host_slot* b, uint64_t o1);
 static void fxp_draw(VkCommandBuffer cb) {
-    if ((!g_fxc_on && !g_cc.fxbg) || t_bind_cb != cb || !t_pipe) return;
+    if ((!g_fxc_on && !g_cc.fxbg) || t_bind_cb != WC(cb) || !t_pipe) return;
     if (t_post_pipe != t_pipe) {
         t_post_pipe = t_pipe; t_post_key = 0;
         RecInfo* ri = g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
@@ -2292,7 +2247,7 @@ static void fxp_draw(VkCommandBuffer cb) {
             if (ri->r->st[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT) t_post_key = ri->r->st[s].key;
     }
     uint64_t k = t_post_key;
-    if (k == POST_BLOOM_IN && g_cc.wdbloom && t_any_cb == cb && t_any_img0) { t_blc_cb = cb; t_blc_img = t_any_img0; t_blc_lay = t_any_fin0; }
+    if (k == POST_BLOOM_IN && g_cc.wdbloom && t_any_cb == WC(cb) && t_any_img0) { t_blc_cb = WC(cb); t_blc_img = t_any_img0; t_blc_lay = t_any_fin0; }
     if (k == POST_BLOOM_IN && g_cc.wdbloomlog) {
         static uint64_t nb;
         float u[4];
@@ -2306,7 +2261,7 @@ static void fxp_draw(VkCommandBuffer cb) {
         uint64_t o0 = 0, o1 = 0;
         const DescSlot* a = post_slot(t_set, t_dyn, t_ndyn, 1, 0, &o0);
         const DescSlot* b = post_slot(t_set, t_dyn, t_ndyn, 1, 1, &o1);
-        if (a && b) fb_exposure(a, o0, b, o1);
+        { wb_host_slot ha, hb; if (a && b && GPU->host_slot(0, 1, 0, &ha) && GPU->host_slot(0, 1, 1, &hb)) fb_exposure(&ha, o0, &hb, o1); }
         if (a && b && g_fxc_on) {
             g_post.exp_blob[0] = fxc_range_raw(a->res, o0, 16);
             g_post.exp_blob[1] = fxc_range_raw(b->res, o1, 16);
@@ -2328,7 +2283,7 @@ static void fxp_draw(VkCommandBuffer cb) {
 }
 static int wd_skip_cs(VkCommandBuffer cb) {
     static uint64_t n;
-    if (!g_cc.wdskip || t_cbind_cb != cb || !t_cpipe) return 0;
+    if (!g_cc.wdskip || t_cbind_cb != WC(cb) || !t_cpipe) return 0;
     CPipeInfo* p = g_cpipe ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
     if (!p || p->spv != g_cc.wdskip) return 0;
     if (++n % 300 == 1) logf_("wdskip: %llu dispatches of %llx skipped", (unsigned long long)n, (unsigned long long)g_cc.wdskip);
@@ -2336,7 +2291,7 @@ static int wd_skip_cs(VkCommandBuffer cb) {
 }
 static void wd_light_log(VkCommandBuffer cb) {
     static uint64_t n;
-    if (!g_cc.wdlightlog || t_cbind_cb != cb || !t_cpipe) return;
+    if (!g_cc.wdlightlog || t_cbind_cb != WC(cb) || !t_cpipe) return;
     CPipeInfo* p = g_cpipe ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
     if (!p || p->spv != 0x5d296275c7a70f1eull || n++ % 600) return;
     SetInfo* si = t_cset[1] ? set_find(t_cset[1]) : NULL;
@@ -2357,7 +2312,7 @@ static void wd_light_log(VkCommandBuffer cb) {
 }
 static void wd_light_ind(VkCommandBuffer cb, VkDeviceSize o) {
     static uint64_t seen[32]; static int ns;
-    if (!g_cc.wdlightlog || t_cbind_cb != cb || !t_cpipe) return;
+    if (!g_cc.wdlightlog || t_cbind_cb != WC(cb) || !t_cpipe) return;
     CPipeInfo* p = g_cpipe ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
     int have = 0;
     for (int k = 0; p && k < ns; k++) have |= seen[k] == p->spv;
@@ -2365,7 +2320,7 @@ static void wd_light_ind(VkCommandBuffer cb, VkDeviceSize o) {
 }
 static void wd_eye_log(VkCommandBuffer cb) {
     static uint64_t n;
-    if (t_cbind_cb != cb || !t_cpipe) return;
+    if (t_cbind_cb != WC(cb) || !t_cpipe) return;
     CPipeInfo* p = g_cpipe ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
     if (!p || p->spv != 0x7387a4a6b28ed0d9ull) return;
     if (n++ % 600) return;
@@ -2385,7 +2340,7 @@ static void wd_eye_log(VkCommandBuffer cb) {
     }
 }
 static void fxp_dispatch(VkCommandBuffer cb) {
-    if (!g_fxc_on || t_cbind_cb != cb || !t_cpipe) return;
+    if (!g_fxc_on || t_cbind_cb != WC(cb) || !t_cpipe) return;
     if (t_post_cpipe != t_cpipe) {
         t_post_cpipe = t_cpipe;
         CPipeInfo* p = g_cpipe ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
@@ -2403,7 +2358,7 @@ static void fxp_dispatch(VkCommandBuffer cb) {
 
 // The texture key of a post LUT: static textures once; images BG3 renders re-read every
 // POST_LUT_EVERY presents and keyed by content. g_fxl_lock held.
-static uint64_t post_lut_key(QueueData* q, int which, uint64_t image) {
+static uint64_t post_lut_key(uint64_t hq, int which, uint64_t image) {
     if (!image) return 0;
     ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, image, 0);
     if (!i) return 0;
@@ -2418,14 +2373,14 @@ static uint64_t post_lut_key(QueueData* q, int which, uint64_t image) {
         pthread_mutex_lock(&g_fxj_data);
         g_post_lut[which].frame = g_fxc.frame;
         pthread_mutex_unlock(&g_fxj_data);
-        fxc_image_export_async(q, image, which, 0);
+        fxc_image_export_async(hq, image, which, 0);
         return had_key;
     }
     uint64_t key = rt ? 0 : fnv64(&image, 8, fnv64(&i->id, 4, FNV0)) | 4;
     char path[256];
     struct stat st;
     snprintf(path, sizeof path, "%s/tex/%016llx.bin", fxc_dir(), (unsigned long long)key);
-    if (rt || stat(path, &st) != 0) key = fxc_image_export(q, image, key);
+    if (rt || stat(path, &st) != 0) key = fxc_image_export(hq, image, key);
     if (!key) return had_key;
     pthread_mutex_lock(&g_fxj_data);
     g_post_lut[which].image = image; g_post_lut[which].key = key; g_post_lut[which].frame = g_fxc.frame;
@@ -2442,7 +2397,7 @@ static void fxj_lut_done(int which, uint64_t image, uint64_t key) {
 static int pace_present_cam(uint8_t out[96]);  // wowbg3_pace.inc.c: the camera record, read once per present
 // The post block (after the blob) of this frame's file; returns its size. g_fxl_lock held, after
 // fxc_gpu_fill.
-static void post_block(QueueData* q, Bytes* out) {
+static void post_block(uint64_t hq, Bytes* out) {
     float ea = 0, eb = 0;
     if (g_post.have & 1) {
         memcpy(&ea, g_fxc.blob.p + g_post.exp_blob[0] + 4, 4);
@@ -2451,9 +2406,9 @@ static void post_block(QueueData* q, Bytes* out) {
     by_put(out, "FXQ1", 4); by_u32(out, g_post.have);
     by_f32(out, ea); by_f32(out, eb);
     by_put(out, g_post.bloom_in, 16); by_put(out, g_post.bloom_up, 16); by_put(out, g_post.grade, 16);
-    by_u64(out, post_lut_key(q, 0, g_post.grade_lut)); by_u64(out, g_post.grade_samp);
+    by_u64(out, post_lut_key(hq, 0, g_post.grade_lut)); by_u64(out, g_post.grade_samp);
     by_put(out, g_post.display, 32);
-    by_u64(out, post_lut_key(q, 1, g_post.display_lut)); by_u64(out, g_post.display_samp);
+    by_u64(out, post_lut_key(hq, 1, g_post.display_lut)); by_u64(out, g_post.display_samp);
     // The plugin's camera record (bg3cam.bin) sequence read at this present: pairs the frame with
     // the BG3 camera pose benilla follows.
     uint8_t cam[96];
@@ -2476,7 +2431,7 @@ static void tav_log_draw(VkCommandBuffer cb) {
     pthread_mutex_lock(&g_fxl_lock);
     if (!g_tavlog_f) g_tavlog_f = fopen(outp("/tavlog.txt"), "w");
     FILE* f = g_tavlog_f;
-    if (f && t_bind_cb == cb) {
+    if (f && t_bind_cb == WC(cb)) {
         RecInfo* ri = (g_rec && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
         Recipe* r = ri ? ri->r : NULL;
         fprintf(f, "DRAW ib %llx pipe %llx recipe %016llx", (unsigned long long)t_ib, (unsigned long long)t_pipe,
@@ -2544,133 +2499,27 @@ static void tav_log_present(void) {
 // or, in the effects pass, it is one of BG3's effects near Tav (the capture's own test). Full-screen
 // passes, post-processing and the UI are untouched, so BG3 shows its characters and effects over its
 // sky, and the effects no longer pick up the level's light and haze. The level stays loaded.
-#define KEEP_CAP 8192
-static uint64_t g_keep[KEEP_CAP];  // index buffers (VkBuffer handles), open addressing, 0 empty
-static uint32_t g_keep_n;
-static int g_keep_active;  // world mode is running ("KEEP 1"); "KEEP 0" or no file: the map stays
-static struct timespec g_keep_seen;
-
-// Where each listed buffer's owner stands ("ib x y z" lines, TavPlan.PublishKeep): BG3 shares a mesh's
-// index buffer between every character wearing it -- Gale's human male body and a human guard stand-in's
-// are one buffer -- so a buffer on both lists says nothing about whose draw it is, and keep_has alone kept
-// the stand-in's bare skin over WoW's NPC. For such a buffer the draw's own place decides: the nearest owner
-// of that buffer, kept or hidden (shared_owner).
-#define OWN_CAP 8192u
-typedef struct { uint64_t ib; float x, z; } Owner;
-static Owner g_keep_own[OWN_CAP], g_hide_own[OWN_CAP];
-static uint64_t g_shared_kept, g_shared_hidden;  // draws of a mesh on both lists, by whose they were
-static uint32_t g_keep_own_n, g_hide_own_n;
-static uint32_t owners_read(FILE* f, char* line, size_t cap, uint64_t* next, uint32_t* n, Owner* own) {
-    uint32_t m = 0;
-    while (fgets(line, (int)cap, f) && *n < KEEP_CAP / 2) {
-        char* end = NULL;
-        uint64_t ib = strtoull(line, &end, 16);
-        if (!ib) continue;
-        float x = 0, y = 0, z = 0;
-        if (m < OWN_CAP && end && sscanf(end, "%f %f %f", &x, &y, &z) == 3) own[m++] = (Owner){ib, x, z};
-        uint32_t i = hslot(ib, KEEP_CAP);
-        while (next[i] && next[i] != ib) i = (i + 1) & (KEEP_CAP - 1);
-        if (!next[i]) { next[i] = ib; (*n)++; }
-    }
-    return m;
-}
-static float owner_d2(const Owner* own, uint32_t n, uint64_t ib, float x, float z) {
-    float best = -1;
-    for (uint32_t i = 0; i < n; i++) {
-        if (own[i].ib != ib) continue;
-        float dx = own[i].x - x, dz = own[i].z - z, d = dx * dx + dz * dz;
-        if (best < 0 || d < best) best = d;
-    }
-    return best;
-}
-
-static int keep_has(uint64_t ib) {
-    if (!g_keep_n || !ib) return 0;
-    for (uint32_t i = hslot(ib, KEEP_CAP), n = 0; n < KEEP_CAP; n++, i = (i + 1) & (KEEP_CAP - 1)) {
-        if (g_keep[i] == ib) return 1;
-        if (!g_keep[i]) return 0;
-    }
-    return 0;
+#define WB_KEEP_LOCK() pthread_mutex_lock(&g_fxl_lock)
+#define WB_KEEP_UNLOCK() pthread_mutex_unlock(&g_fxl_lock)
+#include "wowbg3_keep.inc.c"  // the two lists and what they say of an index buffer, shared with the Metal plugin
+static uint64_t g_hide_at;  // the present the last list was read at
+// The lists are beside the Tav plan (link/).
+static int keep_list_path(char* path, size_t cap, const char* name) {
+    if (!g_tav.init || !g_tav.plan[0]) return 0;
+    snprintf(path, cap, "%s", g_tav.plan);
+    char* slash = strrchr(path, '/');
+    if (!slash) return 0;
+    snprintf(slash + 1, cap - (size_t)(slash + 1 - path), "%s", name);
+    return 1;
 }
 static void keep_read(void) {
-    if (!g_tav.init || !g_tav.plan[0]) return;
     char path[sizeof g_tav.plan];
-    snprintf(path, sizeof path, "%s", g_tav.plan);
-    char* slash = strrchr(path, '/');
-    if (!slash) return;
-    snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "keep.txt");
-    struct stat st;
-    if (stat(path, &st) != 0) return;
-    if (st.st_mtim.tv_sec == g_keep_seen.tv_sec && st.st_mtim.tv_nsec == g_keep_seen.tv_nsec) return;
-    if (st.st_mtim.tv_sec < g_tav.born.tv_sec) return;  // left over from an earlier BG3 run
-    FILE* f = fopen(path, "r");
-    if (!f) return;
-    g_keep_seen = st.st_mtim;
-    static uint64_t next[KEEP_CAP];
-    memset(next, 0, sizeof next);
-    uint32_t n = 0;
-    char line[96];
-    if (!fgets(line, sizeof line, f) || strncmp(line, "KEEP ", 5)) { fclose(f); return; }
-    int active = line[5] == '1';
-    static Owner own[OWN_CAP];
-    uint32_t m = owners_read(f, line, sizeof line, next, &n, own);
-    fclose(f);
-    pthread_mutex_lock(&g_fxl_lock);
-    memcpy(g_keep, next, sizeof g_keep);
-    g_keep_n = n;
-    memcpy(g_keep_own, own, m * sizeof *own);
-    g_keep_own_n = m;
-    if (active != g_keep_active) logf_("void: BG3's map %s (%u character index buffers kept)", active ? "off" : "back", n);
-    g_keep_active = active;
-    pthread_mutex_unlock(&g_fxl_lock);
-}
-
-// The other characters near Tav (link/hide.txt, TavPlan.PublishKeep): the stand-ins and NPCs whose
-// BG3 bodies the void hides because WoW draws them. Read so "fxprops" never keeps them: a stand-in
-// that has just spawned has young mesh slices exactly like a spell's prop (the blob is skinned too),
-// and without this its BG3 body would be drawn over WoW's mob for the prop age (30 s). Characters have
-// Health and spell props do not, so the mod can tell them apart exactly; the layer cannot.
-static uint64_t g_hide[KEEP_CAP];
-static uint32_t g_hide_n;
-static uint64_t g_hide_at;  // the present the last list was read at
-static struct timespec g_hide_seen;
-static int hide_has(uint64_t ib) {
-    if (!g_hide_n || !ib) return 0;
-    for (uint32_t i = hslot(ib, KEEP_CAP), n = 0; n < KEEP_CAP; n++, i = (i + 1) & (KEEP_CAP - 1)) {
-        if (g_hide[i] == ib) return 1;
-        if (!g_hide[i]) return 0;
-    }
-    return 0;
+    if (keep_list_path(path, sizeof path, "keep.txt")) keep_file_read(path, g_tav.born.tv_sec);
 }
 static void hide_read(void) {
-    if (!g_tav.init || !g_tav.plan[0]) return;
     char path[sizeof g_tav.plan];
-    snprintf(path, sizeof path, "%s", g_tav.plan);
-    char* slash = strrchr(path, '/');
-    if (!slash) return;
-    snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "hide.txt");
-    struct stat st;
-    if (stat(path, &st) != 0) return;
-    if (st.st_mtim.tv_sec == g_hide_seen.tv_sec && st.st_mtim.tv_nsec == g_hide_seen.tv_nsec) return;
-    if (st.st_mtim.tv_sec < g_tav.born.tv_sec) return;  // left over from an earlier BG3 run
-    FILE* f = fopen(path, "r");
-    if (!f) return;
-    g_hide_seen = st.st_mtim;
-    static uint64_t next[KEEP_CAP];
-    memset(next, 0, sizeof next);
-    uint32_t n = 0;
-    char line[96];
-    if (!fgets(line, sizeof line, f) || strncmp(line, "HIDE ", 5)) { fclose(f); return; }
-    static Owner own[OWN_CAP];
-    uint32_t m = owners_read(f, line, sizeof line, next, &n, own);
-    fclose(f);
-    pthread_mutex_lock(&g_fxl_lock);
-    memcpy(g_hide, next, sizeof g_hide);
-    g_hide_n = n;
-    memcpy(g_hide_own, own, m * sizeof *own);
-    g_hide_own_n = m;
-    pthread_mutex_unlock(&g_fxl_lock);
-    __atomic_store_n(&g_hide_at, __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    if (keep_list_path(path, sizeof path, "hide.txt") && hide_file_read(path, g_tav.born.tv_sec))
+        __atomic_store_n(&g_hide_at, __atomic_load_n(&g_req.presents, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
 }
 
 // A pass begins (g_trace_lock held): is it one BG3's map draws into?
@@ -2696,7 +2545,7 @@ static void hide_read(void) {
 #define MESH_EVERY 300u
 static uint64_t g_mesh[2][MESH_CAP];
 static uint64_t g_mesh_full;  // slices past the probe limit (then taken for an effect, not a mesh)
-static __thread VkCommandBuffer t_mesh_cb;
+static __thread wb_cmd t_mesh_cb;
 static void mesh_add(uint64_t ib) {
     for (int t = 0; t < 2; t++) {
         uint32_t i = hslot(ib, MESH_CAP);
@@ -3034,10 +2883,16 @@ static int mesh_draw(uint32_t count, uint32_t first, int32_t vo) {
     return t_ib && (mesh_has(mesh_key(count, first, vo)) || hide_has(t_ib));
 }
 
-// Depth-only passes the void applies to: the world's shadow maps, square and 2048 or more (8192 and
-// 2048 in traces). Smaller depth-only passes belong to BG3's own little renders, such as the portrait
-// re-render (ecl::CharacterIconRenderSystem): voiding them made a custom hero's portrait black behind
-// it. Each size is logged once.
+// The world's sun shadow maps: the depth-only passes BG3 draws its world into from the sun, with an orthographic
+// light view. Two ways to know one:
+// - at its begin, a square map of 2048 or more (8192 and 2048 in Linux traces; Linux's sun cascades are the four
+//   layers of one 2048x2048 image);
+// - any other square depth-only pass, at its first indexed draw (sun_confirm): its view block (set 0 binding 2) is
+//   an orthographic view. The Mac's sun cascades are such passes: four a round into one 1024x1024 image, read by
+//   DirLight_Cascaded_PCSS_4x1024 from a 2048x2048 one. BG3's own little renders, such as the portrait re-render
+//   (ecl::CharacterIconRenderSystem; on the Mac a 300x300 depth pass), look through a perspective camera and stay
+//   (voiding them made a custom hero's portrait black behind it).
+// Used by the void and by the shade discs (wowbg3_shade.inc.c). Each kind is logged once.
 static int void_depth_only(const ImgInfo* i) {
     int world = i->w == i->hgt && i->w >= 2048;
     static uint32_t seen[16];
@@ -3047,26 +2902,36 @@ static int void_depth_only(const ImgInfo* i) {
     while (k < nseen && seen[k] != key) k++;
     if (k == nseen && nseen < 16) {
         seen[nseen++] = key;
-        logf_("void: depth-only passes %ux%u %s", i->w, i->hgt, world ? "voided (the world's shadow maps)" : "kept (not the world's)");
+        logf_("void: depth-only passes %ux%u (%u layers) %s", i->w, i->hgt, i->layers,
+              world ? "voided (the world's shadow maps)" : i->w == i->hgt ? "voided if drawn with an orthographic view (the sun's)" : "kept (not the world's)");
     }
     return world;
 }
+// A camera block's view (the layout of BG3's view block: view rows, then projection rows at float 16) is an
+// orthographic light view: a projection whose last column is (0, 0, 0, 1), every value finite.
+static int light_view_ortho(const float* f) {
+    for (int i = 0; i < 55; i++) if (i != 50 && i != 51 && !isfinite(f[i])) return 0;
+    return f[16 + 2 * 4 + 3] == 0.0f && f[16 + 3 * 4 + 3] == 1.0f;
+}
 // The pass on this thread is one of the world's shadow maps (void_depth_only), and its image.
-static __thread VkCommandBuffer t_shw_cb;
+static __thread wb_cmd t_shw_cb;
 static __thread uint64_t t_shw_img;
+// The pass on this thread is a square depth-only pass the first draw decides (sun_confirm), and its image.
+static __thread wb_cmd t_sun_maybe_cb;
+static __thread uint64_t t_sun_maybe_img;
 static __thread VkViewport t_vs_vp;  // wowbg3_ground.inc.c's (the viewport BG3 set on this thread)
-static __thread VkCommandBuffer t_vs_cb;
+static __thread wb_cmd t_vs_cb;
 static __thread int t_vs_have;
 static volatile int g_shwlog;  // request "shwlog": the next draws of kept characters in shadow passes, with their view block
 static void shw_log(VkCommandBuffer cb) {
-    if (g_shwlog <= 0 || t_shw_cb != cb) return;
+    if (g_shwlog <= 0 || t_shw_cb != WC(cb)) return;
     const float* f = (const float*)fxc_slot_cpu(0, 2, 224);
     ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, t_shw_img, 0);
     if (__atomic_sub_fetch(&g_shwlog, 1, __ATOMIC_RELAXED) < 0) return;
     if (!f) { logf_("shwlog: image %ux%u, no view block at set 0 binding 2", i ? i->w : 0, i ? i->hgt : 0); return; }
     logf_("shwlog: image %ux%u f%d viewport %g %g %gx%g depth %g..%g (have %d); V rows %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g; "
           "P %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g; VP %g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g; 48.. %g %g %g %g eye %g %g %g",
-          i ? i->w : 0, i ? i->hgt : 0, i ? (int)i->fmt : 0, t_vs_vp.x, t_vs_vp.y, t_vs_vp.width, t_vs_vp.height, t_vs_vp.minDepth, t_vs_vp.maxDepth, t_vs_cb == cb ? t_vs_have : -1,
+          i ? i->w : 0, i ? i->hgt : 0, i ? (int)i->fmt : 0, t_vs_vp.x, t_vs_vp.y, t_vs_vp.width, t_vs_vp.height, t_vs_vp.minDepth, t_vs_vp.maxDepth, t_vs_cb == WC(cb) ? t_vs_have : -1,
           f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15],
           f[16], f[17], f[18], f[19], f[20], f[21], f[22], f[23], f[24], f[25], f[26], f[27], f[28], f[29], f[30], f[31],
           f[32], f[33], f[34], f[35], f[36], f[37], f[38], f[39], f[40], f[41], f[42], f[43], f[44], f[45], f[46], f[47],
@@ -3082,14 +2947,46 @@ static void void_pass(VkCommandBuffer cb, uint32_t n, const uint64_t* imgs) {
         if (!i) continue;
         if (is_depth_format(i->fmt)) { depth = 1; dimg = i; } else colors++;
     }
-    if (scene || (depth && !colors && dimg && void_depth_only(dimg))) t_void_cb = cb;
-    t_shw_cb = VK_NULL_HANDLE;
-    if (!scene && depth && !colors && dimg && void_depth_only(dimg)) {
-        t_shw_cb = cb;
-        for (uint32_t k = 0; k < n; k++) if (imgs[k] && TABLE_FIND(g_img, IMG_CAP, imgs[k], 0) == dimg) t_shw_img = imgs[k];
+    if (scene || (depth && !colors && dimg && void_depth_only(dimg))) t_void_cb = WC(cb);
+    t_shw_cb = 0;
+    t_sun_maybe_cb = 0;
+    if (!scene && depth && !colors && dimg && dimg->w == dimg->hgt) {
+        uint64_t h = 0;
+        for (uint32_t k = 0; k < n; k++) if (imgs[k] && TABLE_FIND(g_img, IMG_CAP, imgs[k], 0) == dimg) h = imgs[k];
+        if (void_depth_only(dimg)) { t_shw_cb = WC(cb); t_shw_img = h; }
+        else { t_sun_maybe_cb = WC(cb); t_sun_maybe_img = h; }
     }
-    t_mesh_cb = scene && colors >= 5 ? cb : VK_NULL_HANDLE;  // BG3's G-buffer pass
+    t_mesh_cb = scene && colors >= 5 ? WC(cb) : 0;  // BG3's G-buffer pass
 }
+// The first indexed draw in a square depth-only pass void_pass could not decide: drawn with an orthographic view, it
+// is one of the sun's shadow maps, and the void and the shade discs take it from here as they take the large ones.
+static void sun_confirm(VkCommandBuffer cb) {
+    if (t_sun_maybe_cb != WC(cb)) return;
+    t_sun_maybe_cb = 0;
+    const float* f = GPU->host_bound(WC(cb), 0) ? (const float*)fxc_slot_cpu(0, 2, 224) : NULL;
+    const int ortho = f && light_view_ortho(f);
+    ImgInfo* i = TABLE_FIND(g_img, IMG_CAP, t_sun_maybe_img, 0);
+    {   // once a kind (size, view): BG3 records on several threads, so the slots are claimed atomically
+        static uint64_t seen[16];
+        const uint64_t key = (uint64_t)(i ? i->w : 0) << 32 | (uint64_t)(i ? i->hgt : 0) << 2 | (uint64_t)(f ? 2 : 0) | (uint64_t)ortho | 1ull << 63;
+        int k = 0;
+        for (; k < 16; k++) {
+            uint64_t zero = 0;
+            if (__atomic_compare_exchange_n(&seen[k], &zero, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+            if (zero == key) { k = 16; break; }
+        }
+        if (k < 16) {
+            logf_("void: depth-only pass %ux%u (%u layers) %s", i ? i->w : 0, i ? i->hgt : 0, i ? i->layers : 0,
+                  ortho ? "drawn with an orthographic view: the sun's shadow map, voided"
+                        : f ? "drawn with a perspective view: kept (not the sun's)" : "with no view block at set 0 binding 2: kept (not known as the sun's)");
+        }
+    }
+    if (!ortho) return;
+    t_void_cb = WC(cb);
+    t_shw_cb = WC(cb);
+    t_shw_img = t_sun_maybe_img;
+}
+
 // fxc_near_tav for a prop, decided now: a draw placed by its world-space vertices (fxc_place 3, the
 // capture decides those later from the blob) is placed by its first vertex when its index and vertex
 // data are mapped. A spell's mesh particles are such draws: debris and shards a particle system emits
@@ -3168,21 +3065,22 @@ static void void_say(const char* what, const Recipe* r, uint32_t count, uint32_t
 #define FXC_KEEP_RADIUS 300.0f
 static uint64_t g_keep_how[6];
 static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t first, int32_t vo) {
-    t_prop_cb = VK_NULL_HANDLE;
-    if (t_mesh_cb == cb && t_ib_cb == cb && t_ib) mesh_add(mesh_key(count, first, vo));
+    t_prop_cb = 0;
+    if (t_mesh_cb == WC(cb) && t_ib_cb == WC(cb) && t_ib) mesh_add(mesh_key(count, first, vo));
     // BG3's own 3D screens (level up, respec, the mirror): stock BG3 shows the character against the
     // level's own scenery, and the only reason ours stood in an empty void is that the world mode's
     // voiding was still culling the level's draws while the screen was up. It is not wanted there: the
     // screen is a close-up and WoW's ground is not drawn behind it anyway. Word "noscreenlevel" keeps
     // the voiding on, which is what 0.1.0 did.
     if (g_screen && g_cc.screenlevel && !g_screen_dialog) return 0;
-    if (t_void_cb != cb || !g_cc.void_ || !g_keep_active || t_ib_cb != cb || !t_ib) return 0;
+    sun_confirm(cb);
+    if (t_void_cb != WC(cb) || !g_cc.void_ || !g_keep_active || t_ib_cb != WC(cb) || !t_ib) return 0;
     if (keep_has(t_ib)) {
         shw_log(cb);
-        shade_view(cb);
+        shade_view((uint64_t)(uintptr_t)cb);
         if (!hide_has(t_ib)) return 0;
         // A mesh both a kept character and a hidden one wear: the owner nearest the draw's own place.
-        RecInfo* sri = t_bind_cb == cb && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
+        RecInfo* sri = t_bind_cb == WC(cb) && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
         float sat[3];
         int shown = 1;
         if (sri && sri->r && (sri->r->have & 1)) {
@@ -3197,11 +3095,11 @@ static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t f
         if (shown) return 0;
         return 1;
     }
-    if (g_cc.fxkeep && t_dec_cb != cb) {  // not BG3's deferred decal pass: surf_draw keeps its surfaces, and a kept decal paints BG3's albedo
+    if (g_cc.fxkeep && t_dec_cb != WC(cb)) {  // not BG3's deferred decal pass: surf_draw keeps its surfaces, and a kept decal paints BG3's albedo
         // fx-route prototype: only the level goes, known by where it is (a kilometre from everyone in
         // the void), and the stand-ins' bodies, which WoW's models replace. Everything else stays.
         if (hide_has(t_ib)) return 1;
-        RecInfo* kri = t_bind_cb == cb && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
+        RecInfo* kri = t_bind_cb == WC(cb) && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
         Recipe* kr = kri ? kri->r : NULL;
         static uint64_t norec, nall;
         nall++;
@@ -3236,15 +3134,15 @@ static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t f
     // Not in the decal pass: every BG3 decal is the same 36-index box, so one slice stands for all of
     // them, and with ages that start over when a slice comes back the footprints near Tav were kept as
     // props. Decals near Tav are the word "fxdecals"'s to keep (below).
-    RecInfo* pri = g_cc.fxprops && t_bind_cb == cb && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
+    RecInfo* pri = g_cc.fxprops && t_bind_cb == WC(cb) && t_pipe && g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
     Recipe* pr = pri ? pri->r : NULL;
-    if (g_cc.fxprops && t_dec_cb != cb) {
+    if (g_cc.fxprops && t_dec_cb != WC(cb)) {
         uint64_t slice = ib_slice(t_ib, t_ibo, first, count, vo);
         const int young = ib_young(slice, !pr || pr->nskin), held = prop_held(slice);
         if ((young || held || t_ib_aged) && !hide_has(t_ib) && pr && (pr->have & 1) && g_tav_root_ok && prop_near(pr, fi, first, vo) == 1) {
             if (young || held) {
                 __atomic_add_fetch(&g_fxprops_kept, 1, __ATOMIC_RELAXED);
-                t_prop_cb = cb;  // fxwhy shows it as decision Y
+                t_prop_cb = WC(cb);  // fxwhy shows it as decision Y
                 if (young) hold_claim(slice, count);
                 void_say("kept as a prop", pr, count, first, vo, fi);
                 return 0;
@@ -3260,7 +3158,7 @@ static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t f
                       (unsigned)pr->nskin, t_prop_at[0], t_prop_at[1], t_prop_at[2]);
         }
     }
-    if ((t_fxl_cb == cb || (t_dec_cb == cb && g_cc.fxdecals)) && t_bind_cb == cb && t_pipe) {
+    if ((t_fxl_cb == WC(cb) || (t_dec_cb == WC(cb) && g_cc.fxdecals)) && t_bind_cb == WC(cb) && t_pipe) {
         RecInfo* ri = g_rec ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
         Recipe* r = ri ? ri->r : NULL;
         if (r && (r->have & 1) && fxc_near_tav(r, fi)) {
@@ -3289,7 +3187,7 @@ static int void_skip(VkCommandBuffer cb, uint32_t fi, uint32_t count, uint32_t f
 // draws her), I indirect (never captured), - drawn by BG3 outside the effects pass. Passes: attachments as WxH:format, D the
 // scene depth, L loaded, C cleared; "sec" a secondary command buffer inside a pass.
 
-static __thread VkCommandBuffer t_fxw_cb;
+static __thread wb_cmd t_fxw_cb;
 static __thread uint64_t t_fxw_pass;
 static __thread char t_fxw_desc[192];
 typedef struct {
@@ -3323,8 +3221,9 @@ static void fxw_pass(VkCommandBuffer cb, const char* what, uint32_t n, const uin
         o += snprintf(t_fxw_desc + o, sizeof t_fxw_desc - o, "%s", d);
     }
     t_fxw_pass = fnv64(t_fxw_desc, strlen(t_fxw_desc), FNV0);
-    t_fxw_cb = cb;
+    t_fxw_cb = WC(cb);
 }
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // A secondary command buffer that continues a pass: its pass from the inheritance info.
 static void fxw_secondary(VkCommandBuffer cb, const VkCommandBufferBeginInfo* info) {
     if (g_fxw_frames <= 0 || !info || !info->pInheritanceInfo || !(info->flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT)) return;
@@ -3337,10 +3236,11 @@ static void fxw_secondary(VkCommandBuffer cb, const VkCommandBufferBeginInfo* in
     fxw_pass(cb, f ? "sec RP" : "sec ?", n, imgs, NULL);
     pthread_mutex_unlock(&g_trace_lock);
 }
+#endif  // !WOWBG3_METAL
 // One draw (any pass) with what the layer did with it.
 static void fxw_draw(VkCommandBuffer cb, char kind, uint32_t count, uint32_t inst, uint32_t first, int32_t vo, uint32_t fi, int why) {
     if (g_fxw_frames <= 0) return;
-    RecInfo* ri = (g_rec && t_bind_cb == cb && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
+    RecInfo* ri = (g_rec && t_bind_cb == WC(cb) && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
     Recipe* r = ri ? ri->r : NULL;
     uint64_t vs = 0, fs = 0;
     for (uint32_t s = 0; r && s < r->nstages; s++) {
@@ -3350,9 +3250,9 @@ static void fxw_draw(VkCommandBuffer cb, char kind, uint32_t count, uint32_t ins
     uint32_t flags = r ? ((r->ncolor && r->blend[0][0]) | (r->ztest << 1) | (r->zwrite << 2) | (r->zcmp << 4) | (r->cull << 8) |
                           (r->topo << 12) | (r->ncolor << 20)) : 0xffffffffu;
     uint32_t blendf = r && r->ncolor ? (r->blend[0][1] | r->blend[0][2] << 5 | r->blend[0][4] << 10 | r->blend[0][5] << 15 | r->blend[0][7] << 20) : 0;
-    if (!why) why = (t_fxl_cb == cb) ? '?' : '-';
+    if (!why) why = (t_fxl_cb == WC(cb)) ? '?' : '-';
     float at[3] = {0, 0, 0};
-    int how = r && t_bind_cb == cb ? fxc_place(r, fi, at, NULL) : 0;
+    int how = r && t_bind_cb == WC(cb) ? fxc_place(r, fi, at, NULL) : 0;
     float dist = -1;
     if (how > 0 && g_tav_root_ok) {
         float dx = at[0] - g_tav_root[0], dy = at[1] - g_tav_root[1], dz = at[2] - g_tav_root[2];
@@ -3377,16 +3277,16 @@ static void fxw_draw(VkCommandBuffer cb, char kind, uint32_t count, uint32_t ins
     // own group instead of being collapsed with everything that shares its pipeline. Without it a
     // thing that appears only during a cast (Grease's 3D blobs) cannot be told from the draws it
     // shares shaders with: a cast grew a dozen groups by one or two draws each and named nothing.
-    uint64_t key[9] = {t_fxw_cb == cb ? t_fxw_pass : 0, vs, fs, (uint64_t)kind, flags, (uint64_t)why, blendf, (uint64_t)(how > 0),
-                       g_cc.fxwib && t_ib_cb == cb ? t_ib : 0};
+    uint64_t key[9] = {t_fxw_cb == WC(cb) ? t_fxw_pass : 0, vs, fs, (uint64_t)kind, flags, (uint64_t)why, blendf, (uint64_t)(how > 0),
+                       g_cc.fxwib && t_ib_cb == WC(cb) ? t_ib : 0};
     uint64_t h = fnv64(key, sizeof key, FNV0) | 1;
     FxwAgg* e = g_fxw && g_fxw_n < FXW_CAP / 2 ? TABLE_FIND(g_fxw, FXW_CAP, h, 1) : NULL;
     if (e) {
         if (!e->n) {
             e->order = g_fxw_n++;
-            snprintf(e->pass, sizeof e->pass, "%s", t_fxw_cb == cb ? t_fxw_desc : "(no pass seen)");
+            snprintf(e->pass, sizeof e->pass, "%s", t_fxw_cb == WC(cb) ? t_fxw_desc : "(no pass seen)");
             e->vs = vs; e->fs = fs; e->pipe = t_pipe; e->kind = kind; e->flags = flags; e->blendf = blendf; e->why = (char)why;
-            e->how = how; e->count0 = count; e->ib = t_ib_cb == cb ? t_ib : 0; e->keep = keep_has(e->ib);
+            e->how = how; e->count0 = count; e->ib = t_ib_cb == WC(cb) ? t_ib : 0; e->keep = keep_has(e->ib);
             e->nskin = r ? r->nskin : 0;
             memcpy(e->at0, at, sizeof at); memcpy(e->v0, v0, sizeof v0);
             e->dmin = 1e30f; e->dmax = -1;
@@ -3436,7 +3336,7 @@ static void fxw_present(void) {
     pthread_mutex_unlock(&g_fxl_lock);
 }
 
-static void fxc_present(QueueData* q) {
+static void fxc_present(uint64_t hq) {
     mesh_present();
     ibage_present();
     tav_log_present();
@@ -3455,8 +3355,8 @@ static void fxc_present(QueueData* q) {
     int async = !g_cc.fxsync;
     if (!async) fxj_drain();
     if (g_fxc.on && g_fxc.ndraws) {
-        FxJob* job = async ? fxj_take(q) : NULL;
-        fxc_gpu_fill(q, job);
+        FxJob* job = async ? fxj_take(hq) : NULL;
+        fxc_gpu_fill(hq, job);
         if (job) {
             job->nclus = g_fxc.nclus;
             memcpy(job->clus, g_fxc.clus, g_fxc.nclus * sizeof *g_fxc.clus);
@@ -3464,8 +3364,8 @@ static void fxc_present(QueueData* q) {
             fxc_clus_fix(g_fxc.blob.p, g_fxc.blob.n, g_fxc.clus, g_fxc.nclus);
         }
         for (uint32_t k = 0; k < g_fxc.ntex; k++)  // new textures: through the worker, ahead of this frame
-            if (!job || !fxc_image_export_async(q, g_fxc.tex[k].image, -1, g_fxc.tex[k].key))
-                fxc_image_export(q, g_fxc.tex[k].image, g_fxc.tex[k].key);
+            if (!job || !fxc_image_export_async(hq, g_fxc.tex[k].image, -1, g_fxc.tex[k].key))
+                fxc_image_export(hq, g_fxc.tex[k].image, g_fxc.tex[k].key);
         Bytes out = {0};
         struct timespec now;
         clock_gettime(CLOCK_REALTIME, &now);
@@ -3487,7 +3387,7 @@ static void fxc_present(QueueData* q) {
         if (g_post.have) {
             by_pad(&out, 16);
             po = (uint32_t)out.n;
-            post_block(q, &out);
+            post_block(hq, &out);
             memcpy(out.p + post_at, &po, 4);
         }
         float rad = fxc_radius(), tav[3] = {g_tav_root[0], g_tav_root[1], g_tav_root[2]};
@@ -3551,7 +3451,7 @@ static void fxc_present(QueueData* q) {
         by_put(&out, "FXF1", 4); by_u32(&out, 1); by_u32(&out, ++g_fxc.frame); by_u32(&out, 0);
         by_put(&out, &t, 8); by_put(&out, g_fxc.eye, 12); by_u32(&out, 0);
         by_u32(&out, g_role.ew); by_u32(&out, g_role.eh); by_u32(&out, 0); by_u32(&out, 0);
-        FxJob* job = async ? fxj_take(q) : NULL;
+        FxJob* job = async ? fxj_take(hq) : NULL;
         if (job) {  // through the worker, after the frames before it
             job->kind = 1;
             job->out = out;
@@ -3577,6 +3477,7 @@ static void fxc_present(QueueData* q) {
 // its compute shader, the render targets it samples and the storage images it writes. That finds
 // BG3's post-processing and tonemap shaders, which the replay's colour parity follows.
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t n,
                                                                    const VkComputePipelineCreateInfo* infos,
                                                                    const VkAllocationCallbacks* alloc, VkPipeline* out) {
@@ -3607,6 +3508,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateComputePipelines(VkDevice devi
     }
     return r;
 }
+#endif  // !WOWBG3_METAL
 
 // Render-target images (colour, depth or storage usage) bound in `sets`: sampled ones into
 // rd, storage ones into wr. Returns through the counts.
@@ -3635,7 +3537,7 @@ static void bound_targets(const uint64_t* sets, uint64_t* rd, uint32_t* nrd, uin
 
 // g_trace_lock held.
 static void trace_draw_reads(CbLog* c, VkCommandBuffer cb) {
-    if (!c->in_pass || t_bind_cb != cb) return;
+    if (!c->in_pass || t_bind_cb != WC(cb)) return;
     uint64_t wr[1]; uint32_t nwr = 0;
     bound_targets(t_set, c->reads, &c->nreads, 12, wr, &nwr, 0);
     RecInfo* ri = (g_rec && t_pipe) ? TABLE_FIND(g_rec, REC_CAP, t_pipe, 0) : NULL;
@@ -3648,7 +3550,7 @@ static void trace_draw_reads(CbLog* c, VkCommandBuffer cb) {
     }
 }
 static void trace_dispatch_reads(CbLog* c, VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
-    if (t_cbind_cb != cb) return;
+    if (t_cbind_cb != WC(cb)) return;
     uint64_t rd[8], wr[4]; uint32_t nrd = 0, nwr = 0;
     bound_targets(t_cset, rd, &nrd, 8, wr, &nwr, 4);
     CPipeInfo* p = (g_cpipe && t_cpipe) ? TABLE_FIND(g_cpipe, CPIPE_CAP, t_cpipe, 0) : NULL;
@@ -3664,23 +3566,25 @@ static void trace_dispatch_reads(CbLog* c, VkCommandBuffer cb, uint32_t x, uint3
 
 static void fxc_pass_target(uint64_t image) { t_pass_target = image; }
 
+#ifndef WOWBG3_METAL  // the Vulkan host's own
 // BG3's viewport in the effects pass (logged once: replay needs to know whether BG3 flips Y with a
 // negative height).
 static VKAPI_ATTR void VKAPI_CALL layer_CmdSetViewport(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport* v) {
     DeviceData* d = device_for(cb);
     if (!d) return;
     static int said;
-    if (!said && t_fxl_cb == cb && n) {
+    if (!said && t_fxl_cb == WC(cb) && n) {
         said = 1;
         logf_("fxcopy: effects pass viewport x %.1f y %.1f w %.1f h %.1f depth %.2f..%.2f", v[0].x, v[0].y, v[0].width, v[0].height,
               v[0].minDepth, v[0].maxDepth);
     }
-    ground_note_viewport(cb, first, n, v);
+    host_note_viewport(cb, first, n, v);
     d->CmdSetViewport(cb, first, n, v);
 }
 static VKAPI_ATTR void VKAPI_CALL layer_CmdSetScissor(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D* r) {
     DeviceData* d = device_for(cb);
     if (!d || !d->CmdSetScissor) return;
-    ground_note_scissor(cb, first, n, r);
+    host_note_scissor(cb, first, n, r);
     d->CmdSetScissor(cb, first, n, r);
 }
+#endif  // !WOWBG3_METAL

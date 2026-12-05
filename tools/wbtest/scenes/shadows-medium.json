@@ -1,0 +1,80 @@
+{
+ "name": "shadows-medium",
+ "title": "Shadow quality Medium: a party of four in the shade of trees",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "elwynn 46.3 40.9",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero",
+   "follower1",
+   "follower2",
+   "follower3"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "options": {
+   "shadows": "medium"
+  }
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose",
+   "shade"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "ground.no_framebuffer": {
+    "max": 0
+   },
+   "wdbloom.refused": {
+    "max": 0
+   },
+   "fxbg.retire_full": {
+    "max": 0
+   },
+   "compose.not_composited": {
+    "max": 0
+   },
+   "shade.figures": {
+    "min": 1
+   },
+   "shade.disc_passes": {
+    "min": 1
+   },
+   "shade.refused": {
+    "max": 0
+   }
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "A party of four in the shade of trees, shadows Medium: each figure's shadow and shade disc"
+}

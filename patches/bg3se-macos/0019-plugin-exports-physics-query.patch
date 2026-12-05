@@ -1,0 +1,245 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d3915cb..33db24d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -229,6 +229,7 @@ add_library(bg3se SHARED
+     src/lua/lua_gate.c
+     src/plugins/plugin_host.cpp
+     src/plugins/internal_lua.c
++    src/plugins/plugin_exports.c
+     src/plugins/version_line.c
+     src/lua/lua_runtime.c
+     src/lua/lua_ext.c
+diff --git a/src/plugins/internal_lua.c b/src/plugins/internal_lua.c
+index 5bb902c..7226dc7 100644
+--- a/src/plugins/internal_lua.c
++++ b/src/plugins/internal_lua.c
+@@ -2,14 +2,17 @@
+ //
+ // The subset of bg3le's Ext._Internal that WOW-BG3's mod calls, with bg3le's contracts
+ // (bg3le src/lua_host.cpp: l_peek, l_peek_string; Getenv is os.getenv there). Engine-specific
+-// functions (UiRaise, InjectMouse, PhysicsQuery, FieldAddress, ...) are added one at a time, each
++// functions (UiRaise, InjectMouse, FieldAddress, ...) are added one at a time, each
+ // on evidence from the macOS binary; until then they are absent, so a caller fails visibly.
+ #include "internal_lua.h"
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ 
+ #include "lauxlib.h"
++#include "plugin_exports.h"
+ #include "safe_memory.h"
+ 
+ // Getenv(name) -> the variable's value, or nil when it is not set (os.getenv's contract).
+@@ -50,6 +53,49 @@ static int l_peek_string(lua_State* L) {
+     return 1;
+ }
+ 
++// PhysicsQuery(op, client, 11 floats, type, include, exclude, context) -> hit, address of the hit; or
++// nothing when that side has no physics scene. bg3le's contract (src/vendor/level.cpp
++// bg3le_physics_query), run on the calling thread. Op 0 is the scene's RaycastClosest:
++//   phx::PhysXScene::RaycastClosest(Vector3f const&, Vector3f const&, ls::PhysicsHit&, ls::EPhysicsType,
++//       unsigned int, unsigned int, ls::EPhysicsContext, unsigned int, unsigned int,
++//       ls::Function<bool (ls::PhysicsShape const*)>) const        (vtable slot 8)
++// The Function goes by reference (a class with a destructor, passed by value); an empty one means no
++// filter. The other ops (RaycastAll, the sweeps, the tests) are not here yet and raise.
++typedef bool (*RaycastClosestFn)(const void* scene, const float* from, const float* to, void* hit, uint32_t type,
++                                 uint32_t include, uint32_t exclude, uint32_t context, uint32_t index,
++                                 uint32_t exclude_index, void* filter);
++#define SCENE_SLOT_RAYCAST_CLOSEST 8
++
++static int l_physics_query(lua_State* L) {
++    // ls::PhysicsHit: normal, position, distance, group, extra flags, shape (48 bytes).
++    static _Thread_local _Alignas(16) unsigned char hit[64];
++    const lua_Integer op = luaL_checkinteger(L, 1);
++    const bool client = lua_toboolean(L, 2) != 0;
++    float v[11];
++    for (int i = 0; i < 11; i++) v[i] = (float)luaL_checknumber(L, 3 + i);
++    const uint32_t type = (uint32_t)luaL_checkinteger(L, 14);
++    const uint32_t include = (uint32_t)luaL_checkinteger(L, 15);
++    const uint32_t exclude = (uint32_t)luaL_checkinteger(L, 16);
++    const uint32_t context = (uint32_t)luaL_checkinteger(L, 17);
++    if (op != 0) return luaL_error(L, "PhysicsQuery op %d is not available on macOS yet (only 0, RaycastClosest)", (int)op);
++    void* scene = plugin_physics_scene(client);
++    if (!scene) return 0;
++    void* vtable = NULL;
++    void* fn = NULL;
++    if (!safe_memory_read_pointer((mach_vm_address_t)(uintptr_t)scene, &vtable) || !vtable
++        || !safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)vtable + SCENE_SLOT_RAYCAST_CLOSEST * 8), &fn) || !fn) {
++        return 0;
++    }
++    _Alignas(16) unsigned char no_filter[64];
++    memset(no_filter, 0, sizeof(no_filter));
++    memset(hit, 0, sizeof(hit));
++    const bool got = ((RaycastClosestFn)fn)(scene, &v[0], &v[3], hit, type, include, exclude, context, (uint32_t)-1,
++                                            (uint32_t)-1, no_filter);
++    lua_pushboolean(L, got);
++    lua_pushinteger(L, (lua_Integer)(uintptr_t)hit);
++    return 2;
++}
++
+ void internal_register_lua(lua_State* L, int ext_index) {
+     if (ext_index < 0) ext_index = lua_gettop(L) + ext_index + 1;
+     lua_newtable(L);
+@@ -59,5 +105,7 @@ void internal_register_lua(lua_State* L, int ext_index) {
+     lua_setfield(L, -2, "Peek");
+     lua_pushcfunction(L, l_peek_string);
+     lua_setfield(L, -2, "PeekString");
++    lua_pushcfunction(L, l_physics_query);
++    lua_setfield(L, -2, "PhysicsQuery");
+     lua_setfield(L, ext_index, "_Internal");
+ }
+diff --git a/src/plugins/plugin_exports.c b/src/plugins/plugin_exports.c
+new file mode 100644
+index 0000000..6229633
+--- /dev/null
++++ b/src/plugins/plugin_exports.c
+@@ -0,0 +1,125 @@
++// plugin_exports.c: what a native plugin looks up in the extender with dlsym (WOW-BG3 patch 0019).
++//
++// The names are the ones bg3le exports, so one plugin source serves both extenders:
++//   bg3le_server_level_manager, bg3le_game_allocator_ready, bg3se::GameAllocRaw, bg3se::GameFree
++// and two that only this extender has, because the Mac game keeps its symbols:
++//   bg3le_client_level_manager   (bg3le gives an offset in its image instead)
++//   bg3le_game_symbol(mangled)   the running game's address of one of its own symbols, or 0
++//
++// Everything is found by the game's own symbol names (src/core/macho_symbols.h); a name that is missing
++// gives null, and the plugin's feature stays off.
++#include "plugin_exports.h"
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "macho_symbols.h"
++#include "safe_memory.h"
++
++#define EXPORT __attribute__((visibility("default")))
++
++// Engine layouts the plugins and Ext._Internal.PhysicsQuery share (the same as bg3se's GameDefinitions,
++// checked against the Mac game: src/level/level_manager.c).
++#define LEVELMANAGER_CURRENT_LEVEL 0x90
++#define EOCLEVEL_LEVEL_MANAGER 0x08
++#define EOCLEVEL_PHYSICS_SCENE 0x30
++
++static uintptr_t cached_symbol(uintptr_t *slot, const char *mangled) {
++    // A racing first lookup finds the same address twice.
++    if (*slot == 0) *slot = macho_symbol(mangled);
++    return *slot;
++}
++
++EXPORT uintptr_t bg3le_game_symbol(const char *mangled) {
++    return mangled ? macho_symbol(mangled) : 0;
++}
++
++// The level manager a LevelManager::m_ptr holds, once it is an object (a vtable in its first word).
++static void *level_manager_at(uintptr_t global) {
++    void *manager = NULL, *vtable = NULL;
++    if (global == 0 || !safe_memory_read_pointer((mach_vm_address_t)global, &manager) || manager == NULL) return NULL;
++    if (!safe_memory_read_pointer((mach_vm_address_t)(uintptr_t)manager, &vtable) || (uintptr_t)vtable < 0x10000) {
++        return NULL;
++    }
++    return manager;
++}
++
++EXPORT void *bg3le_server_level_manager(void) {
++    static uintptr_t global = 0;
++    return level_manager_at(cached_symbol(&global, "__ZN3esv12LevelManager5m_ptrE"));
++}
++
++EXPORT void *bg3le_client_level_manager(void) {
++    static uintptr_t global = 0;
++    return level_manager_at(cached_symbol(&global, "__ZN3ecl12LevelManager5m_ptrE"));
++}
++
++// The engine's heap: the game image's own operator new and operator delete, as bg3le binds them.
++static uintptr_t s_new = 0, s_delete = 0;
++
++EXPORT bool bg3le_game_allocator_ready(void) {
++    return cached_symbol(&s_new, "__Znwm") != 0 && cached_symbol(&s_delete, "__ZdlPv") != 0;
++}
++
++EXPORT void *plugin_game_alloc(size_t size) __asm__("__ZN5bg3se12GameAllocRawEm");
++EXPORT void *plugin_game_alloc(size_t size) {
++    if (!bg3le_game_allocator_ready()) return NULL;
++    return ((void *(*)(size_t))s_new)(size);
++}
++
++EXPORT void plugin_game_free(void *block) __asm__("__ZN5bg3se8GameFreeEPv");
++EXPORT void plugin_game_free(void *block) {
++    if (block != NULL && bg3le_game_allocator_ready()) ((void (*)(void *))s_delete)(block);
++}
++
++// The physics scene's vtable as the plugins and PhysicsQuery call it: RaycastClosest in slot 8. The client's
++// level has a phx::PhysXScene, the server's a phx::SimplePhysXScene; both lay the table out alike. The two
++// cylinder sweeps (slots 14 and 18) are never replaced by a plugin's copy of the table, so a scene whose slots
++// 14 and 18 are one class's own functions has this layout, with or without a plugin's hooks.
++#define SCENE_SLOT_CYLINDER_CLOSEST 14
++#define SCENE_SLOT_CYLINDER_ALL 18
++
++static bool scene_is_physx(void *scene) {
++    static uintptr_t known[2][2];
++    cached_symbol(&known[0][0], "__ZNK3phx10PhysXScene20SweepCylinderClosestERK8Vector3fS3_S3_RN2ls10PhysicsHitENS4_"
++                                "12EPhysicsTypeEjjNS4_15EPhysicsContextEjj");
++    cached_symbol(&known[0][1], "__ZNK3phx10PhysXScene16SweepCylinderAllERK8Vector3fS3_S3_RN2ls13PhysicsHitAllENS4_"
++                                "12EPhysicsTypeEjjNS4_15EPhysicsContextEjj");
++    cached_symbol(&known[1][0], "__ZNK3phx16SimplePhysXScene20SweepCylinderClosestERK8Vector3fS3_S3_RN2ls10PhysicsHitENS4_"
++                                "12EPhysicsTypeEjjNS4_15EPhysicsContextEjj");
++    cached_symbol(&known[1][1], "__ZNK3phx16SimplePhysXScene16SweepCylinderAllERK8Vector3fS3_S3_RN2ls13PhysicsHitAllENS4_"
++                                "12EPhysicsTypeEjjNS4_15EPhysicsContextEjj");
++    void *vtable = NULL, *slot14 = NULL, *slot18 = NULL;
++    if (!safe_memory_read_pointer((mach_vm_address_t)(uintptr_t)scene, &vtable) || vtable == NULL) return false;
++    if (!safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)vtable + SCENE_SLOT_CYLINDER_CLOSEST * 8), &slot14)
++        || !safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)vtable + SCENE_SLOT_CYLINDER_ALL * 8), &slot18)) {
++        return false;
++    }
++    for (int c = 0; c < 2; c++) {
++        if (known[c][0] != 0 && known[c][1] != 0 && (uintptr_t)slot14 == known[c][0] && (uintptr_t)slot18 == known[c][1]) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void *plugin_physics_scene(bool client) {
++    void *manager = client ? bg3le_client_level_manager() : bg3le_server_level_manager();
++    void *level = NULL, *owner = NULL, *scene = NULL;
++    if (manager == NULL) return NULL;
++    if (!safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)manager + LEVELMANAGER_CURRENT_LEVEL), &level)
++        || level == NULL) {
++        return NULL;
++    }
++    // The level names its manager: a slot that holds something else is not a level.
++    if (!safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)level + EOCLEVEL_LEVEL_MANAGER), &owner)
++        || owner != manager) {
++        return NULL;
++    }
++    if (!safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)level + EOCLEVEL_PHYSICS_SCENE), &scene)
++        || scene == NULL) {
++        return NULL;
++    }
++    return scene_is_physx(scene) ? scene : NULL;
++}
+diff --git a/src/plugins/plugin_exports.h b/src/plugins/plugin_exports.h
+new file mode 100644
+index 0000000..0350f0c
+--- /dev/null
++++ b/src/plugins/plugin_exports.h
+@@ -0,0 +1,15 @@
++// plugin_exports.h: see plugin_exports.c (WOW-BG3 patch 0019).
++#pragma once
++#include <stdbool.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// The server's or the client's level's physics scene (a phx::PhysXScene or phx::SimplePhysXScene, checked), or NULL: no level, or a
++// scene that is not laid out as the game's symbols say.
++void *plugin_physics_scene(bool client);
++
++#ifdef __cplusplus
++}
++#endif

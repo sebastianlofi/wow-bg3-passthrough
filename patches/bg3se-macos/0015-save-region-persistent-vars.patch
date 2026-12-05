@@ -1,0 +1,1487 @@
+diff --git a/src/entity/entity_system.c b/src/entity/entity_system.c
+index 2cb4045..9fd7fcb 100644
+--- a/src/entity/entity_system.c
++++ b/src/entity/entity_system.c
+@@ -2136,7 +2136,9 @@ static int lua_entity_index(lua_State *L) {
+     if (strcmp(key, "Vars") == 0) {
+         const char *guid = entity_get_guid_from_cache(handle);
+         if (guid) {
+-            uvar_push_entity_proxy(L, guid, handle);
++            // The bare UUID, whatever spelling the entity was fetched with ("S_Name_<uuid>" or the
++            // UUID): the save's ScriptExtenderSave region keys an entity's variables by its GUID.
++            uvar_push_entity_proxy(L, extract_uuid_from_guid(guid), handle);
+         } else {
+             // Entity not in cache - create empty proxy with handle string as key
+             char handle_str[32];
+diff --git a/src/game/savegame_hook.c b/src/game/savegame_hook.c
+index 1f4e745..9744c11 100644
+--- a/src/game/savegame_hook.c
++++ b/src/game/savegame_hook.c
+@@ -1,189 +1,837 @@
++// savegame_hook.c: the save's ScriptExtenderSave region (WOW-BG3 patch 0015; see savegame_hook.h).
++//
++// The macOS twin of bg3le's src/savegame.cpp. Serialization logic is upstream BG3SE's
++// (Extender/Shared/SavegameSerializer.inl, UserVariables.inl, Timer.inl, by Norbyte and the bg3se
++// contributors); the region a Windows or Linux extender wrote reads here and the other way round.
++//
++// Found by name, checked by name:
++//   * esv::OsirisVariableHelper::SavegameVisit(eoc::SavegameVisitor*): hooked at its entry; ours runs first,
++//     as upstream's pre-hook. Its two callers are the save flow (write) and the session load (read).
++//   * the LSF ObjectVisitor the SavegameVisitor holds: at the displacement of the function's own
++//     `ldr x0, [x1, #imm]` (+0xb0 on 4.1.1.7631656).
++//   * the visitor's class, by its vtable's symbol: ls::LSFObjectVisitor when a save is read,
++//     ls::ObjectVisitorBuffer when one is written (same slots, own functions).
++//   * every visitor slot we call: the pointer in the object's vtable must be the function the game's
++//     symbol table names for that slot of that class (kSlots). A build that moves a slot, or a visitor of
++//     another class, fails the check; the region is then neither read nor written and the log says why.
++
+ #include "savegame_hook.h"
+ 
+-#include "../core/crashlog.h"
+ #include "../core/logging.h"
++#include "../core/macho_symbols.h"
+ #include "../core/safe_memory.h"
+-#include "../core/version_detect.h"
+-#include "../hooks/arm64_hook.h"
++#include "../entity/guid_lookup.h"
++#include "../lua/lua_gate.h"
++#include "../lua/lua_json.h"
++#include "../lua/lua_runtime.h"
++#include "../strings/fixed_string.h"
++#include "../timer/timer.h"
++#include "../vars/user_variables.h"
++#include "Dobby/include/dobby.h"
+ 
+-#include <inttypes.h>
++#include <lauxlib.h>
+ #include <pthread.h>
+-#include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-/* Evidence: ghidra/offsets/SAVEGAME_HOOK_SURFACE.md, build 4.1.1.7209685. */
+-#define SAVEGAME_HOOK_GHIDRA_BASE UINT64_C(0x100000000)
+-#define SAVEGAME_HOOK_VISIT_VA UINT64_C(0x104b51a9c)
+-#define SAVEGAME_HOOK_VISITOR_NESTED_OFFSET UINT64_C(0xb0)
+-#define SAVEGAME_HOOK_NESTED_MODE_OFFSET UINT64_C(0x8)
+-#define SAVEGAME_HOOK_VERIFIED_BUILD "4.1.1.7209685"
++#define SAVEGAME_VISIT_SYMBOL "__ZN3esv20OsirisVariableHelper13SavegameVisitEPN3eoc15SavegameVisitorE"
++// SavegameVersion of upstream's serializer; 9 added user variables, 10 timers.
++#define SAVEGAME_VERSION 12u
+ 
+-typedef bool (*SavegameVisitProc)(void *self, void *visitor);
++// ---- the LSF ObjectVisitor ----
++
++enum {
++    S_IS_READING, S_ENTER_REGION, S_EXIT_REGION, S_ENTER_NODE, S_EXIT_NODE, S_VISIT_COUNT,
++    S_UINT8, S_BOOL, S_UINT32, S_DOUBLE, S_FLOAT, S_INT64, S_FIXED_STRING, S_STD_STRING, S_GUID,
++    S_COUNT
++};
++
++// vtable slot and the function the game names for it. "%s" is the visitor's own class, the others are
++// ls::ObjectVisitor's and inherited. The save is read through ls::LSFObjectVisitor and written through
++// ls::ObjectVisitorBuffer; both lay their vtable out as ls::ObjectVisitor declares it (4.1.1.7631656).
++static const struct { int slot; const char *symbol; } kSlots[S_COUNT] = {
++    [S_IS_READING]   = {9,  "__ZNK2ls13ObjectVisitor9IsReadingEv"},
++    [S_ENTER_REGION] = {14, "__ZN2ls%s11EnterRegionERKNS_11FixedStringE"},
++    [S_EXIT_REGION]  = {16, "__ZN2ls%s10ExitRegionERKNS_11FixedStringE"},
++    [S_ENTER_NODE]   = {17, "__ZN2ls%s9EnterNodeERKNS_11FixedStringES3_"},
++    [S_EXIT_NODE]    = {19, "__ZN2ls%s8ExitNodeERKNS_11FixedStringE"},
++    [S_VISIT_COUNT]  = {20, "__ZN2ls%s10VisitCountERKNS_11FixedStringERj"},
++    [S_UINT8]        = {23, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERhh"},
++    [S_BOOL]         = {24, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERbb"},
++    [S_UINT32]       = {27, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERjj"},
++    [S_DOUBLE]       = {29, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERdd"},
++    [S_FLOAT]        = {30, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERff"},
++    [S_INT64]        = {31, "__ZN2ls13ObjectVisitor5VisitERKNS_11FixedStringERxx"},
++    [S_FIXED_STRING] = {52, "__ZN2ls%s5VisitERKNS_11FixedStringERS1_S3_"},
++    [S_STD_STRING]   = {53, "__ZN2ls%s5VisitERKNS_11FixedStringERNS_9STDStringERKS4_"},
++    [S_GUID]         = {55, "__ZN2ls%s5VisitERKNS_11FixedStringERNS_4GuidERKS4_"},
++};
+ 
+-static const uint8_t s_expected_prologue[] = {
+-    0xff, 0x03, 0x01, 0xd1,
+-    0xf6, 0x57, 0x01, 0xa9,
+-    0xf4, 0x4f, 0x02, 0xa9,
+-    0xfd, 0x7b, 0x03, 0xa9,
++// The visitor classes a save goes through: the class's part of a mangled name, and its vtable's symbol.
++static const struct { const char *name; const char *mangled; const char *vtable; } kVisitorClasses[] = {
++    {"ls::LSFObjectVisitor", "16LSFObjectVisitor", "__ZTVN2ls16LSFObjectVisitorE"},
++    {"ls::ObjectVisitorBuffer", "19ObjectVisitorBuffer", "__ZTVN2ls19ObjectVisitorBufferE"},
+ };
++#define VISITOR_CLASSES (sizeof(kVisitorClasses) / sizeof(kVisitorClasses[0]))
++
++typedef uint32_t FS;  // ls::FixedString: the string's index
++
++// ls::STDString (ghidra/offsets/STDSTRING_ABI.md): inline up to 14 characters with the length in the last
++// byte, else pointer, size, capacity with the top bit set.
++typedef union {
++    struct { char *data; uint32_t size; uint32_t cap; } l;
++    struct { char data[15]; uint8_t size; } s;
++} LSString;
++_Static_assert(sizeof(LSString) == 16, "ls::STDString is 16 bytes");
+ 
+-static ARM64HookHandle *s_hook;
+-static void *s_original_address;
+-static uintptr_t s_binary_base;
+-static _Atomic uint64_t s_call_count;
+-static _Thread_local bool s_observing;
+-
+-_Static_assert(sizeof(SavegameVisitProc) == sizeof(void *),
+-               "SavegameVisit function pointer must fit in a code address");
+-
+-static SavegameVisitProc savegame_hook_original(void) {
+-    SavegameVisitProc original = NULL;
+-    memcpy(&original, &s_original_address, sizeof(original));
+-    return original;
+-}
+-
+-static void *savegame_hook_replacement_address(void);
+-
+-static bool savegame_hook_visit(void *self, void *visitor) {
+-    uint64_t call = atomic_fetch_add_explicit(
+-                        &s_call_count, UINT64_C(1), memory_order_relaxed)
+-        + UINT64_C(1);
+-    uint32_t breadcrumb_call = (uint32_t)call;
+-
+-    breadcrumb_mark("savegame_hook_entry", breadcrumb_call);
+-
+-    if (!s_observing) {
+-        void *nested = NULL;
+-        uint32_t mode = UINT32_MAX;
+-        bool nested_read = false;
+-        bool mode_read = false;
+-        uint64_t thread_id = 0;
+-        uintptr_t caller = (uintptr_t)__builtin_return_address(0);
+-        uint64_t caller_rva = caller >= s_binary_base
+-            ? (uint64_t)(caller - s_binary_base)
+-            : UINT64_MAX;
+-
+-        s_observing = true;
+-        if (visitor) {
+-            nested_read = safe_memory_read_pointer(
+-                (mach_vm_address_t)((uintptr_t)visitor
+-                                    + SAVEGAME_HOOK_VISITOR_NESTED_OFFSET),
+-                &nested);
+-        }
+-        if (nested_read && nested) {
+-            mode_read = safe_memory_read_u32(
+-                (mach_vm_address_t)((uintptr_t)nested
+-                                    + SAVEGAME_HOOK_NESTED_MODE_OFFSET),
+-                &mode);
+-        }
+-        (void)pthread_threadid_np(NULL, &thread_id);
+-
+-        const char *direction = !mode_read ? "UNKNOWN"
+-            : (mode == 0 ? "READ" : "WRITE");
+-        LOG_GAME_INFO(
+-            "[SavegameHook] entry call=%" PRIu64
+-            " self=%p visitor=%p nested=%p nested_read=%s"
+-            " mode=%" PRIu32 " mode_read=%s direction=%s"
+-            " caller_rva=0x%" PRIx64 " thread=%" PRIu64,
+-            call, self, visitor, nested, nested_read ? "ok" : "failed",
+-            mode, mode_read ? "ok" : "failed", direction, caller_rva,
+-            thread_id);
+-        s_observing = false;
+-    }
+-
+-    breadcrumb_mark("savegame_hook_tailcall", breadcrumb_call);
+-    return savegame_hook_original()(self, visitor);
+-}
+-
+-static void *savegame_hook_replacement_address(void) {
+-    SavegameVisitProc replacement = savegame_hook_visit;
+-    void *address = NULL;
+-    memcpy(&address, &replacement, sizeof(address));
+-    return address;
++// A string of ours for the visitor to write. The long form points at our bytes: the writer copies them
++// and frees nothing.
++static LSString ls_string_of(const char *text) {
++    LSString out;
++    memset(&out, 0, sizeof(out));
++    size_t len = text ? strlen(text) : 0;
++    if (len <= 14) {
++        if (len) memcpy(out.s.data, text, len);
++        out.s.size = (uint8_t)len;
++    } else {
++        out.l.data = (char *)(uintptr_t)text;
++        out.l.size = (uint32_t)len;
++        out.l.cap = (uint32_t)len | 0x80000000u;
++    }
++    return out;
+ }
+ 
+-void savegame_hook_init(void) {
+-    if (s_hook) {
+-        LOG_GAME_INFO("[SavegameHook] armed: hook already installed");
+-        return;
++// A copy of what the visitor read. The engine's own buffer, if it allocated one, is left alone (its
++// allocator's; a few strings per load).
++static char *ls_string_copy(const LSString *in) {
++    const char *data = in->s.data;
++    size_t len = in->s.size & 0x7f;
++    if (in->s.size & 0x80) {
++        data = in->l.data;
++        len = in->l.size;
+     }
++    char *out = malloc(len + 1);
++    if (!out) return NULL;
++    if (len && data) memcpy(out, data, len);
++    out[len] = '\0';
++    return out;
++}
+ 
+-    const char *enabled = getenv("BG3SE_SAVEGAME_SPIKE");
+-    if (!enabled || strcmp(enabled, "1") != 0) {
+-        LOG_GAME_INFO(
+-            "[SavegameHook] disarmed: BG3SE_SAVEGAME_SPIKE is not exactly 1");
+-        return;
++typedef struct {
++    void *self;
++    void *fn[S_COUNT];
++} Visitor;
++
++#define VFN(v, which, type) ((type)(v)->fn[which])
++
++static bool v_is_reading(Visitor *v) { return VFN(v, S_IS_READING, bool (*)(void *))(v->self); }
++static bool v_enter_region(Visitor *v, FS name) {
++    return VFN(v, S_ENTER_REGION, bool (*)(void *, const FS *))(v->self, &name);
++}
++static void v_exit_region(Visitor *v, FS name) {
++    VFN(v, S_EXIT_REGION, void (*)(void *, const FS *))(v->self, &name);
++}
++static bool v_enter_node(Visitor *v, FS name, FS key) {
++    return VFN(v, S_ENTER_NODE, bool (*)(void *, const FS *, const FS *))(v->self, &name, &key);
++}
++static void v_exit_node(Visitor *v, FS name) {
++    VFN(v, S_EXIT_NODE, void (*)(void *, const FS *))(v->self, &name);
++}
++static void v_count(Visitor *v, FS name, uint32_t *count) {
++    VFN(v, S_VISIT_COUNT, void (*)(void *, const FS *, uint32_t *))(v->self, &name, count);
++}
++static void v_uint8(Visitor *v, FS name, uint8_t *value) {
++    VFN(v, S_UINT8, void (*)(void *, const FS *, uint8_t *, uint8_t))(v->self, &name, value, 0);
++}
++static void v_bool(Visitor *v, FS name, bool *value) {
++    VFN(v, S_BOOL, void (*)(void *, const FS *, bool *, bool))(v->self, &name, value, false);
++}
++static void v_uint32(Visitor *v, FS name, uint32_t *value) {
++    VFN(v, S_UINT32, void (*)(void *, const FS *, uint32_t *, uint32_t))(v->self, &name, value, 0);
++}
++static void v_double(Visitor *v, FS name, double *value) {
++    VFN(v, S_DOUBLE, void (*)(void *, const FS *, double *, double))(v->self, &name, value, 0.0);
++}
++static void v_float(Visitor *v, FS name, float *value) {
++    VFN(v, S_FLOAT, void (*)(void *, const FS *, float *, float))(v->self, &name, value, 0.0f);
++}
++static void v_int64(Visitor *v, FS name, int64_t *value) {
++    VFN(v, S_INT64, void (*)(void *, const FS *, long long *, long long))(v->self, &name, (long long *)value, 0);
++}
++static void v_fixed_string(Visitor *v, FS name, FS *value) {
++    FS none = FS_NULL_INDEX;
++    VFN(v, S_FIXED_STRING, void (*)(void *, const FS *, FS *, const FS *))(v->self, &name, value, &none);
++}
++static void v_std_string(Visitor *v, FS name, LSString *value) {
++    LSString none;
++    memset(&none, 0, sizeof(none));
++    VFN(v, S_STD_STRING, void (*)(void *, const FS *, LSString *, const LSString *))(v->self, &name, value, &none);
++}
++static void v_guid(Visitor *v, FS name, Guid *value) {
++    Guid none = {0, 0};
++    VFN(v, S_GUID, void (*)(void *, const FS *, Guid *, const Guid *))(v->self, &name, value, &none);
++}
++
++// ---- names ----
++
++enum {
++    N_ScriptExtenderSave, N_ExtenderVersion, N_LuaVariables, N_Mod, N_ModId, N_UserVariables,
++    N_EntityVariables, N_Entity, N_Variable, N_Name, N_Type, N_Value, N_ModVariables, N_Module,
++    N_PersistentTimers, N_GameTimers, N_RealtimeTimers, N_Timer, N_Time, N_FrozenTime, N_Repeat, N_Paused,
++    N_Handler, N_Args, N_COUNT
++};
++static const char *const kNames[N_COUNT] = {
++    "ScriptExtenderSave", "ExtenderVersion", "LuaVariables", "Mod", "ModId", "UserVariables",
++    "EntityVariables", "Entity", "Variable", "Name", "Type", "Value", "ModVariables", "Module",
++    "PersistentTimers", "GameTimers", "RealtimeTimers", "Timer", "Time", "FrozenTime", "Repeat", "Paused",
++    "Handler", "Args",
++};
++static FS s_name[N_COUNT];
++static const FS kEmpty = FS_NULL_INDEX;  // the empty FixedString, the key of a node without one
++
++// Interned once and held for the life of the process.
++static bool names_ready(void) {
++    static bool done = false, ok = false;
++    if (done) return ok;
++    if (!fixed_string_intern_ready()) return false;  // asked again at the next visit
++    done = true;
++    ok = true;
++    for (int i = 0; i < N_COUNT; i++) {
++        s_name[i] = fixed_string_intern(kNames[i], -1);
++        if (s_name[i] == FS_NULL_INDEX) {
++            LOG_GAME_ERROR("[Savegame] FixedString \"%s\" could not be made; the save region is off", kNames[i]);
++            ok = false;
++        }
+     }
++    return ok;
++}
+ 
+-    const char *version = version_detect_get_version();
+-    if (!version || !version_detect_matches()
+-        || strcmp(version, SAVEGAME_HOOK_VERIFIED_BUILD) != 0) {
+-        LOG_GAME_INFO(
+-            "[SavegameHook] disarmed: build is %s; requires %s",
+-            version ? version : "unknown", SAVEGAME_HOOK_VERIFIED_BUILD);
+-        return;
++// ---- what a save holds ----
++
++// A user or mod variable as the save holds it: upstream's UserVariableType and the value in the member
++// that type uses. owner is the entity GUID or module UUID.
++enum { T_INT64 = 1, T_DOUBLE = 2, T_STRING = 3, T_COMPOSITE = 4, T_BOOL = 5, T_BINARY = 6 };
++typedef struct {
++    char owner[UVAR_GUID_LENGTH];
++    char name[UVAR_MAX_KEY_LENGTH];
++    uint8_t type;
++    bool b;
++    int64_t i;
++    double d;
++    char *str;  // T_STRING text, T_COMPOSITE JSON
++} SavedVar;
++
++typedef struct {
++    char handler[TIMER_CALLBACK_NAME_MAX];
++    float frozen;   // seconds left
++    float repeat;   // seconds, 0 for one shot
++    bool paused;
++    char *args;     // JSON, or NULL
++} SavedTimer;
++
++typedef struct {
++    char uuid[UVAR_GUID_LENGTH];
++    char *json;
++} SavedPersistent;
++
++typedef struct {
++    SavedVar *user; size_t n_user, cap_user;
++    SavedVar *mod; size_t n_mod, cap_mod;
++    SavedTimer *timers; size_t n_timers, cap_timers;
++    SavedPersistent *persistent; size_t n_persistent, cap_persistent;
++} SaveData;
++
++static void *grown(void *items, size_t *cap, size_t count, size_t size) {
++    if (count < *cap) return items;
++    size_t want = *cap ? *cap * 2 : 16;
++    void *bigger = realloc(items, want * size);
++    if (bigger) *cap = want;
++    return bigger;
++}
++
++static SavedVar *add_var(SavedVar **list, size_t *n, size_t *cap) {
++    SavedVar *bigger = grown(*list, cap, *n, sizeof(SavedVar));
++    if (!bigger) return NULL;
++    *list = bigger;
++    SavedVar *var = &bigger[(*n)++];
++    memset(var, 0, sizeof(*var));
++    return var;
++}
++
++static SavedTimer *add_timer(SaveData *d) {
++    SavedTimer *bigger = grown(d->timers, &d->cap_timers, d->n_timers, sizeof(SavedTimer));
++    if (!bigger) return NULL;
++    d->timers = bigger;
++    SavedTimer *t = &bigger[d->n_timers++];
++    memset(t, 0, sizeof(*t));
++    return t;
++}
++
++static SavedPersistent *add_persistent(SaveData *d) {
++    SavedPersistent *bigger = grown(d->persistent, &d->cap_persistent, d->n_persistent, sizeof(SavedPersistent));
++    if (!bigger) return NULL;
++    d->persistent = bigger;
++    SavedPersistent *p = &bigger[d->n_persistent++];
++    memset(p, 0, sizeof(*p));
++    return p;
++}
++
++static void save_data_free(SaveData *d) {
++    for (size_t i = 0; i < d->n_user; i++) free(d->user[i].str);
++    for (size_t i = 0; i < d->n_mod; i++) free(d->mod[i].str);
++    for (size_t i = 0; i < d->n_timers; i++) free(d->timers[i].args);
++    for (size_t i = 0; i < d->n_persistent; i++) free(d->persistent[i].json);
++    free(d->user);
++    free(d->mod);
++    free(d->timers);
++    free(d->persistent);
++    memset(d, 0, sizeof(*d));
++}
++
++static void copy_text(char *out, size_t size, const char *text) {
++    if (!text) text = "";
++    strncpy(out, text, size - 1);
++    out[size - 1] = '\0';
++}
++
++// ---- the region ----
++
++static void visit_value(Visitor *v, SavedVar *var, bool reading) {
++    v_uint8(v, s_name[N_Type], &var->type);
++    switch (var->type) {
++    case T_BOOL: v_bool(v, s_name[N_Value], &var->b); break;
++    case T_INT64: v_int64(v, s_name[N_Value], &var->i); break;
++    case T_DOUBLE: v_double(v, s_name[N_Value], &var->d); break;
++    case T_STRING: {
++        FS id = reading ? FS_NULL_INDEX : fixed_string_intern(var->str ? var->str : "", -1);
++        v_fixed_string(v, s_name[N_Value], &id);
++        if (reading) {
++            const char *text = fixed_string_resolve(id);
++            var->str = strdup(text ? text : "");
++        }
++        break;
+     }
++    case T_COMPOSITE: {
++        LSString raw = reading ? ls_string_of("") : ls_string_of(var->str);
++        v_std_string(v, s_name[N_Value], &raw);
++        if (reading) var->str = ls_string_copy(&raw);
++        break;
++    }
++    case T_BINARY:
++        // Upstream's own Lua serialization of a table; only the Windows extender writes it.
++        if (reading) {
++            LOG_GAME_WARN("[Savegame] variable %s of %s is in the Windows extender's binary form; not read",
++                          var->name, var->owner);
++            var->type = 0;
++        }
++        break;
++    default: break;
++    }
++}
+ 
+-    void *binary_base = version_detect_get_binary_base();
+-    if (!binary_base) {
+-        LOG_GAME_INFO("[SavegameHook] disarmed: main-image base is unavailable");
+-        return;
++// The Variable nodes of one entity or module.
++static void read_variables(Visitor *v, const char *owner, SavedVar **list, size_t *n, size_t *cap) {
++    uint32_t count = 0;
++    v_count(v, s_name[N_Variable], &count);
++    for (uint32_t i = 0; i < count; i++) {
++        if (!v_enter_node(v, s_name[N_Variable], s_name[N_Name])) continue;
++        SavedVar var;
++        memset(&var, 0, sizeof(var));
++        copy_text(var.owner, sizeof(var.owner), owner);
++        FS name = FS_NULL_INDEX;
++        v_fixed_string(v, s_name[N_Name], &name);
++        copy_text(var.name, sizeof(var.name), fixed_string_resolve(name));
++        visit_value(v, &var, true);
++        SavedVar *slot = var.type != 0 && var.name[0] ? add_var(list, n, cap) : NULL;
++        if (slot) *slot = var; else free(var.str);
++        v_exit_node(v, s_name[N_Variable]);
+     }
++}
+ 
+-    uintptr_t target_address = (uintptr_t)binary_base
+-        + (SAVEGAME_HOOK_VISIT_VA - SAVEGAME_HOOK_GHIDRA_BASE);
+-    uint8_t prologue[sizeof(s_expected_prologue)];
+-    if (!safe_memory_read((mach_vm_address_t)target_address,
+-                          prologue, sizeof(prologue))) {
+-        LOG_GAME_INFO(
+-            "[SavegameHook] disarmed: prologue at %p is unreadable",
+-            (void *)target_address);
+-        return;
++// UserVariables > EntityVariables, or ModVariables > ModVariables: an owner node per entity or module,
++// keyed by its GUID. The lists are grouped by owner (the stores hand them out owner by owner).
++static void visit_owned(Visitor *v, int outer, int inner, int key, SavedVar **list, size_t *n, size_t *cap,
++                        bool reading) {
++    if (!v_enter_node(v, s_name[outer], kEmpty)) return;
++    if (reading) {
++        uint32_t owners = 0;
++        v_count(v, s_name[inner], &owners);
++        for (uint32_t i = 0; i < owners; i++) {
++            if (!v_enter_node(v, s_name[inner], s_name[key])) continue;
++            Guid guid = {0, 0};
++            v_guid(v, s_name[key], &guid);
++            char owner[40];
++            guid_to_string(&guid, owner);
++            read_variables(v, owner, list, n, cap);
++            v_exit_node(v, s_name[inner]);
++        }
++    } else {
++        for (size_t at = 0; at < *n;) {
++            size_t end = at + 1;
++            while (end < *n && strcmp((*list)[end].owner, (*list)[at].owner) == 0) end++;
++            Guid guid;
++            if (!guid_parse((*list)[at].owner, &guid)) {
++                LOG_GAME_WARN("[Savegame] %s: \"%s\" is not a GUID; its %zu variable(s) are not saved",
++                              kNames[inner], (*list)[at].owner, end - at);
++            } else if (v_enter_node(v, s_name[inner], s_name[key])) {
++                v_guid(v, s_name[key], &guid);
++                for (size_t i = at; i < end; i++) {
++                    SavedVar *var = &(*list)[i];
++                    if (!v_enter_node(v, s_name[N_Variable], s_name[N_Name])) continue;
++                    FS name = fixed_string_intern(var->name, -1);
++                    v_fixed_string(v, s_name[N_Name], &name);
++                    visit_value(v, var, false);
++                    v_exit_node(v, s_name[N_Variable]);
++                }
++                v_exit_node(v, s_name[inner]);
++            }
++            at = end;
++        }
+     }
+-    if (memcmp(prologue, s_expected_prologue, sizeof(prologue)) != 0) {
+-        LOG_GAME_INFO(
+-            "[SavegameHook] disarmed: prologue byte gate failed at %p",
+-            (void *)target_address);
+-        return;
++    v_exit_node(v, s_name[outer]);
++}
++
++static void visit_timer(Visitor *v, SavedTimer *t, bool reading) {
++    double time = 0.0;  // frozen for the save, as upstream's FreezeBeforeSave
++    v_double(v, s_name[N_Time], &time);
++    v_float(v, s_name[N_FrozenTime], &t->frozen);
++    v_float(v, s_name[N_Repeat], &t->repeat);
++    v_bool(v, s_name[N_Paused], &t->paused);
++    FS handler = reading ? FS_NULL_INDEX : fixed_string_intern(t->handler, -1);
++    v_fixed_string(v, s_name[N_Handler], &handler);
++    LSString args = reading ? ls_string_of("") : ls_string_of(t->args);
++    v_std_string(v, s_name[N_Args], &args);
++    if (reading) {
++        copy_text(t->handler, sizeof(t->handler), fixed_string_resolve(handler));
++        t->args = ls_string_copy(&args);
+     }
++}
+ 
+-    atomic_store_explicit(&s_call_count, UINT64_C(0), memory_order_relaxed);
+-    s_binary_base = (uintptr_t)binary_base;
+-    s_original_address = NULL;
++static void visit_timers(Visitor *v, SaveData *d, bool reading) {
++    if (!v_enter_node(v, s_name[N_PersistentTimers], kEmpty)) return;
++    if (v_enter_node(v, s_name[N_GameTimers], kEmpty)) {
++        if (reading) {
++            uint32_t count = 0;
++            v_count(v, s_name[N_Timer], &count);
++            for (uint32_t i = 0; i < count; i++) {
++                if (!v_enter_node(v, s_name[N_Timer], kEmpty)) continue;
++                SavedTimer t;
++                memset(&t, 0, sizeof(t));
++                visit_timer(v, &t, true);
++                SavedTimer *slot = add_timer(d);
++                if (slot) *slot = t; else free(t.args);
++                v_exit_node(v, s_name[N_Timer]);
++            }
++        } else {
++            for (size_t i = 0; i < d->n_timers; i++) {
++                if (!v_enter_node(v, s_name[N_Timer], kEmpty)) continue;
++                visit_timer(v, &d->timers[i], false);
++                v_exit_node(v, s_name[N_Timer]);
++            }
++        }
++        v_exit_node(v, s_name[N_GameTimers]);
++    }
++    // Persistent timers only run on the game clock, upstream as here.
++    if (v_enter_node(v, s_name[N_RealtimeTimers], kEmpty)) v_exit_node(v, s_name[N_RealtimeTimers]);
++    v_exit_node(v, s_name[N_PersistentTimers]);
++}
+ 
+-    /* Offset 0 is mandatory; the evidence doc proves automatic +4 is unsafe. */
+-    s_hook = arm64_hook_at_offset((void *)target_address, 0,
+-                                  savegame_hook_replacement_address(),
+-                                  &s_original_address);
+-    if (!s_hook || !s_original_address) {
+-        if (s_hook) {
+-            (void)arm64_unhook(s_hook);
+-            s_hook = NULL;
++static void visit_persistent_vars(Visitor *v, SaveData *d, bool reading) {
++    if (reading) {
++        uint32_t mods = 0;
++        v_count(v, s_name[N_Mod], &mods);
++        for (uint32_t i = 0; i < mods; i++) {
++            if (!v_enter_node(v, s_name[N_Mod], s_name[N_ModId])) continue;
++            FS id = FS_NULL_INDEX;
++            v_fixed_string(v, s_name[N_ModId], &id);
++            LSString vars = ls_string_of("");
++            v_std_string(v, s_name[N_LuaVariables], &vars);
++            SavedPersistent *p = add_persistent(d);
++            if (p) {
++                copy_text(p->uuid, sizeof(p->uuid), fixed_string_resolve(id));
++                p->json = ls_string_copy(&vars);
++            }
++            v_exit_node(v, s_name[N_Mod]);
+         }
+-        s_binary_base = 0;
+-        s_original_address = NULL;
+-        LOG_GAME_INFO("[SavegameHook] disarmed: hook installation failed");
++    } else {
++        for (size_t i = 0; i < d->n_persistent; i++) {
++            if (!v_enter_node(v, s_name[N_Mod], s_name[N_ModId])) continue;
++            FS id = fixed_string_intern(d->persistent[i].uuid, -1);
++            v_fixed_string(v, s_name[N_ModId], &id);
++            LSString vars = ls_string_of(d->persistent[i].json);
++            v_std_string(v, s_name[N_LuaVariables], &vars);
++            v_exit_node(v, s_name[N_Mod]);
++        }
++    }
++}
++
++// SavegameSerializer::SavegameVisit. False when the save has no region of ours or one too new.
++static bool visit_region(Visitor *v, SaveData *d, bool *was_reading) {
++    if (!v_enter_region(v, s_name[N_ScriptExtenderSave])) return false;
++    uint32_t version = SAVEGAME_VERSION;
++    v_uint32(v, s_name[N_ExtenderVersion], &version);
++    bool reading = v_is_reading(v);
++    *was_reading = reading;
++    bool ok = true;
++    if (reading && version > SAVEGAME_VERSION) {
++        LOG_GAME_ERROR("[Savegame] the save's extender data is version %u, newer than this extender's %u; "
++                       "it is not loaded", version, SAVEGAME_VERSION);
++        ok = false;
++    } else {
++        if (v_enter_node(v, s_name[N_LuaVariables], kEmpty)) {
++            visit_persistent_vars(v, d, reading);
++            v_exit_node(v, s_name[N_LuaVariables]);
++        }
++        if (!reading || version >= 9) {
++            visit_owned(v, N_UserVariables, N_EntityVariables, N_Entity, &d->user, &d->n_user, &d->cap_user,
++                        reading);
++            visit_owned(v, N_ModVariables, N_ModVariables, N_Module, &d->mod, &d->n_mod, &d->cap_mod, reading);
++        }
++        if (!reading || version >= 10) visit_timers(v, d, reading);
++    }
++    v_exit_region(v, s_name[N_ScriptExtenderSave]);
++    return ok;
++}
++
++// ---- writing: what the running game holds ----
++
++static void collect_var(SavedVar **list, size_t *n, size_t *cap, const char *owner, const char *key,
++                        const UserVariable *var) {
++    uint8_t type = 0;
++    switch (var->type) {
++    case UVAR_TYPE_BOOLEAN: type = T_BOOL; break;
++    case UVAR_TYPE_INTEGER: type = T_INT64; break;
++    case UVAR_TYPE_NUMBER: type = T_DOUBLE; break;
++    case UVAR_TYPE_STRING: type = T_STRING; break;
++    case UVAR_TYPE_TABLE: type = T_COMPOSITE; break;
++    default: return;
++    }
++    SavedVar *out = add_var(list, n, cap);
++    if (!out) return;
++    copy_text(out->owner, sizeof(out->owner), owner);
++    copy_text(out->name, sizeof(out->name), key);
++    out->type = type;
++    if (type == T_BOOL) out->b = var->value.boolean;
++    if (type == T_INT64) out->i = var->value.integer;
++    if (type == T_DOUBLE) out->d = var->value.number;
++    if (type == T_STRING || type == T_COMPOSITE) out->str = strdup(var->value.string ? var->value.string : "");
++}
++
++static void collect_user(void *ctx, const char *owner, const char *key, const UserVariable *var) {
++    SaveData *d = ctx;
++    collect_var(&d->user, &d->n_user, &d->cap_user, extract_uuid_from_guid(owner), key, var);
++}
++
++static void collect_mod(void *ctx, const char *owner, const char *key, const UserVariable *var) {
++    SaveData *d = ctx;
++    collect_var(&d->mod, &d->n_mod, &d->cap_mod, owner, key, var);
++}
++
++static void collect_timer(void *ctx, const char *handler, double remaining_ms, double repeat_ms, bool paused,
++                          const char *args_json) {
++    SavedTimer *t = add_timer(ctx);
++    if (!t) return;
++    copy_text(t->handler, sizeof(t->handler), handler);
++    t->frozen = (float)(remaining_ms / 1000.0);
++    t->repeat = (float)(repeat_ms / 1000.0);
++    t->paused = paused;
++    t->args = args_json ? strdup(args_json) : NULL;
++}
++
++// Every mod's PersistentVars table as JSON, keyed by the mod's UUID. Under lua_pcall: a table a mod gave a
++// __pairs that raises must not unwind through the save.
++static int collect_persistent_worker(lua_State *L) {
++    SaveData *d = lua_touserdata(L, 1);
++    lua_getglobal(L, "Mods");
++    if (!lua_istable(L, -1)) return 0;
++    int mods = lua_gettop(L);
++    lua_pushnil(L);
++    while (lua_next(L, mods) != 0) {
++        int value = lua_gettop(L);
++        if (lua_istable(L, value)) {
++            lua_pushstring(L, "PersistentVars");
++            lua_rawget(L, value);
++            int vars = lua_gettop(L);
++            lua_pushstring(L, "ModuleUUID");
++            lua_rawget(L, value);
++            int uuid = lua_gettop(L);
++            if (lua_istable(L, vars) && lua_type(L, uuid) == LUA_TSTRING) {
++                luaL_Buffer b;
++                luaL_buffinit(L, &b);
++                json_stringify_value(L, vars, &b);
++                luaL_pushresult(&b);
++                SavedPersistent *p = add_persistent(d);
++                if (p) {
++                    copy_text(p->uuid, sizeof(p->uuid), lua_tostring(L, uuid));
++                    p->json = strdup(lua_tostring(L, -1));
++                }
++            }
++        }
++        lua_settop(L, value - 1);
++    }
++    return 0;
++}
++
++static void collect_running(SaveData *d) {
++    lua_gate_lock();
++    uvar_foreach_persistent(collect_user, d);
++    mvar_foreach_persistent(collect_mod, d);
++    timer_foreach_persistent(collect_timer, d);
++    lua_State *L = lua_runtime_state_for(LUA_CONTEXT_SERVER);
++    if (L) {
++        int top = lua_gettop(L);
++        lua_pushcfunction(L, collect_persistent_worker);
++        lua_pushlightuserdata(L, d);
++        if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
++            LOG_GAME_ERROR("[Savegame] PersistentVars could not be collected: %s",
++                           lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
++        }
++        lua_settop(L, top);
++    } else {
++        LOG_GAME_WARN("[Savegame] no server Lua state at save time; PersistentVars are not in this save");
++    }
++    lua_gate_unlock();
++}
++
++// ---- reading: into the running game at the session's init ----
++
++static pthread_mutex_t s_pending_mutex = PTHREAD_MUTEX_INITIALIZER;
++static SaveData s_pending;
++static bool s_have_pending = false;
++
++static void push_saved_value(lua_State *L, const SavedVar *var) {
++    switch (var->type) {
++    case T_BOOL: lua_pushboolean(L, var->b); break;
++    case T_INT64: lua_pushinteger(L, (lua_Integer)var->i); break;
++    case T_DOUBLE: lua_pushnumber(L, var->d); break;
++    case T_STRING: lua_pushstring(L, var->str ? var->str : ""); break;
++    case T_COMPOSITE:
++        if (!var->str || !json_parse_value(L, var->str)) {
++            LOG_GAME_ERROR("[Savegame] variable %s of %s: its JSON does not parse; dropped", var->name, var->owner);
++            lua_pushnil(L);
++        }
++        break;
++    default: lua_pushnil(L); break;
++    }
++}
++
++static const SavedPersistent *find_persistent(const SaveData *d, const char *uuid) {
++    for (size_t i = 0; i < d->n_persistent; i++) {
++        if (strcmp(d->persistent[i].uuid, uuid) == 0) return &d->persistent[i];
++    }
++    return NULL;
++}
++
++// Under lua_pcall: uvar_set and mvar_set raise on failure.
++static int apply_worker(lua_State *L) {
++    SaveData *d = lua_touserdata(L, 1);
++
++    uvar_clear_persistent();
++    mvar_clear_persistent();
++    for (size_t i = 0; i < d->n_user; i++) {
++        int top = lua_gettop(L);
++        push_saved_value(L, &d->user[i]);
++        if (!lua_isnil(L, -1)) uvar_set(L, d->user[i].owner, 0, d->user[i].name, lua_gettop(L));
++        lua_settop(L, top);
++    }
++    for (size_t i = 0; i < d->n_mod; i++) {
++        int top = lua_gettop(L);
++        push_saved_value(L, &d->mod[i]);
++        if (!lua_isnil(L, -1)) mvar_set(L, d->mod[i].owner, d->mod[i].name, lua_gettop(L));
++        lua_settop(L, top);
++    }
++
++    // Each mod's PersistentVars: the save's. A mod the save has none for keeps the table its own script made
++    // (upstream: "PersistentVars = {}" in the mod, replaced only when the save holds one).
++    int restored = 0;
++    lua_getglobal(L, "Mods");
++    if (lua_istable(L, -1)) {
++        int mods = lua_gettop(L);
++        lua_pushnil(L);
++        while (lua_next(L, mods) != 0) {
++            int value = lua_gettop(L);
++            if (lua_istable(L, value)) {
++                lua_pushstring(L, "ModuleUUID");
++                lua_rawget(L, value);
++                const SavedPersistent *p = lua_type(L, -1) == LUA_TSTRING ? find_persistent(d, lua_tostring(L, -1)) : NULL;
++                lua_pushstring(L, "PersistentVars");
++                if (p && p->json && json_parse_value(L, p->json) && lua_istable(L, -1)) {
++                    lua_rawset(L, value);
++                    restored++;
++                }
++            }
++            lua_settop(L, value - 1);
++        }
++    }
++
++    timer_drop_persistent_timers();
++    int timers = 0;
++    for (size_t i = 0; i < d->n_timers; i++) {
++        const SavedTimer *t = &d->timers[i];
++        const char *args = t->args && t->args[0] ? t->args : NULL;
++        if (timer_restore_persistent(L, t->handler, t->frozen * 1000.0, t->repeat * 1000.0, t->paused, args)) timers++;
++    }
++    LOG_GAME_INFO("[Savegame] the save's data is in the Lua state: PersistentVars of %d mod(s), %zu user "
++                  "variable(s), %zu mod variable(s), %d timer(s)", restored, d->n_user, d->n_mod, timers);
++    return 0;
++}
++
++void savegame_hook_apply_pending(lua_State *L) {
++    SaveData data;
++    pthread_mutex_lock(&s_pending_mutex);
++    bool have = s_have_pending;
++    data = s_pending;
++    memset(&s_pending, 0, sizeof(s_pending));
++    s_have_pending = false;
++    pthread_mutex_unlock(&s_pending_mutex);
++    if (!have) return;
++    if (L) {
++        lua_gate_lock();
++        int top = lua_gettop(L);
++        lua_pushcfunction(L, apply_worker);
++        lua_pushlightuserdata(L, &data);
++        if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
++            LOG_GAME_ERROR("[Savegame] the save's data could not be put in the Lua state: %s",
++                           lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
++        }
++        lua_settop(L, top);
++        lua_gate_unlock();
++    }
++    save_data_free(&data);
++}
++
++// ---- the hook ----
++
++typedef bool (*SavegameVisitProc)(void *self, void *visitor);
++static SavegameVisitProc s_original = NULL;
++static uint32_t s_lsf_offset = 0;
++
++// The visitor's functions, once its vtable is one of the classes a save goes through and each slot we call
++// is the function the game names for it. Checked once per class.
++static bool bind_visitor(Visitor *v, void *lsf) {
++    static struct { void *vtable; bool checked, usable; void *fn[S_COUNT]; } known[VISITOR_CLASSES];
++    static void *unknown = NULL;
++    void *vtable = NULL;
++    if (!safe_memory_read_pointer((mach_vm_address_t)(uintptr_t)lsf, &vtable) || !vtable) return false;
++    for (size_t c = 0; c < VISITOR_CLASSES; c++) {
++        if (!known[c].checked) {
++            // An object's vtable pointer is past the two words that head the vtable symbol.
++            uintptr_t symbol = macho_symbol(kVisitorClasses[c].vtable);
++            known[c].vtable = symbol ? (void *)(symbol + 16) : NULL;
++        }
++        if (!known[c].vtable || known[c].vtable != vtable) continue;
++        if (!known[c].checked) {
++            known[c].checked = true;
++            known[c].usable = true;
++            for (int i = 0; i < S_COUNT; i++) {
++                char name[160];
++                snprintf(name, sizeof(name), kSlots[i].symbol, kVisitorClasses[c].mangled);
++                uintptr_t want = macho_symbol(name);
++                known[c].fn[i] = NULL;
++                if (!safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)vtable + (uintptr_t)kSlots[i].slot * 8),
++                                              &known[c].fn[i])
++                    || want == 0 || (uintptr_t)known[c].fn[i] != want) {
++                    LOG_GAME_ERROR("[Savegame] %s slot %d is %p, the game's %s is %p; the save region is off for "
++                                   "this visitor", kVisitorClasses[c].name, kSlots[i].slot, known[c].fn[i], name,
++                                   (void *)want);
++                    known[c].usable = false;
++                }
++            }
++            LOG_GAME_INFO("[Savegame] %s (vtable %p): %s", kVisitorClasses[c].name, vtable,
++                          known[c].usable ? "slots as named" : "not usable");
++        }
++        if (!known[c].usable) return false;
++        v->self = lsf;
++        memcpy(v->fn, known[c].fn, sizeof(v->fn));
++        return true;
++    }
++    if (vtable != unknown) {
++        unknown = vtable;
++        LOG_GAME_ERROR("[Savegame] the save's visitor (vtable %p) is neither ls::LSFObjectVisitor nor "
++                       "ls::ObjectVisitorBuffer; the save region is off for it", vtable);
++    }
++    return false;
++}
++
++static void visit(void *visitor) {
++    void *lsf = NULL;
++    if (!visitor || !safe_memory_read_pointer((mach_vm_address_t)((uintptr_t)visitor + s_lsf_offset), &lsf) || !lsf) {
++        return;
++    }
++    Visitor v;
++    if (!bind_visitor(&v, lsf)) return;
++    if (!names_ready()) {
++        LOG_GAME_ERROR("[Savegame] the region's names cannot be made (FixedString::Create); this visit is skipped");
+         return;
+     }
+ 
+-    LOG_GAME_INFO(
+-        "[SavegameHook] armed: build=%s target=%p env=BG3SE_SAVEGAME_SPIKE=1",
+-        version, (void *)target_address);
++    SaveData data;
++    memset(&data, 0, sizeof(data));
++    bool reading = v_is_reading(&v);
++    if (!reading) collect_running(&data);
++    bool was_reading = reading;
++    bool ok = visit_region(&v, &data, &was_reading);
++    if (!reading) {
++        LOG_GAME_INFO("[Savegame] wrote PersistentVars of %zu mod(s), %zu user variable(s), %zu mod variable(s), "
++                      "%zu timer(s)", data.n_persistent, data.n_user, data.n_mod, data.n_timers);
++        save_data_free(&data);
++        return;
++    }
++    // A save without the region (made without the extender) still replaces the previous session's data:
++    // with nothing.
++    LOG_GAME_INFO("[Savegame] read %s: PersistentVars of %zu mod(s), %zu user variable(s), %zu mod variable(s), "
++                  "%zu timer(s)", ok ? "the save's region" : "a save without a usable region", data.n_persistent,
++                  data.n_user, data.n_mod, data.n_timers);
++    pthread_mutex_lock(&s_pending_mutex);
++    save_data_free(&s_pending);
++    s_pending = data;
++    s_have_pending = true;
++    pthread_mutex_unlock(&s_pending_mutex);
+ }
+ 
+-void savegame_hook_shutdown(void) {
+-    if (!s_hook) return;
++static bool savegame_visit_hook(void *self, void *visitor) {
++    visit(visitor);
++    return s_original(self, visitor);
++}
++
++// The displacement of the function's own `ldr x0, [x1, #imm]`: where the SavegameVisitor holds its LSF
++// ObjectVisitor.
++static uint32_t find_lsf_offset(uintptr_t fn) {
++    for (int i = 0; i < 16; i++) {
++        uint32_t insn = 0;
++        if (!safe_memory_read_u32((mach_vm_address_t)(fn + (uintptr_t)i * 4), &insn)) return 0;
++        if ((insn & 0xffc003ffu) == 0xf9400020u) return ((insn >> 10) & 0xfffu) * 8;
++    }
++    return 0;
++}
+ 
+-    if (!arm64_unhook(s_hook)) {
+-        LOG_GAME_ERROR("[SavegameHook] shutdown: arm64_unhook failed; hook remains armed");
++void savegame_hook_init(void) {
++    if (s_original) return;
++    uintptr_t target = macho_symbol(SAVEGAME_VISIT_SYMBOL);
++    if (!target) {
++        LOG_GAME_ERROR("[Savegame] the game has no esv::OsirisVariableHelper::SavegameVisit; PersistentVars and "
++                       "Ext.Vars are not saved");
++        return;
++    }
++    s_lsf_offset = find_lsf_offset(target);
++    if (s_lsf_offset == 0) {
++        LOG_GAME_ERROR("[Savegame] SavegameVisit does not load the LSF visitor as expected; PersistentVars and "
++                       "Ext.Vars are not saved");
+         return;
+     }
++    void *original = NULL;
++    if (DobbyHook((void *)target, (void *)savegame_visit_hook, &original) != 0 || !original) {
++        LOG_GAME_ERROR("[Savegame] SavegameVisit could not be hooked; PersistentVars and Ext.Vars are not saved");
++        return;
++    }
++    s_original = (SavegameVisitProc)original;
++    LOG_GAME_INFO("[Savegame] hooked esv::OsirisVariableHelper::SavegameVisit at %p (LSF visitor at +0x%x)",
++                  (void *)target, s_lsf_offset);
++}
+ 
+-    s_hook = NULL;
+-    s_original_address = NULL;
+-    s_binary_base = 0;
+-    LOG_GAME_INFO("[SavegameHook] shutdown: hook uninstalled cleanly");
++void savegame_hook_shutdown(void) {
++    // The hook stays for the life of the process; the game image is never unloaded before us.
+ }
+diff --git a/src/game/savegame_hook.h b/src/game/savegame_hook.h
+index 8464f01..c008300 100644
+--- a/src/game/savegame_hook.h
++++ b/src/game/savegame_hook.h
+@@ -1,13 +1,29 @@
++// savegame_hook.h: the save's ScriptExtenderSave region (WOW-BG3 patch 0015).
++//
++// Upstream BG3SE pre-hooks esv::OsirisVariableHelper::SavegameVisit and visits its own region through the
++// save's LSF ObjectVisitor (Extender/Shared/SavegameSerializer.inl): PersistentVars, Ext.Vars user and mod
++// variables, persistent timers. Here the same, with the function and every visitor slot found by the
++// game's own symbol names (src/core/macho_symbols.h). Written when the game saves; read when a save loads,
++// kept until the session's init (savegame_hook_apply_pending, before SessionLoaded) and then put in the
++// Lua state in place of what the previous session held.
+ #ifndef BG3SE_SAVEGAME_HOOK_H
+ #define BG3SE_SAVEGAME_HOOK_H
+ 
++#include <lua.h>
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++// Find and hook SavegameVisit. Once, at load.
+ void savegame_hook_init(void);
+ void savegame_hook_shutdown(void);
+ 
++// The region the last save load read, into the server Lua state L (under the Lua gate): Persistent user
++// and mod variables replaced, each mod's PersistentVars set (nil for a mod the save has none for), the
++// save's persistent timers in place of the running ones. Nothing when no save was read since the last call.
++void savegame_hook_apply_pending(lua_State *L);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/injector/main.c b/src/injector/main.c
+index 5141e8e..119bbd2 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -1042,9 +1042,9 @@ static void register_ext_api(lua_State *L) {
+     lua_getfield(L, -1, "Vars");  // Get Ext.Vars table
+     if (lua_istable(L, -1)) {
+         uvar_register_lua(L, -1);
+-        // Load persisted variables
+-        uvar_load_all(L);
+-        mvar_load_all(L);
++        // WOW-BG3 patch 0015: Persistent user and mod variables are the save's (its
++        // ScriptExtenderSave region, src/game/savegame_hook.c), read when a save loads. The
++        // global uservars.json / modvars.json were one set for every save and are not loaded.
+     }
+     lua_pop(L, 1);  // Pop Ext.Vars
+ 
+@@ -3304,6 +3304,7 @@ static bool deferred_session_init_tick(void) {
+     // Step 5: Fire events + state transition (calls into mod Lua code)
+     events_fire(L, EVENT_STATS_STRUCTURE_LOADED);
+     events_fire(L, EVENT_STATS_LOADED);
++    savegame_hook_apply_pending(L);
+     persist_restore_all(L);
+     game_state_on_session_loaded(L);  // LoadSession → Running
+     events_fire(L, EVENT_SESSION_LOADED);
+@@ -4561,9 +4562,9 @@ init_subsystems:
+                         LOG_CORE_INFO("VideoSkip SKIPPED (BG3SE_NO_HOOKS: installs code patch)");
+                     }
+ 
+-                    // Wave 7 E1.1: savegame observation spike. No-op unless
+-                    // BG3SE_SAVEGAME_SPIKE=1 AND build verifies (it patches
+-                    // code, so it also honors BG3SE_NO_HOOKS).
++                    // WOW-BG3 patch 0015: the save's ScriptExtenderSave region
++                    // (PersistentVars, Ext.Vars, persistent timers), found by the
++                    // game's own symbols. It patches code, so it honors BG3SE_NO_HOOKS.
+                     if (!no_hooks) {
+                         savegame_hook_init();
+                     }
+diff --git a/src/lua/lua_persistentvars.c b/src/lua/lua_persistentvars.c
+index f142392..f5684d4 100644
+--- a/src/lua/lua_persistentvars.c
++++ b/src/lua/lua_persistentvars.c
+@@ -3,6 +3,8 @@
+  *
+  * Provides file-based persistence for mod variables.
+  * Storage: ~/Library/Application Support/BG3SE/persistentvars/{ModTable}.json
++ * (WOW-BG3 patch 0015: written as before but no longer read; the save's ScriptExtenderSave region
++ *  holds PersistentVars, src/game/savegame_hook.c.)
+  */
+ 
+ #include "lua_persistentvars.h"
+@@ -12,7 +14,6 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+-#include <dirent.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+ #include <errno.h>
+@@ -114,55 +115,6 @@ static int atomic_write_file(const char *path, const char *content, size_t len)
+     return 0;
+ }
+ 
+-// ============================================================================
+-// Helper: Read file contents
+-// ============================================================================
+-
+-static char *read_file(const char *path, size_t *out_len) {
+-    FILE *f = fopen(path, "r");
+-    if (!f) return NULL;
+-
+-    fseek(f, 0, SEEK_END);
+-    long size = ftell(f);
+-    fseek(f, 0, SEEK_SET);
+-
+-    if (size <= 0 || size > PERSIST_MAX_FILE_SIZE) {
+-        fclose(f);
+-        return NULL;
+-    }
+-
+-    char *content = (char *)malloc(size + 1);
+-    if (!content) {
+-        fclose(f);
+-        return NULL;
+-    }
+-
+-    size_t read_size = fread(content, 1, size, f);
+-    fclose(f);
+-
+-    content[read_size] = '\0';
+-    if (out_len) *out_len = read_size;
+-
+-    return content;
+-}
+-
+-// ============================================================================
+-// Helper: Get ModTable from filename (strip .json extension)
+-// ============================================================================
+-
+-static void get_modtable_from_filename(const char *filename, char *out, size_t out_size) {
+-    size_t len = strlen(filename);
+-    if (len > 5 && strcmp(filename + len - 5, ".json") == 0) {
+-        size_t copy_len = len - 5;
+-        if (copy_len >= out_size) copy_len = out_size - 1;
+-        memcpy(out, filename, copy_len);
+-        out[copy_len] = '\0';
+-    } else {
+-        strncpy(out, filename, out_size - 1);
+-        out[out_size - 1] = '\0';
+-    }
+-}
+-
+ // ============================================================================
+ // Helper: Sanitize ModTable name for filename
+ // ============================================================================
+@@ -219,94 +171,20 @@ void persist_init(void) {
+ // ============================================================================
+ 
+ void persist_restore_all(lua_State *L) {
++    (void)L;
+     if (!s_initialized) {
+         persist_init();
+         if (!s_initialized) return;
+     }
+ 
+-    // Get global Mods table
+-    lua_getglobal(L, "Mods");
+-    if (!lua_istable(L, -1)) {
+-        LOG_PERSIST_INFO("Mods table not found - creating empty table");
+-        lua_pop(L, 1);
+-        lua_newtable(L);
+-        lua_setglobal(L, "Mods");
+-        lua_getglobal(L, "Mods");
+-    }
+-    int mods_idx = lua_gettop(L);
+-
+-    // Iterate over JSON files in persist directory
+-    DIR *dir = opendir(s_persistDir);
+-    if (!dir) {
+-        LOG_PERSIST_INFO("No persist directory - nothing to restore");
+-        lua_pop(L, 1);
+-        s_loaded = 1;
+-        return;
+-    }
+-
+-    int restored_count = 0;
+-    struct dirent *entry;
+-
+-    while ((entry = readdir(dir)) != NULL) {
+-        // Skip non-JSON files
+-        size_t name_len = strlen(entry->d_name);
+-        if (name_len < 6 || strcmp(entry->d_name + name_len - 5, ".json") != 0) {
+-            continue;
+-        }
+-
+-        // Get ModTable name from filename
+-        char modtable[256];
+-        get_modtable_from_filename(entry->d_name, modtable, sizeof(modtable));
+-
+-        // Build full path
+-        char filepath[PATH_MAX];
+-        snprintf(filepath, sizeof(filepath), "%s/%s", s_persistDir, entry->d_name);
+-
+-        // Read file content
+-        size_t json_len;
+-        char *json = read_file(filepath, &json_len);
+-        if (!json) {
+-            LOG_PERSIST_ERROR("Failed to read: %s", filepath);
+-            continue;
+-        }
+-
+-        // Parse JSON
+-        const char *result = json_parse_value(L, json);
+-        if (!result || !lua_istable(L, -1)) {
+-            LOG_PERSIST_ERROR("Failed to parse JSON for mod: %s", modtable);
+-            if (lua_gettop(L) > mods_idx) {
+-                lua_pop(L, 1);  // Pop the failed parse result
+-            }
+-            free(json);
+-            continue;
+-        }
+-
+-        // Get or create Mods[modtable] table
+-        lua_getfield(L, mods_idx, modtable);
+-        if (!lua_istable(L, -1)) {
+-            lua_pop(L, 1);  // Pop nil
+-            lua_newtable(L);
+-            lua_pushvalue(L, -1);  // Dup for setfield
+-            lua_setfield(L, mods_idx, modtable);
+-        }
+-
+-        // Set PersistentVars (parsed table is at -2, mod table at -1)
+-        lua_pushvalue(L, -2);  // Push parsed table
+-        lua_setfield(L, -2, "PersistentVars");
+-
+-        lua_pop(L, 2);  // Pop mod table and parsed table
+-        free(json);
+-
+-        LOG_PERSIST_INFO("Restored: %s (%zu bytes)", modtable, json_len);
+-        restored_count++;
+-    }
+-
+-    closedir(dir);
+-    lua_pop(L, 1);  // Pop Mods table
+-
++    // WOW-BG3 patch 0015: a mod's PersistentVars are the save's, as in upstream BG3SE. They are read
++    // from the save's ScriptExtenderSave region (src/game/savegame_hook.c) when the save loads, and a
++    // new game has none. The files in s_persistDir were one set shared by every save (a value set in
++    // one game showed up in every other) and are no longer read.
+     s_loaded = 1;
+-    s_dirty = 0;  // Just loaded, not dirty yet
+-    LOG_PERSIST_INFO("Restore complete: %d mods", restored_count);
++    s_dirty = 0;
++    LOG_PERSIST_INFO("PersistentVars come from the save's ScriptExtenderSave region; %s is not read",
++                     s_persistDir);
+ }
+ 
+ // ============================================================================
+diff --git a/src/timer/timer.c b/src/timer/timer.c
+index 8336d35..87932ac 100644
+--- a/src/timer/timer.c
++++ b/src/timer/timer.c
+@@ -972,6 +972,51 @@ int timer_import_persistent(lua_State *L, const char *json) {
+     return count;
+ }
+ 
++void timer_foreach_persistent(TimerSavedFn fn, void *ctx) {
++    if (!fn) return;
++    double now = timer_get_monotonic_ms();
++    for (int i = 0; i < PERSISTENT_TIMER_MAX; i++) {
++        PersistentTimer *timer = &s_persistent_timers[i];
++        if (!timer->active) continue;
++        // As timer_export_persistent: a paused timer keeps its time left in fire_time.
++        double remaining = timer->paused ? timer->fire_time : (timer->fire_time - now);
++        if (remaining < 0) remaining = 0;
++        fn(ctx, timer->handler_name, remaining, timer->repeat_interval, timer->paused,
++           timer->args_json[0] ? timer->args_json : NULL);
++    }
++}
++
++void timer_drop_persistent_timers(void) {
++    for (int i = 0; i < PERSISTENT_TIMER_MAX; i++) {
++        if (s_persistent_timers[i].active) {
++            s_persistent_timers[i].active = false;
++            s_persistent_timers[i].invoke_id++;
++        }
++    }
++    s_persistent_timer_count = 0;
++}
++
++bool timer_restore_persistent(lua_State *L, const char *handler, double remaining_ms, double repeat_ms,
++                              bool paused, const char *args_json) {
++    if (!handler || !handler[0] || !find_handler(handler)) {
++        LOG_TIMER_WARN("Persistent timer handler '%s' is not registered; the save's timer is dropped",
++                       handler ? handler : "");
++        return false;
++    }
++    // As timer_import_persistent.
++    TimerHandle handle = timer_create_persistent(L, remaining_ms, handler, args_json, repeat_ms);
++    if (handle == 0) return false;
++    if (paused) {
++        PersistentTimer *timer = persistent_timer_get(handle);
++        if (timer) {
++            timer->paused = true;
++            timer->fire_time = remaining_ms;
++            timer->invoke_id++;
++        }
++    }
++    return true;
++}
++
+ void timer_clear_persistent(lua_State *L) {
+     // Clear all handlers
+     for (int i = 0; i < PERSISTENT_HANDLER_MAX; i++) {
+diff --git a/src/timer/timer.h b/src/timer/timer.h
+index 4877301..15faa60 100644
+--- a/src/timer/timer.h
++++ b/src/timer/timer.h
+@@ -129,6 +129,15 @@ int timer_import_persistent(lua_State *L, const char *json);
+ // Clear all persistent timers and handlers
+ void timer_clear_persistent(lua_State *L);
+ 
++// Savegame (WOW-BG3 patch 0015, src/game/savegame_hook.c): every active persistent timer, its time
++// left frozen (ms), and the timers a loaded save holds put back in their place (the handlers stay).
++typedef void (*TimerSavedFn)(void *ctx, const char *handler, double remaining_ms, double repeat_ms,
++                             bool paused, const char *args_json);
++void timer_foreach_persistent(TimerSavedFn fn, void *ctx);
++void timer_drop_persistent_timers(void);
++bool timer_restore_persistent(lua_State *L, const char *handler, double remaining_ms, double repeat_ms,
++                              bool paused, const char *args_json);
++
+ // Update persistent timers
+ void timer_update_persistent(lua_State *L);
+ 
+diff --git a/src/vars/user_variables.c b/src/vars/user_variables.c
+index 39fa199..5f4b1d7 100644
+--- a/src/vars/user_variables.c
++++ b/src/vars/user_variables.c
+@@ -1280,6 +1280,63 @@ void mvar_load_all(lua_State *L) {
+     LOG_LUA_INFO("Loaded mod variables");
+ }
+ 
++// ============================================================================
++// Savegame access (WOW-BG3 patch 0015). The save's ScriptExtenderSave region
++// holds the Persistent variables, as upstream BG3SE's SavegameSerializer
++// writes them; src/game/savegame_hook.c reads and writes it through these.
++// ============================================================================
++
++void uvar_foreach_persistent(UvarSavedFn fn, void *ctx) {
++    if (!g_Initialized || !fn) return;
++    for (int i = 0; i < g_EntityCount; i++) {
++        EntityVariables *ent = &g_Entities[i];
++        if (!ent->vars) continue;
++        for (int j = 0; j < ent->var_count && j < g_PrototypeCount; j++) {
++            if ((g_Prototypes[j].flags & UVAR_FLAG_PERSISTENT) == 0) continue;
++            if (ent->vars[j].type == UVAR_TYPE_NULL) continue;
++            fn(ctx, ent->guid, g_Prototypes[j].key, &ent->vars[j]);
++        }
++    }
++}
++
++void mvar_foreach_persistent(UvarSavedFn fn, void *ctx) {
++    if (!g_Initialized || !fn) return;
++    for (int i = 0; i < g_ModCount; i++) {
++        ModVariables *mod = &g_Mods[i];
++        if (!mod->vars || !mod->prototypes) continue;
++        for (int j = 0; j < mod->var_count && j < mod->prototype_count; j++) {
++            if ((mod->prototypes[j].flags & UVAR_FLAG_PERSISTENT) == 0) continue;
++            if (mod->vars[j].type == UVAR_TYPE_NULL) continue;
++            fn(ctx, mod->uuid, mod->prototypes[j].key, &mod->vars[j]);
++        }
++    }
++}
++
++void uvar_clear_persistent(void) {
++    if (!g_Initialized) return;
++    for (int i = 0; i < g_EntityCount; i++) {
++        EntityVariables *ent = &g_Entities[i];
++        if (!ent->vars) continue;
++        for (int j = 0; j < ent->var_count && j < g_PrototypeCount; j++) {
++            if (g_Prototypes[j].flags & UVAR_FLAG_PERSISTENT) free_variable(&ent->vars[j]);
++        }
++    }
++    g_Dirty = false;
++}
++
++void mvar_clear_persistent(void) {
++    if (!g_Initialized) return;
++    for (int i = 0; i < g_ModCount; i++) {
++        ModVariables *mod = &g_Mods[i];
++        if (!mod->vars || !mod->prototypes) continue;
++        for (int j = 0; j < mod->var_count && j < mod->prototype_count; j++) {
++            if (mod->prototypes[j].flags & UVAR_FLAG_PERSISTENT) free_variable(&mod->vars[j]);
++        }
++        mod->dirty = false;
++    }
++    g_ModsDirty = false;
++}
++
+ // ============================================================================
+ // Mod Variables Proxy Metatable
+ // ============================================================================
+diff --git a/src/vars/user_variables.h b/src/vars/user_variables.h
+index 5cc78c2..f34785c 100644
+--- a/src/vars/user_variables.h
++++ b/src/vars/user_variables.h
+@@ -240,6 +240,24 @@ void mvar_load_all(lua_State *L);
+  */
+ void mvar_push_mod_proxy(lua_State *L, const char *mod_uuid);
+ 
++// ============================================================================
++// Savegame (WOW-BG3 patch 0015: src/game/savegame_hook.c)
++// ============================================================================
++
++/** One stored variable with the Persistent flag: owner is the entity GUID or module UUID. */
++typedef void (*UvarSavedFn)(void *ctx, const char *owner, const char *key, const UserVariable *var);
++
++/** Every entity variable whose prototype is Persistent and that holds a value. */
++void uvar_foreach_persistent(UvarSavedFn fn, void *ctx);
++
++/** Every mod variable whose prototype is Persistent and that holds a value. */
++void mvar_foreach_persistent(UvarSavedFn fn, void *ctx);
++
++/** Drop every stored value of a Persistent user / mod variable (a loaded save replaces them).
++ *  Prototypes stay registered. */
++void uvar_clear_persistent(void);
++void mvar_clear_persistent(void);
++
+ // ============================================================================
+ // Lua Registration
+ // ============================================================================
+diff --git a/tests/tier0/test_persistentvars.c b/tests/tier0/test_persistentvars.c
+index 52a68f2..b65d45f 100644
+--- a/tests/tier0/test_persistentvars.c
++++ b/tests/tier0/test_persistentvars.c
+@@ -145,33 +145,32 @@ TEST(persist_save_writes_live_table) {
+     lua_close(L);
+ }
+ 
+-TEST(persist_roundtrip_restores_values) {
++/* WOW-BG3 patch 0015: PersistentVars are the save's (its ScriptExtenderSave region,
++ * src/game/savegame_hook.c). The files persist_save_all writes are one set for every
++ * save, so persist_restore_all must not put them back over what the session holds. */
++TEST(persist_restore_does_not_read_the_shared_files) {
+     setup_home();
+     lua_State *L = luaL_newstate();
+     ASSERT_NOT_NULL(L);
+     luaL_openlibs(L);
+ 
+-    // Mod-style usage: mutate an existing PersistentVars table.
+     ASSERT_EQ(luaL_dostring(L,
+         "Mods = { BG3SE_T0 = { PersistentVars = {} } }\n"
+-        "Mods.BG3SE_T0.PersistentVars.marker = 'tier0_marker'\n"
+-        "Mods.BG3SE_T0.PersistentVars.num = 42\n"
+-        "Mods.BG3SE_T0.PersistentVars.nested = { list = {1, 2, 3} }\n"), LUA_OK);
++        "Mods.BG3SE_T0.PersistentVars.marker = 'from_another_save'\n"), LUA_OK);
+     persist_save_all(L);
+ 
+-    // Clobber in memory (both value overwrite AND table replacement).
++    // What this session's save holds.
+     ASSERT_EQ(luaL_dostring(L,
+-        "Mods.BG3SE_T0.PersistentVars = { marker = 'CLOBBERED' }"), LUA_OK);
++        "Mods.BG3SE_T0.PersistentVars = { marker = 'this_save' }"), LUA_OK);
+ 
+     int top_before = lua_gettop(L);
+     persist_restore_all(L);
+     ASSERT_EQ(lua_gettop(L), top_before);  // restore must be stack-balanced
++    ASSERT_TRUE(persist_is_loaded());
+ 
+     ASSERT_EQ(luaL_dostring(L,
+         "local pv = Mods.BG3SE_T0.PersistentVars\n"
+-        "assert(pv.marker == 'tier0_marker', 'marker: ' .. tostring(pv.marker))\n"
+-        "assert(pv.num == 42, 'num: ' .. tostring(pv.num))\n"
+-        "assert(pv.nested.list[2] == 2, 'nested list')\n"), LUA_OK);
++        "assert(pv.marker == 'this_save', 'marker: ' .. tostring(pv.marker))\n"), LUA_OK);
+     lua_close(L);
+ }
+ 
+@@ -259,7 +258,7 @@ TEST(persist_failed_write_keeps_dirty_and_returns_false) {
+ void register_persistentvars_tests(void) {
+     printf("[persistentvars]\n");
+     RUN_TEST(persist_save_writes_live_table);
+-    RUN_TEST(persist_roundtrip_restores_values);
++    RUN_TEST(persist_restore_does_not_read_the_shared_files);
+     RUN_TEST(persist_save_survives_mutating_pairs_callback);
+     RUN_TEST(persist_save_does_not_invoke_mod_table_index);
+     RUN_TEST(persist_failed_write_keeps_dirty_and_returns_false);

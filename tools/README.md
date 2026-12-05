@@ -22,8 +22,9 @@ header. The tools' own folder constants are development defaults that `relenv.py
 | `lifecycle.py` | follows BG3's sessions: new game, load, save, death; WoW characters and snapshots |
 | `wowsave.py`, `wowchar.py`, `wowaccount.py`, `wowserver.py` | WoW character snapshots, BG3 to WoW character mapping, playthrough accounts, the server's console and database |
 | `devserver.py` | the developers' Docker test server behind `wowserver.py` when `WOW_BG3_SERVER` is unset; source tree only, no release carries it |
-| `test_shm_dir.py` | the folder WoW's frames go through is one of this user's own (`plugins/wowbg3_shm.h`, the one rule of the launcher and the render code; needs a C compiler) |
+| `test_shm_dir.py` | the folder WoW's frames go through is one of this user's own, and on Windows their shared memory is named after the run (`plugins/wowbg3_shm.h`, the one rule of the launcher and the render code; needs a C compiler) |
 | `test_release_contents.py` | what a release carries and leaves out: no developer-only code in the shipped tools, the python and server packs without what no install uses, no links, bg3le's debugger off, the crash report's masking, the removal texts |
+| `test_release_bg3le_lock.py` | a Linux release ships only the `libbg3le.so` `patches/bg3le/build.lock.json` pins: the builder stops on another, `build-all.sh` builds a stale one again; given a release zip or folder it checks that release's library |
 | `world_bridge.py`, `wow_arena.py`, `wow_stand.py`, `wow_vmap.py`, `wow_mpq.py` | world mode's ground squares from the server's map data |
 | `wow_places.py` | where each WoW map lies in the one BG3 level: three floors (Eastern Kingdoms, Kalimdor, every other map) |
 | `wow_docks.py` | WoW's ships and zeppelins as crossings between docks, from the server's game objects and the client's taxi paths; where to stand at a dock (`/wowbg3 cross`); `test_wow_docks.py` |
@@ -39,3 +40,4 @@ header. The tools' own folder constants are development defaults that `relenv.py
 | `wow_waypoints.py` | fast travel between WoW's flight points: the rules (`waypoints` in `settings.conf`); `test_wow_waypoints.py` checks them without a game; `prewarm` also cuts the squares a move lands on, into the player's own data folder (`WOW_CUT_CACHE`: Blizzard-derived, never shipped) |
 | `tavtex.py`, `bg3tex.py`, `bg3pak.py`, `bg3shade.py`, `bg3index.py` | textures for BG3's characters drawn inside WoW |
 | `wowcursor.py` | WoW's quest cursors for BG3 |
+| `test_cursor_lock.py` | `WowCursor.lua` against BG3's cursor rule (CursorOverrides is a lock, RequestedCursor the cursor shown) without a game (needs `lupa`) |

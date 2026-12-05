@@ -23,6 +23,9 @@
 
 #include "bg3le_plugin.h"
 #include "cursor.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #define VERSION "0.1.0"
 
@@ -48,12 +51,31 @@ static int data_root(add_fn add, get_fn get, char* out, size_t n) {
 
 BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* self) {
     host->describe(self, "wowbg3-early", VERSION);
-    add_fn add = (add_fn)dlsym(RTLD_DEFAULT, "bg3le_path_override_add");
-    get_fn get = (get_fn)dlsym(RTLD_DEFAULT, "bg3le_path_override_get");
-    if (add == NULL || get == NULL) {
-        host->warn(self, "wowbg3-early: bg3le has no path overrides; nothing done");
+#ifdef _WIN32
+    /* Windows: the plugin host has no engine path overrides yet, so part 1 (early-overrides.txt, which no mod file
+     * uses today) is not read; part 2, the cursors, starts here. The IO folder: $WOWBG3_IO, else data/io beside this
+     * plugin (Mods/WOW-BG3). */
+    {
+        char io[1024] = "";
+        const char* ioe = getenv("WOWBG3_IO");
+        if (ioe && *ioe) snprintf(io, sizeof io, "%s", ioe);
+        else {
+            HMODULE me = NULL;
+            char path[1024];
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)(void*)&bg3le_plugin_init, &me) && GetModuleFileNameA(me, path, sizeof path)) {
+                char* sl = strrchr(path, '\\');
+                if (sl) { *sl = 0; snprintf(io, sizeof io, "%.1000s/data/io", path); }
+            }
+        }
+        if (!io[0]) { host->warn(self, "wowbg3-early: no IO folder"); return 0; }
+        cursor_init(host, self, io);
+        host->log(self, "wowbg3-early %s: Windows, no engine path overrides in this host: early-overrides.txt not read", VERSION);
         return 0;
     }
+#endif
+    add_fn add = (add_fn)dlsym(RTLD_DEFAULT, "bg3le_path_override_add");
+    get_fn get = (get_fn)dlsym(RTLD_DEFAULT, "bg3le_path_override_get");
     /* The mod's IO folder (the Lua's Ext.IO wow-bg3/, bg3le patch 0012): $WOWBG3_IO, else data/io in this plugin's
      * folder (Mods/WOW-BG3, beside launcher.conf), else BG3's Mods/WOW-BG3/data/io. */
     char se[1024], conf[1100];
@@ -72,10 +94,19 @@ BG3LE_PLUGIN_EXPORT int bg3le_plugin_init(const bg3le_host* host, bg3le_plugin* 
     }
     if (!se[0]) {
         if (!home || !*home) { host->warn(self, "wowbg3-early: no HOME"); return 0; }
+#ifdef __APPLE__
+        snprintf(se, sizeof se, "%.900s/Documents/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data/io", home);
+#else
         snprintf(se, sizeof se, "%.900s/.local/share/Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/data/io", home);
+#endif
     }
     /* Part 2 (cursor.c): WoW's quest cursors when BG3's cursors already exist. */
     cursor_init(host, self, se);
+    /* Part 1 needs the host's engine path overrides (the cursors above do not). */
+    if (add == NULL || get == NULL) {
+        host->log(self, "wowbg3-early %s: this bg3le has no path overrides: early-overrides.txt not read", VERSION);
+        return 0;
+    }
     char list[1200];
     snprintf(list, sizeof list, "%s/early-overrides.txt", se);
     FILE* f = fopen(list, "r");

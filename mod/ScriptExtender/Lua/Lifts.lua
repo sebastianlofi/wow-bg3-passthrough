@@ -14,7 +14,7 @@
 -- ms, WoW xyz now, WoW xyz of the span's end, ms to it), seq again); link/lifts.json {Decks = {[entry] = {Radius,
 -- Floor}}} (world_bridge.py: each car's floor from its own collision model, metres; a lift without one is a door);
 -- link/world.json (Active, Centre: the mapping BG3 = Centre + (y, z, -x) * 0.9144).
--- A car keeps BG3's time, not the wall's (the maintainer, 2026-11-11: lifts are environment, they move on the environment's
+-- A car keeps BG3's time, not the wall's (the maintainer: lifts are environment, they move on the environment's
 -- turn and nobody is moved outside the turn order). BG3 does that to its own platforms: near a character in
 -- turn-based mode, in a fight or not, a platform stands while the game waits on a turn and moves six seconds' worth
 -- on the environment's turn (stock, measured). So the car's clock is run from here: while the car moves, from how far

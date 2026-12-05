@@ -1,0 +1,24 @@
+WOW-BG3 benilla patch 0148: no server-alert download in an offscreen run (on top of 0001-0147).
+
+The login screen's server alert is fetched over HTTP from the address the 1.12 client's GlueStrings give
+(SERVER_ALERT_URL), once per program start. An offscreen run under BG3 passes its login screen in a second and never
+draws it, yet made that request to the internet at every start; it no longer does. A run with its own window is as
+before.
+
+diff --git a/crates/benilla-app/src/ui_script/server_alert.rs b/crates/benilla-app/src/ui_script/server_alert.rs
+index a625eed3..a70501a8 100644
+--- a/crates/benilla-app/src/ui_script/server_alert.rs
++++ b/crates/benilla-app/src/ui_script/server_alert.rs
+@@ -492,9 +492,10 @@ pub(super) fn spawn_fetch(url: String) -> crossbeam_channel::Receiver<Option<Vec
+ }
+ 
+ /// Whether this run may touch the network or the desktop for the alert: not a test, and not a
+-/// capture or any other unattended run.
++/// capture or any other unattended run. WOW-BG3 (patch 0148): nor an offscreen run, whose login
++/// screen nobody sees; it reached out to the 1.12 client's alert address at every start.
+ pub(super) fn allowed() -> bool {
+-    !cfg!(test) && !crate::run_mode::unattended()
++    !cfg!(test) && !crate::run_mode::unattended() && !crate::wowbg3_offscreen::enabled()
+ }
+ 
+ /// Whether the first glue VM of the process has been seen: the reference initialises its glue

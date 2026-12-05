@@ -1,0 +1,24 @@
+# WOW-BG3 launcher, Windows: the WoW side as BG3's child processes (the format: release/launcher.conf.in).
+# The portable server (server/wowbg3_server.py, the same program on every system) with the release's python. Its
+# programs (mangosd, realmd, MariaDB) are not built for Windows yet: a Windows test build has no server/ folder, and
+# this child then fails to start (logged), as the coordinator's wait for it says.
+
+[server]
+exec = {home}/python/python.exe
+arg = -u
+arg = {home}/server/wowbg3_server.py
+arg = run
+arg = {wow}
+env = WOWBG3_SERVER_VAR={data}/server
+start = session
+grace = 30
+restarts = 3
+
+[coord]
+# The release coordinator with the python shipped in python\ (python.exe beside its Lib\).
+exec = {home}/python/python.exe
+arg = -u
+arg = {home}/tools/wowbg3-coord.py
+start = enabled
+grace = 14
+restarts = 3

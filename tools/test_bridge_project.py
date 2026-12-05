@@ -6,16 +6,18 @@ missing wow_arena.py. bridge_project is lifted out of wowbg3-coord.py, so none o
 
   python3 tools/test_bridge_project.py
 """
-import ast, os, tempfile, unittest
+import ast, os, sys, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import osproc  # noqa: E402  (bridge_project links through osproc.dir_link: a junction on Windows)
 
 
 def lift(shm, tools):
     tree = ast.parse((HERE / 'wowbg3-coord.py').read_text())
     keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'bridge_project']
-    ns = {'os': os, 'Path': Path, 'SHM': shm, 'TOOLS': tools}
+    ns = {'os': os, 'Path': Path, 'SHM': shm, 'TOOLS': tools, 'osproc': osproc}
     exec(compile(ast.Module(body=keep, type_ignores=[]), 'wowbg3-coord.py', 'exec'), ns)
     return ns['bridge_project']
 

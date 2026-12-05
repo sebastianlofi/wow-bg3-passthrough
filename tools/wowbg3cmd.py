@@ -105,7 +105,7 @@ def sql(query, db=''):
         # UTF-8 asked for, not left to the locale: started from BG3 there is none (Steam's runtime passes no LANG), the
         # client then answered in latin1, and a name with an accent (game_tele's "trépas") stopped every query of the
         # places table, the guardian's crossings among them (a play report: the Dream Visitor took no one to Durotar).
-        cmd = [str(p / 'mariadb/bin/mariadb'), '--socket=%s' % wowserver.db_socket(v), '-uroot', '-N', '-B',
+        cmd = [str(p / 'mariadb/bin/mariadb')] + wowserver.db_client_args(v) + ['-uroot', '-N', '-B',
                '--default-character-set=utf8mb4'] + ([db] if db else [])
         env = dict(os.environ, LD_LIBRARY_PATH=str(p / 'lib'), MYSQL_PWD=sec['ROOT_PASS'])
         r = subprocess.run(cmd, input=query, capture_output=True, text=True, encoding='utf-8', env=env)
@@ -567,7 +567,8 @@ def tele(ctx, args, at=None):
     else:
         raise Usage(TELE_USAGE)
 
-    # World mode must run, and not in a fight or at camp (asked first: Camp.lua freezes tav.bin there).
+    # World mode must run, and not at camp (asked first: Camp.lua freezes tav.bin there). In a BG3 fight the move
+    # goes: the mod ends the fight for the party as a flee does, then moves it (Party.lua).
     if at_camp(io):
         raise CmdError('tp: not from camp: leave camp first')
     # Right after a load world mode is still coming up: wait for it (bridge start and WoW login).
@@ -583,9 +584,6 @@ def tele(ctx, args, at=None):
         if wait == 60:
             raise CmdError('tp: world mode is not running')
         time.sleep(1)
-    raw = open(link / 'tav.bin', 'rb').read()
-    if len(raw) >= 44 and struct.unpack_from('<I', raw, 36)[0] & 1:
-        raise CmdError('tp: not during a BG3 fight')
 
     path = io / 'world-move.json'
     try:

@@ -1,0 +1,352 @@
+diff --git a/contrib/mmap/src/TerrainBuilder.cpp b/contrib/mmap/src/TerrainBuilder.cpp
+--- a/contrib/mmap/src/TerrainBuilder.cpp
++++ b/contrib/mmap/src/TerrainBuilder.cpp
+@@ -636,6 +636,7 @@ namespace MMAP
+         meshData.vmapFirstTriangle = meshData.solidTris.size() / 3;
+ 
+         /// Add models to terrain
++        float const coverReach = 5.0f;
+         for (uint32 i = 0; i < count; ++i)
+         {
+             ModelInstance& instance = models[i];
+@@ -814,11 +815,14 @@ namespace MMAP
+                 {
+                     float outDist = -1.0f;
+                     float inDist  = -1.0f;
+-                    if (it->IsUnderObject(v, up, isM2, &outDist, &inDist)) // up // inDist < outDist
++                    // Only a model less than 5.0y above the vertex counts (below), so the ray stops there: hits
++                    // farther up cannot change that answer (a nearer in-hit decides it, a nearer out-hit is still
++                    // found), and following an endless ray through the whole model was most of a WMO tile's time.
++                    if (it->IsUnderObject(v, up, isM2, &outDist, &inDist, coverReach)) // up // inDist < outDist
+                     {
+                         //if there are less than 5.0y between terrain and model then mark the terrain as unwalkable
+                         // several models/groups may cover this vertex - keep the closest one
+-                        if (inDist < 5.0f && (terrainInsideModelsVerts[t] < 0.0f || inDist < terrainInsideModelsVerts[t]))
++                        if (inDist < coverReach && (terrainInsideModelsVerts[t] < 0.0f || inDist < terrainInsideModelsVerts[t]))
+                             terrainInsideModelsVerts[t] = inDist;
+                     }
+                 }
+diff --git a/contrib/mmap/src/TileWorker.cpp b/contrib/mmap/src/TileWorker.cpp
+--- a/contrib/mmap/src/TileWorker.cpp
++++ b/contrib/mmap/src/TileWorker.cpp
+@@ -505,6 +505,113 @@ namespace MMAP
+         tileCfg.width = config.tileSize + config.borderSize * 2;
+         tileCfg.height = config.tileSize + config.borderSize * 2;
+ 
++        /// 3. Mark all triangles with correct flags:
++        // Can't use rcMarkWalkableTriangles. We need something really more specific.
++        // The trick is that we use different MaxClimb angle depending if:
++        // - We are on a terrain
++        // - We are on a model (WMO...)
++        // - Also we want to remove under-terrain triangles
++        unsigned char* areas = new unsigned char[tTriCount];
++        memset(areas, AREA_NONE, tTriCount * sizeof(unsigned char));
++        float norm[3];
++
++        // allow modifying walkable slopes using config.json
++        const float walkableSlopeAngleTerrain = config.walkableSlopeAngle;
++        // Custom parameter (not part of rcConfig)
++        const float walkableSlopeAngleVMaps = jsonTileConfig["walkableSlopeAngleVMaps"].get<float>();
++        // Player slope angle is fix (client side controlled)
++        const float playerClimbLimit = cosf(52.0f / 180.0f * RC_PI);
++        const float maxClimbLimitTerrain = cosf(walkableSlopeAngleTerrain / 180.0f * RC_PI);
++        const float maxClimbLimitVmaps = cosf(walkableSlopeAngleVMaps / 180.0f * RC_PI);
++
++        for (int i = 0; i < tTriCount; ++i)
++        {
++            const int* tri = &tTris[i * 3];
++            calcTriNormal(&tVerts[tri[0] * 3], &tVerts[tri[1] * 3], &tVerts[tri[2] * 3], norm);
++            bool terrain = meshData.IsTerrainTriangle(i);
++            // 3.1 Check if the face is walkable: different angle for different type of triangle
++            // NPCs, charges, ... can climb up to the HardLimit
++            // blinks, randomPosGenerator ... can climb up to playerClimbLimit
++            // With playerClimbLimit < HardLimit
++            float climbHardLimit = terrain ? maxClimbLimitTerrain : maxClimbLimitVmaps;
++            if (norm[1] > playerClimbLimit)
++                areas[i] = AREA_GROUND;
++            else if (norm[1] > climbHardLimit)
++                areas[i] = AREA_STEEP_SLOPE;
++            if (!terrain)
++            {
++                switch (areas[i])
++                {
++                case AREA_GROUND:
++                    areas[i] = AREA_GROUND_MODEL;
++                    break;
++                case AREA_STEEP_SLOPE:
++                    areas[i] = AREA_STEEP_SLOPE_MODEL;
++                    break;
++                }
++            }
++            // Now we remove underterrain triangles (actually set flags to 0)
++            // This prevents selecting wrong poly for a player in the server later.
++            if (!terrain && areas[i] && !quick)
++            {
++                // Get triangle corners (as usual, yzx positions)
++                // (actually we push these corners towards the center a bit to prevent collision with border models etc...)
++                float verts[9];
++                for (int c = 0; c < 3; ++c) // Corner
++                    for (int v = 0; v < 3; ++v) // Coordinate
++                        verts[3 * c + v] = (5 * tVerts[tri[c] * 3 + v] + tVerts[tri[(c + 1) % 3] * 3 + v] + tVerts[tri[(c + 2) % 3] * 3 + v]) / 7;
++                // A triangle is undermap if all corners are undermap
++
++                if (m_terrainBuilder->IsUnderMap(&verts[0]) && m_terrainBuilder->IsUnderMap(&verts[3]) && m_terrainBuilder->IsUnderMap(&verts[6]))
++                {
++                    areas[i] = AREA_NONE;
++                    continue;
++                }
++            }
++        }
++        // The marks above, the order the triangles are rasterized in and which sub-tiles each one touches depend only on
++        // the tile, so they are worked out once here. Before, every one of the TILES_PER_MAP^2 sub-tiles marked all the
++        // tile's triangles again (with the under-map ray tests) and sorted them all again, and the rasterizer then threw
++        // away the ones outside it: about 90% of a tile's time on WMO-heavy tiles (Northshire Abbey, 0 32 48).
++        // The output is the same: each sub-tile gets the same triangles in the same order (a superset of the ones whose
++        // box touches it; rasterizeTri still drops the rest), and the same area marks.
++        std::vector<int> solidOrder(tTriCount);
++        if (tTriCount)
++            rcSortTrianglesTopDown(tVerts, tTris, tTriCount, &solidOrder[0]);
++        std::vector<int> liquidOrder(lTriCount);
++        for (int i = 0; i < lTriCount; ++i)
++            liquidOrder[i] = i;
++        std::vector<std::vector<int>> solidBins(TILES_PER_MAP * TILES_PER_MAP), liquidBins(TILES_PER_MAP * TILES_PER_MAP);
++        {
++            // Sub-tile (x, y) covers origin + [x * step - border, (x + 1) * step + border] on each of the two flat axes.
++            float const step = float(config.tileSize * config.cs);
++            float const border = config.borderSize * config.cs;
++            float const slack = 0.05f; // far above float rounding at these coordinates (~0.001)
++            auto bin = [&](float const* verts, int const* tris, std::vector<int> const& order, std::vector<std::vector<int>>& bins)
++            {
++                for (int i : order)
++                {
++                    float lo[3], hi[3];
++                    rcVcopy(lo, &verts[tris[i * 3] * 3]);
++                    rcVcopy(hi, lo);
++                    for (int c = 1; c < 3; ++c)
++                    {
++                        rcVmin(lo, &verts[tris[i * 3 + c] * 3]);
++                        rcVmax(hi, &verts[tris[i * 3 + c] * 3]);
++                    }
++                    int const x0 = rcMax(0, (int)floorf((lo[0] - slack - border - config.bmin[0]) / step));
++                    int const x1 = rcMin(TILES_PER_MAP - 1, (int)floorf((hi[0] + slack + border - config.bmin[0]) / step));
++                    int const y0 = rcMax(0, (int)floorf((lo[2] - slack - border - config.bmin[2]) / step));
++                    int const y1 = rcMin(TILES_PER_MAP - 1, (int)floorf((hi[2] + slack + border - config.bmin[2]) / step));
++                    for (int y = y0; y <= y1; ++y)
++                        for (int x = x0; x <= x1; ++x)
++                            bins[x + y * TILES_PER_MAP].push_back(i);
++                }
++            };
++            bin(tVerts, tTris, solidOrder, solidBins);
++            bin(lVerts, lTris, liquidOrder, liquidBins);
++        }
++
+         // build all tiles
+         for (int y = 0; y < TILES_PER_MAP; ++y)
+         {
+@@ -541,75 +648,16 @@ namespace MMAP
+                     printf("%s Failed building liquids heightfield!            \n", tileString);
+                     continue;
+                 }
+-                rcRasterizeTriangles(m_rcContext, lVerts, lVertCount, lTris, lTriAreas, lTriCount, *liquidsTile.solid, 0);
+-
+-                /// 3. Mark all triangles with correct flags:
+-                // Can't use rcMarkWalkableTriangles. We need something really more specific.
+-                // The trick is that we use different MaxClimb angle depending if:
+-                // - We are on a terrain
+-                // - We are on a model (WMO...)
+-                // - Also we want to remove under-terrain triangles
+-                unsigned char* areas = new unsigned char[tTriCount];
+-                memset(areas, AREA_NONE, tTriCount * sizeof(unsigned char));
+-                float norm[3];
+-
+-                // allow modifying walkable slopes using config.json
+-                const float walkableSlopeAngleTerrain = config.walkableSlopeAngle;
+-                // Custom parameter (not part of rcConfig)
+-                const float walkableSlopeAngleVMaps = jsonTileConfig["walkableSlopeAngleVMaps"].get<float>();
+-                // Player slope angle is fix (client side controlled)
+-                const float playerClimbLimit = cosf(52.0f / 180.0f * RC_PI);
+-                const float maxClimbLimitTerrain = cosf(walkableSlopeAngleTerrain / 180.0f * RC_PI);
+-                const float maxClimbLimitVmaps = cosf(walkableSlopeAngleVMaps / 180.0f * RC_PI);
+-
+-                for (int i = 0; i < tTriCount; ++i)
+                 {
+-                    const int* tri = &tTris[i * 3];
+-                    calcTriNormal(&tVerts[tri[0] * 3], &tVerts[tri[1] * 3], &tVerts[tri[2] * 3], norm);
+-                    bool terrain = meshData.IsTerrainTriangle(i);
+-                    // 3.1 Check if the face is walkable: different angle for different type of triangle
+-                    // NPCs, charges, ... can climb up to the HardLimit
+-                    // blinks, randomPosGenerator ... can climb up to playerClimbLimit
+-                    // With playerClimbLimit < HardLimit
+-                    float climbHardLimit = terrain ? maxClimbLimitTerrain : maxClimbLimitVmaps;
+-                    if (norm[1] > playerClimbLimit)
+-                        areas[i] = AREA_GROUND;
+-                    else if (norm[1] > climbHardLimit)
+-                        areas[i] = AREA_STEEP_SLOPE;
+-                    if (!terrain)
+-                    {
+-                        switch (areas[i])
+-                        {
+-                        case AREA_GROUND:
+-                            areas[i] = AREA_GROUND_MODEL;
+-                            break;
+-                        case AREA_STEEP_SLOPE:
+-                            areas[i] = AREA_STEEP_SLOPE_MODEL;
+-                            break;
+-                        }
+-                    }
+-                    // Now we remove underterrain triangles (actually set flags to 0)
+-                    // This prevents selecting wrong poly for a player in the server later.
+-                    if (!terrain && areas[i] && !quick)
+-                    {
+-                        // Get triangle corners (as usual, yzx positions)
+-                        // (actually we push these corners towards the center a bit to prevent collision with border models etc...)
+-                        float verts[9];
+-                        for (int c = 0; c < 3; ++c) // Corner
+-                            for (int v = 0; v < 3; ++v) // Coordinate
+-                                verts[3 * c + v] = (5 * tVerts[tri[c] * 3 + v] + tVerts[tri[(c + 1) % 3] * 3 + v] + tVerts[tri[(c + 2) % 3] * 3 + v]) / 7;
+-                        // A triangle is undermap if all corners are undermap
+-
+-                        if (m_terrainBuilder->IsUnderMap(&verts[0]) && m_terrainBuilder->IsUnderMap(&verts[3]) && m_terrainBuilder->IsUnderMap(&verts[6]))
+-                        {
+-                            areas[i] = AREA_NONE;
+-                            continue;
+-                        }
+-                    }
++                    std::vector<int> const& mine = liquidBins[x + y * TILES_PER_MAP];
++                    rcRasterizeTrianglesInOrder(m_rcContext, lVerts, lTris, lTriAreas, mine.data(), (int)mine.size(), *liquidsTile.solid, 0);
+                 }
++
+                 /// 4. Every triangle is correctly marked now, we can rasterize everything
+-                SortAndRasterizeTriangles(m_rcContext, tVerts, tVertCount, tTris, areas, tTriCount, *tile.solid, 0);
+-                delete[] areas;
++                {
++                    std::vector<int> const& mine = solidBins[x + y * TILES_PER_MAP];
++                    rcRasterizeTrianglesInOrder(m_rcContext, tVerts, tTris, areas, mine.data(), (int)mine.size(), *tile.solid, 0);
++                }
+ 
+                 /// 5. Don't walk over too high Obstacles.
+                 // We can pass higher terrain obstacles, or model obstacles.
+@@ -702,6 +750,8 @@ namespace MMAP
+             }
+         }
+ 
++        delete[] areas;
++
+         // merge per tile poly and detail meshes
+         rcPolyMesh** pmmerge = new rcPolyMesh * [TILES_PER_MAP * TILES_PER_MAP];
+         rcPolyMeshDetail** dmmerge = new rcPolyMeshDetail * [TILES_PER_MAP * TILES_PER_MAP];
+diff --git a/dep/recastnavigation/Recast/Include/Recast.h b/dep/recastnavigation/Recast/Include/Recast.h
+--- a/dep/recastnavigation/Recast/Include/Recast.h
++++ b/dep/recastnavigation/Recast/Include/Recast.h
+@@ -889,6 +889,14 @@ bool SortAndRasterizeTriangles(rcContext* ctx, const float* verts, const int nv,
+ 	const int* tris, const unsigned char* areas, const int nt,
+ 	rcHeightfield& solid, const int flagMergeThr = 1);
+ 
++/// The order SortAndRasterizeTriangles rasterizes triangles in (highest first vertex first), written to order[0..nt).
++/// For a caller that rasterizes the same triangles into many heightfields: sort once, then rcRasterizeTrianglesInOrder.
++void rcSortTrianglesTopDown(const float* verts, const int* tris, const int nt, int* order);
++
++/// Rasterizes the triangles order[0..n) in that order (indices into tris and areas).
++bool rcRasterizeTrianglesInOrder(rcContext* ctx, const float* verts, const int* tris, const unsigned char* areas,
++	const int* order, const int n, rcHeightfield& solid, const int flagMergeThr = 1);
++
+ /// Rasterizes an indexed triangle mesh into the specified heightfield.
+ ///  @ingroup recast
+ ///  @param[in,out]	ctx			The build context to use during the operation.
+diff --git a/dep/recastnavigation/Recast/Source/RecastRasterization.cpp b/dep/recastnavigation/Recast/Source/RecastRasterization.cpp
+--- a/dep/recastnavigation/Recast/Source/RecastRasterization.cpp
++++ b/dep/recastnavigation/Recast/Source/RecastRasterization.cpp
+@@ -481,32 +481,29 @@ private:
+ /// Spans will only be added for triangles that overlap the heightfield grid.
+ ///
+ /// @see rcHeightfield
+-bool SortAndRasterizeTriangles(rcContext* ctx, const float* verts, const int /*nv*/,
+-	const int* tris, const unsigned char* areas, const int nt,
+-	rcHeightfield& solid, const int flagMergeThr)
++void rcSortTrianglesTopDown(const float* verts, const int* tris, const int nt, int* order)
+ {
+-	rcAssert(ctx);
++	for (int i = 0; i < nt; i++)
++		order[i] = i;
++	std::sort(order, order + nt, CompareFaces((const Face*)tris, verts));
++}
+ 
+-	rcTempVector<int> indices;
+-	indices.resize(nt);
+-	for (int i = 0; i < nt; i++) {
+-		indices[i] = i;
+-	}
+-	std::sort(indices.begin(), indices.end(), CompareFaces((const Face*)tris, verts));
++bool rcRasterizeTrianglesInOrder(rcContext* ctx, const float* verts, const int* tris, const unsigned char* areas,
++	const int* order, const int n, rcHeightfield& solid, const int flagMergeThr)
++{
++	rcAssert(ctx);
+ 
+ 	rcScopedTimer timer(ctx, RC_TIMER_RASTERIZE_TRIANGLES);
+ 
+ 	float const ics = 1.0f / solid.cs;
+ 	float const ich = 1.0f / solid.ch;
+-	// Rasterize triangles.
+-	for (int j = 0; j < nt; ++j)
++	for (int j = 0; j < n; ++j)
+ 	{
+-		int const i = indices[j];
++		int const i = order[j];
+ 		const float* v0 = &verts[tris[i * 3 + 0] * 3];
+ 		const float* v1 = &verts[tris[i * 3 + 1] * 3];
+ 		const float* v2 = &verts[tris[i * 3 + 2] * 3];
+ 
+-		// Rasterize.
+ 		if (!rasterizeTri(v0, v1, v2, areas[i], solid, solid.bmin, solid.bmax, solid.cs, ics, ich, flagMergeThr))
+ 		{
+ 			ctx->log(RC_LOG_ERROR, "rcRasterizeTriangles: Out of memory.");
+@@ -516,3 +513,15 @@ bool SortAndRasterizeTriangles(rcContext* ctx, const float* verts, const int /*n
+ 
+ 	return true;
+ }
++
++bool SortAndRasterizeTriangles(rcContext* ctx, const float* verts, const int /*nv*/,
++	const int* tris, const unsigned char* areas, const int nt,
++	rcHeightfield& solid, const int flagMergeThr)
++{
++	if (nt <= 0)
++		return true;
++	rcTempVector<int> indices;
++	indices.resize(nt);
++	rcSortTrianglesTopDown(verts, tris, nt, &indices[0]);
++	return rcRasterizeTrianglesInOrder(ctx, verts, tris, areas, &indices[0], nt, solid, flagMergeThr);
++}
+diff --git a/src/game/vmap/WorldModel.cpp b/src/game/vmap/WorldModel.cpp
+--- a/src/game/vmap/WorldModel.cpp
++++ b/src/game/vmap/WorldModel.cpp
+@@ -674,13 +674,13 @@ namespace VMAP
+         bool m2;
+     };
+ 
+-    bool GroupModel::IsUnderObject(Vector3 const& pos, Vector3 const& up, bool isM2, float* outDist, float* inDist) const
++    bool GroupModel::IsUnderObject(Vector3 const& pos, Vector3 const& up, bool isM2, float* outDist, float* inDist, float maxDist) const
+     {
+         // M2 models do not have bounds defined.
+         if (triangles.empty())
+             return false;
+         Vector3 rPos = pos;
+-        float dist = G3D::inf();
++        float dist = maxDist;
+         G3D::Ray rayUp(rPos, up);
+         GModelRayOrientedCallback callback(triangles, vertices, isM2);
+         meshTree.intersectRay(rayUp, callback, dist, false);
+diff --git a/src/game/vmap/WorldModel.h b/src/game/vmap/WorldModel.h
+--- a/src/game/vmap/WorldModel.h
++++ b/src/game/vmap/WorldModel.h
+@@ -87,7 +87,10 @@ namespace VMAP
+             void setLiquidData(WmoLiquid*& liquid) { iLiquid = liquid; liquid = nullptr; }
+             uint32 IntersectRay(G3D::Ray const& ray, float& distance, bool stopAtFirstHit, bool ignoreM2Model = false) const;
+             bool IsInsideObject(Vector3 const& pos, Vector3 const& up, float& z_dist) const;
+-            bool IsUnderObject(Vector3 const& pos, Vector3 const& up, bool isM2, float* outDist = nullptr, float* inDist = nullptr) const; // Use client triangles orientation. You can see bot->top through the floor.
++            // Use client triangles orientation. You can see bot->top through the floor.
++            // Only hits nearer than maxDist count (the ray stops there): a caller that only cares about near hits
++            // passes its own limit, which gives the same answer for those and skips the rest of the model.
++            bool IsUnderObject(Vector3 const& pos, Vector3 const& up, bool isM2, float* outDist = nullptr, float* inDist = nullptr, float maxDist = G3D::inf()) const;
+             bool GetLiquidLevel(Vector3 const& pos, float& liqHeight) const;
+             uint32 GetLiquidType() const;
+             bool writeToFile(FILE* wf);

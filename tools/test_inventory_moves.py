@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""test_inventory_moves.py: an item moved between the party's inventories stays where the player put it (the maintainer,
-2026-11-14: "changing items between inventories should be fully supported and should respect the placement within
+"""test_inventory_moves.py: an item moved between the party's inventories stays where the player put it (the maintainer:
+"changing items between inventories should be fully supported and should respect the placement within
 them"). Food moved to another member had been deleted with the giver's stack and made again where BG3 sends new food
 (the Camp Supply Sack), and a part split off a stack went back to its owner. Inventory.lua's onReplies, returnPiece and
 movePiece run as they are under a fake game (needs the `lupa` module).

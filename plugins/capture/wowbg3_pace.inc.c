@@ -81,32 +81,21 @@ static struct {
     int csv_left;
 } g_pace = {.m = PTHREAD_MUTEX_INITIALIZER, .lag = 1, .depth_est = 1};
 
-static __thread VkCommandBuffer t_pace_gcb;  // the G-buffer pass is being recorded into this
+static __thread wb_cmd t_pace_gcb;  // the G-buffer pass is being recorded into this
 static __thread int t_pace_done;
 
 // role_pass found BG3's G-buffer pass on `cb` (g_trace_lock held).
-static void pace_gbuffer(VkCommandBuffer cb) {
+static void pace_gbuffer(wb_cmd cb) {
     t_pace_gcb = cb;
     t_pace_done = 0;
 }
 
 // Set 0 binding 1 (BG3's view constants) as bound on this thread now, NULL when not mapped.
-static const uint8_t* pace_view_constants(uint32_t need) {
-    if (!t_set[0]) return NULL;
-    SetInfo* si = set_find(t_set[0]);
-    if (!si) return NULL;
-    DescSlot* sl = &si->slot[1];
-    if (!sl->res) return NULL;
-    uint64_t off = sl->off, left = 0;
-    const int at = set_dyn_at(t_set[0], si, 1);
-    if (at >= 0 && (uint32_t)at < t_ndyn[0] && at < 8) off += t_dyn[0][at];
-    const uint8_t* p = buf_cpu(sl->res, off, &left);
-    return p && left >= need ? p : NULL;
-}
+static const uint8_t* pace_view_constants(uint32_t need) { return host_slot_bytes(0, 0, 1, need); }
 
 // A graphics descriptor bind on `cb` (after the layer's own bookkeeping): the first one with the
 // view constants in the G-buffer pass gives this frame's eye, with Tav's root read at the same time.
-static void pace_bind(VkCommandBuffer cb) {
+static void pace_bind(wb_cmd cb) {
     if (cb != t_pace_gcb || t_pace_done || !g_cc.on) return;
     const uint8_t* p = pace_view_constants(112);
     if (!p) return;
@@ -152,14 +141,13 @@ static void pace_bind(VkCommandBuffer cb) {
 
 // Command buffers submitted in order (g_trace_lock held, from role_submit): a G-buffer sample
 // becomes pending; a final pass (it samples the HUD) makes the pending one the frame's.
-static void pace_submit(uint32_t n, const VkCommandBuffer* cbs) {
+static void pace_submit(uint32_t n, const wb_cmd* cbs) {
     pthread_mutex_lock(&g_pace.m);
     for (uint32_t i = 0; i < n; i++) {
         uint64_t h = (uint64_t)(uintptr_t)cbs[i];
         for (uint32_t k = 0; k < PACE_CBS; k++)
             if (g_pace.cbs[k].cb == h) { g_pace.pending = g_pace.cbs[k]; g_pace.pending_ok = 1; g_pace.cbs[k].cb = 0; break; }
-        CbRole* r = TABLE_FIND(g_cbrole, CBROLE_CAP, h, 0);
-        if (r && r->init && r->fin_ui && g_pace.pending_ok) { g_pace.framed = g_pace.pending; g_pace.framed_ok = 1; }
+        if (GPU->host_cmd_final(cbs[i]) && g_pace.pending_ok) { g_pace.framed = g_pace.pending; g_pace.framed_ok = 1; }
     }
     pthread_mutex_unlock(&g_pace.m);
 }
@@ -202,6 +190,7 @@ static int pace_match(const float eb[3], uint32_t* seq, float* err, float* err2)
 // (CLOCK_MONOTONIC s), present index u64, the BGC1 record read at this present (96 bytes, zeros
 // when torn or missing), its seq u32 (0 none), "TVC1".
 #define PACE_TRAILER 128
+static void tvc1_put(uint8_t* p, uint32_t frame, double t, uint64_t idx, const uint8_t cam[96], uint32_t seq);  // wowbg3_lock.inc.c
 static void pace_trailer(uint8_t* p, uint32_t frame) {
     uint8_t cam[96];
     int ok = pace_present_cam(cam);
@@ -226,13 +215,7 @@ static void pace_trailer(uint8_t* p, uint32_t frame) {
     { extern uint32_t g_lk_seq_; g_lk_seq_ = seq; }
     double t = now_ns() * 1e-9;
     uint64_t idx = g_req.presents;
-    memcpy(p, "TVC1", 4);
-    memcpy(p + 4, &frame, 4);
-    memcpy(p + 8, &t, 8);
-    memcpy(p + 16, &idx, 8);
-    memcpy(p + 24, cam, 96);
-    memcpy(p + 120, &seq, 4);
-    memcpy(p + 124, "TVC1", 4);
+    tvc1_put(p, frame, t, idx, cam, seq);
 }
 
 // The camera record whose eye is the frame's (BG3 metres -> WoW yards with world mode's mapping,
@@ -357,7 +340,7 @@ static void pace_before_compose(void) {
             uint64_t until = t0 + (uint64_t)g_cc.wait_us * 1000ull;
             struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
             while (!wr_have_cam(g_pace.want))
-                if (pthread_cond_timedwait(&g_wr.cv, &g_wr.m, &ts) != 0) break;
+                if (os_cond_wait_until(&g_wr.cv, &g_wr.m, &ts) != 0) break;
             g_pace.waited_ns = now_ns() - t0;
         }
         g_pace.post = wr_have_cam(g_pace.want);

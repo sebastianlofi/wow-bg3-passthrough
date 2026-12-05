@@ -1,0 +1,31 @@
+diff --git a/src/localization/localization.c b/src/localization/localization.c
+index b115224..1afddd9 100644
+--- a/src/localization/localization.c
++++ b/src/localization/localization.c
+@@ -350,6 +350,10 @@ const char* localization_get(const char *handle, const char *fallback) {
+     return s_result_buffer;
+ }
+ 
++// EAddFlags bit 2: replace an existing entry (behaviour read from the engine; the enum's names are not
++// in the binary next to their values).
++#define LOCA_ADD_REPLACE_EXISTING 0x4u
++
+ bool localization_set(const char *handle, const char *value) {
+     LOG_CORE_DEBUG("LOCA: UpdateTranslatedString called with handle='%s' value='%s'",
+                    handle ? handle : "(null)", value ? value : "(null)");
+@@ -397,9 +401,14 @@ bool localization_set(const char *handle, const char *value) {
+     };
+     size_t value_size = strlen(value);
+ 
++    // WOW-BG3 patch: EAddFlags bit 2 (replace). Without it the engine's AddTranslatedString
++    // returns an existing handle untouched (ls::TranslatedStringRepository::AddTranslatedString,
++    // 4.1.1.7631656: `tbz w25, #0x2` on the found-key path, then unlock and return), so updates of
++    // strings the game already has (the menu's copyright line, any loaded text) never took effect.
++    // Windows BG3SE's UpdateTranslatedString replaces; with bit 2 the engine does, under its own write lock.
+     s_loca.add_string_fn(
+         &output, s_loca.repo, &input, value, value_size,
+-        translated_pool, 0);
++        translated_pool, LOCA_ADD_REPLACE_EXISTING);
+ 
+     // The pool's storage handle in `output` resolves immediately; the input
+     // handle only becomes visible to TryGet on a later repository merge

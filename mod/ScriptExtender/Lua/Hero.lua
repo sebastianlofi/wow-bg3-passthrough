@@ -213,15 +213,16 @@ function M.Start(id)
     runId = id
     if client then return end
     local NewGame = Ext.Require("NewGame.lua")
-    local last, okSince, every, lastUuid = nil, nil, 30, nil
+    local last, okSince, every, lastUuid, isReady = nil, nil, 30, nil, false
     Ext.Events.Tick:Subscribe(function()
-        -- A change of hero reaches the file (and the client) within 15 ticks; the rest every 30.
-        if tick % 15 ~= 0 then return end
+        -- A change of hero reaches the file (and the client) within 15 ticks; the rest every 30. Until the session is
+        -- Ready it is looked at every 5 ticks: the WoW side starts on Ready, under the loading screen.
+        if tick % (isReady and 15 or 5) ~= 0 then return end
         -- A save (the autosave at a long rest's end, a quicksave) lasts under a second and the hero is still there.
         -- A file without it then read as no hero: the inventory bridge listed nobody, BG3's copies of what WoW holds went.
         if Ext.Utils.GetGameState() == "Save" then return end
         local now = Ext.Utils.GetGameState() == "Running" and M.Uuid() or nil
-        if tick % every ~= 0 and now == lastUuid then return end
+        if isReady and tick % every ~= 0 and now == lastUuid then return end
         lastUuid = now
         local running = Ext.Utils.GetGameState() == "Running"
         local info = running and heroInfo(runId) or {RunId = runId, Session = M.SESSION, Tick = tick, State = tostring(Ext.Utils.GetGameState())}
@@ -229,8 +230,10 @@ function M.Start(id)
         local ok = running and info.Uuid ~= nil and info.Region == M.REGION and info.InDialog == false
             and (not info.NewGame or NewGame.LevelStarted == M.REGION)
         if ok then okSince = okSince or tick else okSince = nil end
-        -- Ready after 3 s of all of the above (a dialog the intro skip had to stop, a load settling).
-        info.Ready = okSince ~= nil and tick - okSince >= 90
+        -- Ready after 3 s of all of the above in a new game (a dialog the intro skip had to stop). A loaded save has
+        -- no intro to skip: half a second of it, where it used to wait the same 3 s on every load.
+        info.Ready = okSince ~= nil and tick - okSince >= (info.NewGame and 90 or 15)
+        isReady = info.Ready
         local key = tostring(info.Uuid) .. tostring(info.Region) .. tostring(info.Ready) .. tostring(info.InDialog)
             .. tostring(info.PartyDialog)
         if key ~= last or tick % 300 == 0 then

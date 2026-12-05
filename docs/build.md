@@ -28,33 +28,34 @@ environment to change it:
 | `MARIADB_TAR` | `$WOWBG3_BUILD/dl/mariadb-11.4.8-...tar.gz` | the pinned MariaDB bintar |
 | `WOWBG3_SERVER_BUILD` | `$WOWBG3_BUILD/portable-build` | the server build and pack (`server/pins.sh`) |
 | `CARGO_BUILD_JOBS` | 2 | parallel rustc jobs (one can use 7 GB) |
-| `WOWBG3_VERSION` | `0.1.0` | the release version `build-all.sh` and `build-release.py` use when none is given |
+| `WOWBG3_VERSION` | `0.2.0` | the release version `build-all.sh` and `build-release.py` use when none is given |
 
 Missing upstream checkouts are cloned at the pinned commits; existing ones are checked against them.
 
 ## Everything at once
 
 ```
-release/build-all.sh 0.1.0
+release/build-all.sh 0.2.0
 ```
 
 It runs the steps below in order, skipping heavy parts that already exist (`REBUILD=1` redoes them),
-and writes `$WOWBG3_BUILD/dist/WOW-BG3-0.1.0.zip` and `WOW-BG3-0.1.0-sources.tar.gz` (without a version it
-builds 0.1.0, `WOWBG3_VERSION`). Publish both:
+and writes `$WOWBG3_BUILD/dist/WOW-BG3-0.2.0.zip` and `WOW-BG3-0.2.0-sources.tar.gz` (without a version it
+builds 0.2.0, `WOWBG3_VERSION`). Publish both:
 the sources archive carries the source of every GPL, LGPL and MPL part in the zip.
 
 ## The steps
 
 | Step | Script | Output (under `$WOWBG3_BUILD`) | Notes |
 |---|---|---|---|
-| bg3le | `patches/bg3le/build.sh` | `bg3le-sniper/bg3le/libbg3le.so` | also makes the sysroot and libc++ the plugins use, every object through `repro-cc.sh`; its sha256 should equal `library_sha256` in `patches/bg3le/build.lock.json` |
+| bg3le | `patches/bg3le/build.sh` | `bg3le-sniper/bg3le/libbg3le.so` | also makes the sysroot and libc++ the plugins use, every object through `repro-cc.sh`; its sha256 must equal `library_sha256` in `patches/bg3le/build.lock.json` (`build-all.sh` builds a stale one again, `build-release.py` refuses another) |
 | launcher plugin | `plugins/launcher/build.sh` | `wowbg3-launcher/wowbg3-launcher.so` | tests without BG3: `plugins/launcher/test.sh` |
 | main plugin | `plugins/build.sh` | `wowbg3-plugin/wowbg3.so` | |
 | render plugin | `plugins/render/build.sh` | `wowbg3-render/wowbg3_render.so` | |
 | quest cursor plugin | `plugins/early/build.sh` | `wowbg3-early/wowbg3-early.so` | |
 | fight bridge | `bridge/build.sh` | `link-target-sniper/release/wow-bg3-link` | tests: `cargo +1.98.1 test --locked` in `bridge/` |
 | benilla | `patches/benilla/build.sh` | `benilla-target-sniper-player/release/benilla` | the longest step (a large Rust and Bevy build) |
-| server | `server/build-portable.sh`, then `server/pack-portable.sh` | `portable-build/wowbg3-server/` | vmangos core with `patches/vmangos`, MariaDB 11.4.8; no SQL: the player's PC downloads it (`server/fetch-sql.py`, pins in `server/sql.lock`) |
+| server | `server/build-portable.sh`, then `server/pack-portable.sh` | `portable-build/wowbg3-server/` | vmangos core with `patches/vmangos`, MariaDB 11.4.8; no SQL in the pack; the database is the next row |
+| database pack | `release/make-sqlpack.py $WOWBG3_BUILD/sqlpack` | `sqlpack/` | vmangos' database from the sources pinned in `server/sql.lock` (the build's only download of data; about 24 MB); goes to `WOW-BG3/server/sqlpack` with its licence |
 | Python | `release/python/fetch.sh`, then `pack.sh` | `release/python/py/` | python-build-standalone 3.12 with numpy, Pillow, lz4, zstandard |
 | FastLZ | `tools/fastlz/build.sh` | `release/libfastlz.so` | |
 | licences | `release/licences/collect.py fetch texts sources` | `LICENSES/` (in the repository), `licences/sources/` | run `texts` again whenever a bundled part changes |

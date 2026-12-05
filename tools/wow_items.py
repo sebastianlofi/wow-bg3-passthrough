@@ -623,7 +623,8 @@ def main():
     ap.add_argument('--effects', action='store_true', help='map on-equip and on-use effects and random suffixes')
     args = ap.parse_args()
     if args.db:
-        args.db = ['sh', '-c', args.db]
+        import wowserver
+        args.db = wowserver.db_command(args.db)   # sh -c, or mariadb.exe through the pipe on Windows
     else:  # the source tree's test server (devserver.py); the release always names its own
         import wowserver
         args.db = wowserver.dev().DB_CMD

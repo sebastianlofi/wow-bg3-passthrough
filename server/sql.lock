@@ -1,12 +1,13 @@
-# The server's database SQL, fetched on the player's PC at the first start (server/fetch-sql.py), never shipped:
-# it describes WoW's world (creatures, items, quests, their texts) as the vmangos project publishes it.
+# The server's database SQL: vmangos' database as the vmangos project publishes it (GPL-2.0). The release carries
+# it as a pack (WOW-BG3/server/sqlpack, made by release/make-sqlpack.py from the sources below) and the first start
+# unpacks it on the player's PC (server/fetch-sql.py); nothing is downloaded there.
 #   the world database: vmangos' world dump of 14 June 2021 (brotalnia/database, the dump vmangos' own
-#   setup and the vmangos-deploy database image use), a 7z of one SQL file;
+#   setup and the vmangos-deploy database image use), a 7z of one SQL file, shipped as it is;
 #   the rest (characters, logon, logs and every migration since that dump): vmangos core's sql/ at the core
 #   commit the server is built from (release/build-env.sh VMANGOS_COMMIT), its migrations merged as its own
-#   sql/migrations/merge.sh does.
-# Every file made is checked against its sha256 below (the files the database image of the same core carries), so a
-# download that differs never reaches the database. KEY=VALUE, sourced by server/pins.sh, read by fetch-sql.py.
+#   sql/migrations/merge.sh does, shipped as vmangos-sql.tar.xz.
+# Every file is checked against its sha256 below when the pack is made, when it is unpacked, and by
+# tools/test_release_sqlpack.py on a built release. KEY=VALUE, sourced by server/pins.sh, read by fetch-sql.py.
 WORLD_DB_URL=https://raw.githubusercontent.com/brotalnia/database/fc4af4870578efa63b36824bfd48fca7933f7362/world_full_14_june_2021.7z
 WORLD_DB_SHA256=56040a3edecd9a9dabe328ba368f609933a2501a3ecabe68080892266f8c4212
 WORLD_DB_SIZE=16898241

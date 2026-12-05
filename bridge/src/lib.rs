@@ -4,6 +4,7 @@ pub mod fake;
 pub mod handoff;
 pub mod mailbox;
 pub mod mirror;
+pub mod private;
 pub mod turnhold;
 pub mod wire;
 pub use wire::{Endpoint, Error, Message, Role};

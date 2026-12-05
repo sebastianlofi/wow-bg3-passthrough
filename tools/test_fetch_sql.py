@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Tests of server/fetch-sql.py (the first start's database download): no network, no game data. A tiny 7z and a
-tiny core archive are made here; the real ones were checked on a PC against sql.lock's hashes."""
+"""Tests of server/fetch-sql.py (the first start unpacks the release's database pack) and of release/make-sqlpack.py
+(the build makes that pack): no network, no game data. A tiny 7z and a tiny core archive are made here; the real
+ones are checked against sql.lock's hashes when the pack is made."""
 import hashlib, importlib.util, io, lzma, struct, sys, tarfile, tempfile, urllib.error
 from pathlib import Path
 
@@ -54,133 +55,128 @@ def test_7z_lzma_and_lzma2():
             pass
 
 
-def core_tar(path, commit, files):
-    with tarfile.open(path, 'w:gz', format=tarfile.PAX_FORMAT, pax_headers={'comment': commit}) as t:
-        for name, body in files.items():
-            info = tarfile.TarInfo('core-%s/%s' % (commit, name))
-            info.size = len(body)
-            t.addfile(info, io.BytesIO(body))
-
-
-CORE = {'sql/characters.sql': b'-- chars\n', 'sql/logon.sql': b'-- logon\n', 'sql/logs.sql': b'-- logs\n',
-        # merge.sh: every *_NAME.sql, in sort order of the path, whatever order the archive has them in
-        'sql/migrations/20210620000000_world.sql': b'B\n', 'sql/migrations/20210515000000_world.sql': b'A\n',
-        'sql/migrations/20220101000000_characters.sql': b'C\n', 'sql/migrations/README': b'x',
-        'src/game/World.cpp': b'code'}
-
-
-def lock_for(d, world, commit='abc123'):
-    """A sql.lock for these files, as the real one pins the real ones."""
+def lock_for(world, rest):
+    """A sql.lock for these files, as the real one pins the real ones. rest: the pack's other files by path."""
     h = lambda b: hashlib.sha256(b).hexdigest()
     seven = make_7z(world)
     p = {'WORLD_DB_URL': 'https://example.invalid/db/world_full.7z', 'WORLD_DB_SHA256': h(seven), 'WORLD_DB_SIZE': str(len(seven)),
-         'CORE_SQL_URL': 'https://example.invalid/core.tar.gz', 'CORE_SQL_COMMIT': commit, 'CORE_SQL_SIZE': '0',
-         'SQL_SHA256_world': h(world), 'SQL_SHA256_characters': h(b'-- chars\n'), 'SQL_SHA256_logon': h(b'-- logon\n'),
-         'SQL_SHA256_logs': h(b'-- logs\n'), 'SQL_SHA256_world_updates': h(b'A\nB\n'), 'SQL_SHA256_characters_updates': h(b'C\n'),
-         'SQL_SHA256_logon_updates': h(b''), 'SQL_SHA256_logs_updates': h(b'')}
-    tar = Path(d) / 'served-core.tar.gz'
-    core_tar(tar, commit, CORE)
-    return p, {p['WORLD_DB_URL']: seven, p['CORE_SQL_URL']: tar.read_bytes()}
+         'CORE_SQL_URL': 'https://example.invalid/core.tar.gz', 'CORE_SQL_COMMIT': 'abc123', 'CORE_SQL_SIZE': '0',
+         'SQL_SHA256_world': h(world)}
+    for key, rel in f.OUTPUTS.items():
+        if key != 'world':
+            p['SQL_SHA256_' + key] = h(rest[rel])
+    return p, seven
 
 
-class Resp(io.BytesIO):
-    def __init__(self, body):
-        super().__init__(body)
-        self.headers = {'Content-Length': str(len(body))}
+REST = {'characters.sql': b'-- chars\n', 'logon.sql': b'-- logon\n', 'logs.sql': b'-- logs\n',
+        'migrations/world_db_updates.sql': b'A\nB\n', 'migrations/characters_db_updates.sql': b'C\n',
+        'migrations/logon_db_updates.sql': b'', 'migrations/logs_db_updates.sql': b''}
 
 
-def opener_for(served, calls):
-    def opener(req):
-        calls.append(req.full_url)
-        if req.full_url not in served:
-            raise urllib.error.URLError('Name or service not known')
-        return Resp(served[req.full_url])
-    return opener
+def pack_for(d, world, rest=REST, extra=None):
+    """A pack folder as release/make-sqlpack.py writes it, and its pins."""
+    p, seven = lock_for(world, rest)
+    pack = Path(d) / 'sqlpack'
+    pack.mkdir(exist_ok=True)
+    (pack / 'world_full.7z').write_bytes(seven)
+    with tarfile.open(pack / f.REST, 'w:xz') as t:
+        for name, body in sorted({**rest, **(extra or {})}.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            t.addfile(info, io.BytesIO(body))
+    return p, pack
 
 
-def test_fetch_makes_checked_sql_and_caches_downloads():
+def test_fetch_unpacks_checked_sql_from_the_pack():
     world = b'CREATE TABLE creature_template (entry int);\n' * 500
     with tempfile.TemporaryDirectory() as d:
-        p, served = lock_for(d, world)
-        calls, out, cache = [], Path(d) / 'sql', Path(d) / 'dl'
-        prog = f.Progress(str(Path(d) / 'progress'))
-        f.fetch(out, cache, prog, p, opener_for(served, calls))
+        p, pack = pack_for(d, world)
+        out = Path(d) / 'sql'
+        f.fetch(out, pack, f.Progress(str(Path(d) / 'progress')), p)
         assert (out / 'world.sql').read_bytes() == world
         assert (out / 'migrations/world_db_updates.sql').read_bytes() == b'A\nB\n'
         assert (out / 'migrations/characters_db_updates.sql').read_bytes() == b'C\n'
         assert (out / 'migrations/logs_db_updates.sql').read_bytes() == b''
         assert (out / '.complete').read_text().strip() == f.version(p)
-        assert len(calls) == 2 and (Path(d) / 'progress').is_file()
-        # Again (a first start that stopped after the downloads): no network needed.
-        f.fetch(Path(d) / 'sql2', cache, prog, p, opener_for({}, calls))
-        assert len(calls) == 2 and (Path(d) / 'sql2/world.sql').read_bytes() == world
+        assert (Path(d) / 'progress').is_file()
 
 
-def test_offline_is_a_clear_error():
+def test_a_missing_pack_is_a_clear_error():
     with tempfile.TemporaryDirectory() as d:
-        p, _ = lock_for(d, b'x')
+        p, pack = pack_for(d, b'x')
+        (pack / f.REST).unlink()
         try:
-            f.fetch(Path(d) / 'sql', Path(d) / 'dl', f.Progress(None), p, opener_for({}, []))
+            f.fetch(Path(d) / 'sql', pack, f.Progress(None), p)
             assert False
         except f.Failed as e:
-            assert e.code == 3 and 'internet' in str(e) and 'example.invalid' in str(e), e
+            assert e.code == 4 and f.REST in str(e) and 'Unpack the release again' in str(e), e
         assert not (Path(d) / 'sql/.complete').exists()
+        assert f.main(['fetch', str(Path(d) / 'sql'), '--pack', str(Path(d) / 'none'), '--error', str(Path(d) / 'err'),
+                       '--lock', str(ROOT / 'server/sql.lock')]) == 4
+        assert 'world database' in (Path(d) / 'err').read_text()
 
 
 def test_a_different_file_never_reaches_the_database():
     with tempfile.TemporaryDirectory() as d:
-        p, served = lock_for(d, b'right\n')
+        p, pack = pack_for(d, b'right\n')
         bad = dict(p, SQL_SHA256_world_updates='0' * 64)
         try:
-            f.fetch(Path(d) / 'sql', Path(d) / 'dl', f.Progress(None), bad, opener_for(served, []))
+            f.fetch(Path(d) / 'sql', pack, f.Progress(None), bad)
             assert False
         except f.Failed as e:
             assert e.code == 4 and 'world_db_updates' in str(e), e
         assert not (Path(d) / 'sql/.complete').exists()
-        # The core archive is set aside, so the next start downloads it again.
-        assert not list((Path(d) / 'dl').glob('vmangos-core-*.tar.gz'))
-        # A world dump that is not the pinned file.
-        served[p['WORLD_DB_URL']] = make_7z(b'other\n')
-        try:
-            f.fetch(Path(d) / 'sql3', Path(d) / 'dl3', f.Progress(None), p, opener_for(served, []))
-            assert False
-        except f.Failed as e:
-            assert e.code == 4 and 'not the pinned file' in str(e), e
-        # Another commit's archive.
-        p2, served2 = lock_for(d, b'right\n', commit='other')
-        served2[p2['CORE_SQL_URL']] = served[p['CORE_SQL_URL']]
-        try:
-            f.fetch(Path(d) / 'sql4', Path(d) / 'dl4', f.Progress(None), p2, opener_for(served2, []))
-            assert False
-        except f.Failed as e:
-            assert e.code == 4 and 'commit' in str(e), e
 
 
-def test_the_real_lock():
-    p = f.pins()
-    for k in ('WORLD_DB_URL', 'WORLD_DB_SHA256', 'CORE_SQL_URL', 'CORE_SQL_COMMIT'):
-        assert p.get(k), k
-    assert all(len(p['SQL_SHA256_' + k]) == 64 for k in f.OUTPUTS)
-    # Pinned to commits, never to a branch.
-    assert p['CORE_SQL_COMMIT'] in p['CORE_SQL_URL'] and '/master/' not in p['WORLD_DB_URL']
-    env = (ROOT / 'release/build-env.sh').read_text()
-    assert 'VMANGOS_COMMIT=%s' % p['CORE_SQL_COMMIT'] in env, 'the SQL is of the core the server is built from'
-    assert len(f.version(p)) == 16
-
-
-def test_feed_reports_progress():
+def test_only_the_expected_names_leave_the_tar():
     with tempfile.TemporaryDirectory() as d:
-        src = Path(d) / 'a.sql'
-        src.write_bytes(b'x' * (3 << 20))
-        out = io.BytesIO()
-        old = sys.stdout
-        sys.stdout = type('S', (), {'buffer': out})()
+        p, pack = pack_for(d, b'w\n', extra={'../outside.sql': b'no', 'other.txt': b'no'})
+        f.fetch(Path(d) / 'out/sql', pack, f.Progress(None), p)
+        assert not (Path(d) / 'out/outside.sql').exists() and not (Path(d) / 'out/sql/other.txt').exists()
+
+
+def test_the_build_merges_migrations_as_vmangos_does():
+    """release/make-sqlpack.py core_sql: every *_NAME.sql in sort order of its path, whatever the archive's order."""
+    spec = importlib.util.spec_from_file_location('make_sqlpack', str(ROOT / 'release/make-sqlpack.py'))
+    mk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mk)
+    core = {'sql/characters.sql': b'-- chars\n', 'sql/logon.sql': b'-- logon\n', 'sql/logs.sql': b'-- logs\n',
+            'sql/migrations/20210620000000_world.sql': b'B\n', 'sql/migrations/20210515000000_world.sql': b'A\n',
+            'sql/migrations/20220101000000_characters.sql': b'C\n', 'sql/migrations/README': b'x', 'src/game/World.cpp': b'code'}
+    with tempfile.TemporaryDirectory() as d:
+        tar = Path(d) / 'core.tar.gz'
+        with tarfile.open(tar, 'w:gz', format=tarfile.PAX_FORMAT, pax_headers={'comment': 'abc123'}) as t:
+            for name, body in core.items():
+                info = tarfile.TarInfo('core-abc123/%s' % name)
+                info.size = len(body)
+                t.addfile(info, io.BytesIO(body))
+        world = b'CREATE TABLE t (a int);\n'
+        p, seven = lock_for(world, REST)
+        served = {p['WORLD_DB_URL']: seven, p['CORE_SQL_URL']: tar.read_bytes()}
+
+        class Resp(io.BytesIO):
+            def __init__(self, body):
+                super().__init__(body)
+                self.headers = {'Content-Length': str(len(body))}
+        calls = []
+
+        def opener(req):
+            calls.append(req.full_url)
+            if req.full_url not in served:
+                raise urllib.error.URLError('Name or service not known')
+            return Resp(served[req.full_url])
+        mk.make(Path(d) / 'pack', Path(d) / 'dl', p, opener, say=lambda s: None)
+        assert len(calls) == 2
+        out = Path(d) / 'sql'
+        f.fetch(out, Path(d) / 'pack', f.Progress(None), p)
+        assert (out / 'migrations/world_db_updates.sql').read_bytes() == b'A\nB\n'
+        # again: the downloads are kept, no network needed; a wrong commit's archive is refused
+        mk.make(Path(d) / 'pack2', Path(d) / 'dl', p, lambda req: (_ for _ in ()).throw(AssertionError('network')), say=lambda s: None)
         try:
-            f.feed(src, 'Importing', f.Progress(str(Path(d) / 'p')))
-        finally:
-            sys.stdout = old
-        assert out.getvalue() == src.read_bytes()
-        assert (Path(d) / 'p').read_text().startswith('Importing: ')
+            mk.make(Path(d) / 'pack3', Path(d) / 'dl', dict(p, CORE_SQL_COMMIT='def456'), opener, say=lambda s: None)
+            assert False
+        except mk.Failed as e:     # the build's own load of fetch-sql.py
+            assert e.code == 4 and 'def456' in str(e), e
 
 
 if __name__ == '__main__':

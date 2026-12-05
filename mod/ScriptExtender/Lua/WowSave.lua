@@ -124,7 +124,10 @@ function M.Start(runId)
         local live = LIVE[state] == true
         local body = {RunId = runId, Session = Hero.SESSION, State = state, Loading = not live,
             Time = Ext.Utils.MonotonicTime(), SaveId = loadedId, NewGame = Ext.Require("NewGame.lua").Enabled(),
-            StandInsDropped = dropped and #dropped or nil}
+            StandInsDropped = dropped and #dropped or nil,
+            -- The loaded save's id has been looked up (SaveId holds it, or the save has none): the WoW side waits
+            -- for this before it starts, or it would start without the save's snapshot (lifecycle.py).
+            SaveLooked = M.SaveLooked == true}
         if state == "Running" then
             body.Members = members()
             local h = Hero.Uuid()
@@ -135,7 +138,7 @@ function M.Start(runId)
     Ext.Events.GameStateChanged:Subscribe(function(e)
         state = tostring(e.ToState)
         -- A load in this same Lua state: the session's knowledge starts over (Hero.lua makes a new token).
-        if state == "LoadSession" then known, loadedId, dropped, chars = nil, nil, nil, {} end
+        if state == "LoadSession" then known, loadedId, dropped, chars = nil, nil, nil, {}; M.SaveLooked = false end
         if state == "Save" then
             local id = string.format("%x%04x", math.floor(Ext.Utils.MonotonicTime()), math.random(0, 0xffff))
             for _, u in ipairs(players()) do setVar(u, VAR, id) end
@@ -150,7 +153,9 @@ function M.Start(runId)
     local crashTold, serverTold = nil, nil
     Ext.Events.Tick:Subscribe(function()
         ticks = ticks + 1
-        if ticks % 30 ~= 0 then return end
+        -- Every 5 ticks until the loaded save's id has been looked up (the WoW side's start waits for it, under the
+        -- loading screen), every 30 after.
+        if ticks % (M.SaveLooked and 30 or 5) ~= 0 then return end
         state = tostring(Ext.Utils.GetGameState())
         if state == "Running" then
             -- The loaded save's id (the host character's variable), once per session.
@@ -159,6 +164,10 @@ function M.Start(runId)
             if id and id ~= known then
                 known, loadedId = id, id
                 request("restore", id)
+                M.SaveLooked = true
+                status()
+            elseif host and not M.SaveLooked then
+                M.SaveLooked = true
                 status()
             end
             -- Stand-ins a mid-fight save carried: once per session, before world mode starts.
@@ -188,7 +197,7 @@ function M.Start(runId)
                     pcall(Osi.OpenMessageBox, host, "WOW-BG3's WoW side crashed. To help fix it, send this one file on GitHub:\n" .. c.Path)
                 end
             end
-            -- The WoW server's first start failed (no internet for its database download, say): wowbg3-coord.py says why.
+            -- The WoW server's first start failed (no WoW files where the release expects them, say): wowbg3-coord.py says why.
             local e = readJson("wow-bg3/server-error.json")
             if e and e.RunId == runId and type(e.Text) == "string" and e.Text ~= serverTold then
                 serverTold = e.Text
@@ -198,7 +207,7 @@ function M.Start(runId)
                 end
             end
         end
-        if ticks % 60 == 0 or not LIVE[state] then status() end
+        if ticks % 30 == 0 and (ticks % 60 == 0 or not LIVE[state]) then status() end
     end)
     status()
     -- Death, BG3 rules (Death.lua): started with save sync, its watcher is the same tool.

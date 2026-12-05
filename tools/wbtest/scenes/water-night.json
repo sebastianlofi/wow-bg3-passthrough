@@ -1,0 +1,55 @@
+{
+ "name": "water-night",
+ "title": "Water at night",
+ "tiers": [
+  1,
+  2
+ ],
+ "setup": {
+  "place": "elwynn 54.5 68.4",
+  "time": "00:30",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "face_wow": [
+    -9509.9,
+    -344.2
+   ]
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "why_place": "Crystal Lake's south shore, 6 yd from deep water, the camera turned to face the lake (found from the server movement map: its water polygons); the named place CrystalLake stood on the shore with the camera facing land"
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Water at night"
+}

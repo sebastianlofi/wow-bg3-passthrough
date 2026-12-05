@@ -1,0 +1,71 @@
+{
+ "name": "hdr-load",
+ "title": "HDR on from the load",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "options": {
+   "hdr": "on"
+  }
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98,
+  "counts": {
+   "ground.no_framebuffer": {
+    "max": 0
+   },
+   "wdbloom.refused": {
+    "max": 0
+   },
+   "fxbg.retire_full": {
+    "max": 0
+   },
+   "compose.not_composited": {
+    "max": 0
+   }
+  }
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Bare ground by day with HDR on since BG3 started",
+ "skip_on": [
+  "linux"
+ ],
+ "reference": "own"
+}

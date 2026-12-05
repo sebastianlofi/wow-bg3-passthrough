@@ -1,0 +1,14 @@
+--- a/include/bg3le_plugin.h
++++ b/include/bg3le_plugin.h
+@@ -27,7 +27,11 @@
+ #define BG3LE_PLUGIN_ABI 1
+ 
+ /* Marks bg3le_plugin_init exported when building with -fvisibility=hidden. */
++#ifdef _WIN32
++#define BG3LE_PLUGIN_EXPORT __declspec(dllexport)  /* a DLL exports by name only what is marked */
++#else
+ #define BG3LE_PLUGIN_EXPORT __attribute__((visibility("default")))
++#endif
+ 
+ typedef union SDL_Event SDL_Event;
+ 

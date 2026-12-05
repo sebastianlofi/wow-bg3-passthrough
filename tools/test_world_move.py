@@ -242,7 +242,7 @@ class Move(Base):
             def start(self, at):
                 self.at = at
                 started.append(at)
-        with mock.patch.object(B, 'tav_flags', lambda *_: 0), mock.patch.object(B, 'camp_state', lambda *_: False), \
+        with mock.patch.object(B, 'camp_state', lambda *_: False), \
                 mock.patch.object(B, 'move_cover', lambda *_: None), mock.patch.object(B.wow_arena, 'Terrain', lambda *_: Flat()), \
                 mock.patch.object(B, 'World', New):
             result = w.move(m)
@@ -269,8 +269,21 @@ class Move(Base):
         result, started, answer = self.run_move(self.request())
         self.assertIsNot(result, self.w)
         self.assertEqual([a for a, _ in self.w.sent], ['Jump', 'Stop'])
+        # The Stop of a move asked for: the party leaves its BG3 fights first, as a flee does (WorldMode.lua Stop).
+        self.assertEqual(self.w.sent[1][1], {'LeaveFight': True})
         self.assertEqual(started, [TARGET])
         self.assertEqual(self.w.at, (0.0, 0.0, 100.0))     # the jump left the session as it was
+
+    def test_a_move_asked_for_in_a_fight_goes(self):
+        """Travel always works (the maintainer's choice): the bridge refuses nothing for a fight and reads no fight
+        flag. The mod ends the fight for the party as a flee does and then moves it (Party.lua's Move; test_party_move.py).
+        tav.bin says "in a fight" here, as it would."""
+        (self.tmp / 'link/tav.bin').write_bytes(struct.pack('<4sIfffffffII', b'TAV1', 5, 0, 0, 0, 0, 0, 0, 0.0, 1, 5))
+        result, started, answer = self.run_move(self.request())
+        self.assertIs(result, self.w)
+        self.assertEqual([a for a, _ in self.w.sent], ['Jump'])
+        self.assertTrue(answer['OK'])
+        self.assertFalse(hasattr(B, 'tav_flags'))   # nothing of the bridge judges a move by the client's fight flag
 
     def test_a_place_under_the_terrain_is_no_jump(self):
         # The city inside the mountain: its squares are cut for its own floors, the ones held are the mountain's.
@@ -324,12 +337,15 @@ class ArenaWait(unittest.TestCase):
     def setUp(self):
         self.L = L = lupa.LuaRuntime(unpack_returned_tuples=True)
         L.execute(r'''
-          files, ticks, runId = {}, 0, "run"
+          files, ticks, runId, clock, logged = {}, 0, "run", 0, {}
+          modules = {}
           Ext = {IO = {LoadFile = function(n) return files[n] end, SaveFile = function(n, v) files[n] = v end},
                  Json = {Parse = function(v) return load("return " .. v)() end,
                          Stringify = function(t) return string.format("{RunId = %q, Sequence = %d, Action = %q}",
                              t.RunId, t.Sequence, t.Action) end},
-                 Require = function() return {} end, IsClient = function() return true end}
+                 Utils = {MonotonicTime = function() return clock end},
+                 Log = {Print = function(s) logged[#logged + 1] = s end},
+                 Require = function(n) return modules[n] or {} end, IsClient = function() return true end}
           function readJson(name)
             local raw = Ext.IO.LoadFile("wow-bg3/" .. name)
             if not raw then return nil end
@@ -339,6 +355,7 @@ class ArenaWait(unittest.TestCase):
           function answer(side, seq) files["wow-bg3/arena-" .. side .. "-result.json"] =
               string.format("{RunId = 'run', Sequence = %d, OK = true, Value = %q}", seq, side) end
         ''')
+        L.execute('modules["Results.lua"] = (function() ' + (LUA / 'Results.lua').read_text() + ' end)()')
         arena_text = (LUA / 'Arena.lua').read_text()
         i = arena_text.index('M.ClientOnly = ')
         L.execute('Arena = {}; ' + arena_text[i:arena_text.index('\n\n', i)].replace('M.ClientOnly', 'Arena.ClientOnly'))
@@ -346,17 +363,21 @@ class ArenaWait(unittest.TestCase):
         body = text[text.index('    local function command(stem, c, results)'):text.index('    local function standIn(c)')]
         L.execute('function make()\n' + body + '\nreturn arena end\narena = make()')
 
-    def run_arena(self, action, sides):
+    def run_arena(self, action, sides, ms_per_tick=100, late=None):
+        """Runs arena({Action = action}) one tick at a time, the clock moving ms_per_tick a tick; `sides` answer at
+        once, `late` (side, tick) answers at that tick."""
         L = self.L
         L.globals().action = action
         L.execute('co = coroutine.create(function() return arena({Action = action}) end); ok, value = coroutine.resume(co)')
         seq = L.eval('readJson("arena-command.json").Sequence')
         for side in sides:
             L.globals().answer(side, seq)
-        for _ in range(400):
+        for tick in range(1, 5000):
             if L.eval('coroutine.status(co)') == 'dead':
                 break
-            L.execute('ticks = ticks + 1; ok, value = coroutine.resume(co)')
+            if late and tick == late[1]:
+                L.globals().answer(late[0], seq)
+            L.execute('ticks = ticks + 1; clock = clock + %d; ok, value = coroutine.resume(co)' % ms_per_tick)
         return L.eval('ok'), L.eval('value')
 
     def test_lead_waits_for_the_client_alone(self):
@@ -367,7 +388,29 @@ class ArenaWait(unittest.TestCase):
         ok, why = self.run_arena('Place', ['client'])
         self.assertFalse(ok)
         self.assertIn('no result', why)
+        self.assertIn("the server's never came", why)
+        self.assertIn("the client's after 0.10 s", why)  # read on the tick after it was written
         self.assertEqual(self.run_arena('Place', ['client', 'server']), (True, 'server'))
+
+    def test_the_wait_is_wall_time_not_this_sides_ticks(self):
+        """0.2.0.4 on a Mac: under BG3's loading screen the client ticks fast while the server's tick stood 6 s
+        (Inventory.lua), and Start failed "Limits: no result" after 300 client ticks. A server answer 6 s late at
+        150 client ticks a second is an answer; it is logged as late, with whose."""
+        ok, value = self.run_arena('Limits', ['client'], ms_per_tick=7, late=('server', 900))
+        self.assertEqual((ok, value), (True, 'server'))
+        logged = list(self.L.globals().logged.values())
+        self.assertEqual(len(logged), 1, logged)
+        self.assertIn("late answer, Limits #1: the server's after 6.3", logged[0])
+        self.assertIn("the client's after 0.01 s", logged[0])
+        # and an answer in time is not logged
+        self.assertEqual(self.run_arena('Limits', ['client', 'server'], ms_per_tick=7), (True, 'server'))
+        self.assertEqual(len(list(self.L.globals().logged.values())), 1)
+
+    def test_a_side_that_never_answers_fails_after_the_wait(self):
+        ok, why = self.run_arena('Limits', ['client'], ms_per_tick=7)
+        self.assertFalse(ok)
+        self.assertTrue(why.startswith('Limits: no result: Limits #1: '), why)
+        self.assertIn('30.0 s and 4286 ticks of this side waited', why)
 
 
 @unittest.skipIf(lupa is None, 'needs the lupa module')

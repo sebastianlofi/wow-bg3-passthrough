@@ -1,0 +1,60 @@
+--- a/src/vulkan_forward.cpp
++++ b/src/vulkan_forward.cpp
+@@ -46,6 +46,17 @@
+ #include "detour_interpose.h"
+ #include "log.h"
+ 
++// The loader's file, and the function behind one of this file's own names. On Linux the forwarders are exported
++// symbols that stand in front of the loader's, so "the next one" is asked of the dynamic linker; on Windows nothing
++// stands in front of a DLL's exports (the host hands the forwarders out itself), so the loader's export is it.
++#ifdef _WIN32
++#define BG3LE_VULKAN_LOADER "vulkan-1.dll"
++#define BG3LE_NEXT_SYMBOL(name) (static_cast<void*>(nullptr))
++#else
++#define BG3LE_VULKAN_LOADER "libvulkan.so.1"
++#define BG3LE_NEXT_SYMBOL(name) (::dlsym(RTLD_NEXT, name))
++#endif
++
+ namespace bg3le {
+ 
+ void imgui_overlay_start();
+@@ -68,8 +79,8 @@
+ // loader in yet, and a null here would turn a forwarder into a crash.
+ void* loader() {
+     static void* handle = [] () -> void* {
+-        void* h = ::dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
+-        if (h == nullptr) h = ::dlopen("libvulkan.so.1", RTLD_LAZY);
++        void* h = ::dlopen(BG3LE_VULKAN_LOADER, RTLD_LAZY | RTLD_NOLOAD);
++        if (h == nullptr) h = ::dlopen(BG3LE_VULKAN_LOADER, RTLD_LAZY);
+         return h;
+     }();
+     return handle;
+@@ -77,7 +88,7 @@
+ 
+ template <typename Fn>
+ Fn real(char const* name) {
+-    if (void* next = ::dlsym(RTLD_NEXT, name)) return (Fn)next;
++    if (void* next = BG3LE_NEXT_SYMBOL(name)) return (Fn)next;
+     if (void* h = loader()) {
+         if (void* found = ::dlsym(h, name)) return (Fn)found;
+     }
+@@ -332,7 +343,7 @@
+     done = true;
+ 
+     for (Entry const& e : kEntries) {
+-        void* real_one = ::dlsym(RTLD_NEXT, e.Name);
++        void* real_one = BG3LE_NEXT_SYMBOL(e.Name);
+         if (real_one == nullptr && loader() != nullptr) {
+             real_one = ::dlsym(loader(), e.Name);
+         }
+@@ -393,8 +404,8 @@
+ 
+ template <typename Fn>
+ Fn rec_real(char const* name) {
+-    if (void* next = ::dlsym(RTLD_NEXT, name)) return (Fn)next;
+-    if (void* h = ::dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD)) {
++    if (void* next = BG3LE_NEXT_SYMBOL(name)) return (Fn)next;
++    if (void* h = ::dlopen(BG3LE_VULKAN_LOADER, RTLD_LAZY | RTLD_NOLOAD)) {
+         if (void* found = ::dlsym(h, name)) return (Fn)found;
+     }
+     return nullptr;

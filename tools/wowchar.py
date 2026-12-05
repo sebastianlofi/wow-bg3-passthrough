@@ -3,7 +3,7 @@
 
 Race decides start zone and side, class follows the BG3 class where vanilla allows the pair.
 Mapping (the plug-and-play-plan notes, "More decisions"):
-  Human, Half-Elf -> Human     Elf -> Night Elf     Dwarf -> Dwarf     Gnome, Halfling -> Gnome (the maintainer, 2026-11-14)
+  Human, Half-Elf -> Human     Elf -> Night Elf     Dwarf -> Dwarf     Gnome, Halfling -> Gnome (the maintainer's choice)
   Half-Orc -> Orc      Githyanki -> Troll      Tiefling, Drow -> Undead      Dragonborn -> Tauren
   Barbarian, Fighter, Monk -> Warrior; Ranger -> Hunter; Rogue, Bard -> Rogue; Cleric -> Priest;
   Wizard, Sorcerer -> Mage; Warlock -> Warlock; Druid -> Druid; Paladin -> Paladin;

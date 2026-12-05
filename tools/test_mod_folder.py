@@ -72,7 +72,8 @@ def test_relenv_points_every_tool_whose_default_is_harness_a():
 def test_the_launcher_and_plugins_name_the_mods_own_folder():
     launcher = (ROOT / 'plugins/launcher/wowbg3_launcher.c').read_text()
     assert '"%s/data", g_home' in launcher and '"%s/io", g_data' in launcher and 'add("wow-bg3", g_io)' in launcher
-    capture = (ROOT / 'plugins/capture/wowbg3_capture.c').read_text()
+    # The render plugin's folder rules live in wowbg3_base.inc.c (included by wowbg3_capture.c on every system).
+    capture = (ROOT / 'plugins/capture/wowbg3_base.inc.c').read_text()
     assert 'Mods/WOW-BG3/data' in capture and '"%s/io", data' in capture
     assert '/data/io' in (ROOT / 'plugins/early/wowbg3_early.c').read_text()
     assert '/data/io/' in (ROOT / 'plugins/wowbg3_plugin.cpp').read_text()
@@ -86,7 +87,10 @@ def test_the_server_runs_from_a_folder_with_spaces_and_a_deep_path():
     srv = (ROOT / 'server/wowbg3-server.sh').read_text()
     assert '(cd "$V" && "$mdb_rel/scripts/mariadb-install-db"' in srv and '--datadir=./db' in srv
     assert 'case "$ROOT$V" in' in srv
-    assert '[ "${#SOCK}" -gt 100 ]' in srv and 'echo "$SOCK" > "$RUN/socket"' in srv
+    # Every socket file (MariaDB's, the world and logon servers') takes the short-folder rule when var/ is deep.
+    assert '[ "${#s}" -gt 100 ]' in srv and 'echo "$SOCK" > "$RUN/socket"' in srv
+    for name in ('mariadb', 'world', 'auth'):
+        assert '"$(sock_path %s)"' % name in srv, name
     start = srv[srv.index('\nstart() {'):]
     assert start.index('"DataDir=') < start.index('bin/mangosd'), 'the folders are set at every start'
     import importlib.util, sys, tempfile

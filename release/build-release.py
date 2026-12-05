@@ -9,7 +9,7 @@ Output in OUT/WOW-BG3-VERSION/ and OUT/WOW-BG3-VERSION.zip:
                   benilla, AddOns/WowBg3Layout), tools/ (the coordinator wowbg3-coord.py and the tools it
                   runs: link/tools/*.py, server/tools/world-console.py, bin/wow-bg3-link),
                   WoW/ (empty: the player's own WoW 1.12.1 files), NOTICES/ (licence texts)
-  README.md       the repository's README.md (one file for GitHub and the zip, the maintainer 2026-11-14), with the
+  README.md       the repository's README.md (one file for GitHub and the zip, the maintainer's choice), with the
                   docs/ pages and LICENSE it links to, so its links work offline
   THIRD-PARTY-NOTICES.md, MANIFEST.txt (sha256 of every file)
 
@@ -20,19 +20,34 @@ Output in OUT/WOW-BG3-VERSION/ and OUT/WOW-BG3-VERSION.zip:
   packed copy. Defaults for the built parts are under WOWBG3_BUILD (release/build-env.sh).
   --version defaults to WOWBG3_VERSION, else RELEASE_VERSION (0.1.0, the public release); a test build
   can pass its own N.N.N.N build number.
+  --platform macos: the macOS build (docs: release/mac/README-player.md). The same folder with the Mac builds of the
+      parts: the plugins as .dylib files (the pak lists them by their .so names, bg3le loads the file that ends as
+      the system's libraries do), libbg3le.dylib with release/mac/install.py, install.sh and
+      wowbg3-steam-launch.sh, the server pack of release/mac/pack-server.sh. Output WOW-BG3-VERSION-macos.
+  --platform windows: the Windows build (docs/build-windows.md; the server pack is server/build-windows.sh's). The plugins as .dll files (the pak lists them by their .so names, the host loads the .dll of each), the
+      plugin host wowbg3_host.dll beside them (--host), and install-windows/ with release/win/install.py, the loader
+      version.dll (--loader) and extender.json (the Script Extender version this build is made for, --extender-version).
+      No bg3le: Windows BG3 keeps the stock Script Extender. Output WOW-BG3-VERSION-windows.
   --source NAME=DIR (repeatable): DIR goes into OUT/WOW-BG3-VERSION-sources.tar.gz as NAME/, the
       corresponding source of the GPL parts; patches/ and the build scripts are always added.
 
-No game files: nothing from WoW, BG3 or server data goes in, and nothing made from them (check_no_game_data
-refuses a build that has any). The server's database SQL and the mobs' abilities are made on the player's PC at
-the first start: server/fetch-sql.py downloads the SQL from vmangos' public sources (server/sql.lock), and the
-coordinator builds the abilities from that database and the player's client. --server and --benilla are the
+No game files: nothing from WoW or BG3 goes in, and nothing made from the player's files (check_no_game_data
+refuses a build that has any). The one database the release carries is vmangos' own (GPL-2.0), twice: ready made,
+as --dbpack names it (MariaDB's data folder after the import, made by server/wowbg3-server.sh dbpack; it goes to
+server/dbpack with its source note and licence, and a first start unpacks it in seconds where the import took
+about 90 s of the first loading screen; the same pack format and unpacker in the Linux, Windows and macOS releases), and as its SQL, the pack --sqlpack names (release/make-sqlpack.py makes it
+from the sources pinned in server/sql.lock; server/sqlpack with its licence and source note): the ready-made
+folder's source, and what a first start imports with server/fetch-sql.py when a release has no ready-made one.
+No network either way. The mobs' abilities are built on the player's PC from that database and the player's client. --server and --benilla are the
 server pack (server/pack-portable.sh) and benilla's player build (patches/benilla/build.sh) for the
 Steam runtime (sniper); their licence texts are in LICENSES/. Without --allow-missing a
 missing part is an error; with it the part is listed as missing in MANIFEST.txt (test builds only).
+A Linux release's bg3le/libbg3le.so must be the build patches/bg3le/build.lock.json pins (library_sha256); any
+other counts as missing.
 """
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -58,7 +73,7 @@ FOLDER = "WOWBG3"          # the release module's folder (and ModTable)
 LAUNCHER = "wowbg3-launcher.so"
 PLUGIN = "wowbg3.so"
 # The tools the coordinator runs (tools/relenv.py points them at the player's folders).
-TOOLS = ["lifecycle.py", "colour_table.py", "crashreport.py", "wowsave.py", "wowchar.py", "wowserver.py", "world_bridge.py", "wow_arena.py", "wow_stand.py", "wow_waypoints.py",
+TOOLS = ["lifecycle.py", "osproc.py", "colour_table.py", "crashreport.py", "wowsave.py", "wowchar.py", "wowserver.py", "world_bridge.py", "wow_arena.py", "tile_parts.py", "wow_stand.py", "wow_waypoints.py",
          "wow_places.py", "wow_docks.py", "wow_lifts.py", "wow_lift_platforms.py", "wowbg3_level.py", "wow_vmap.py", "wow_mpq.py", "inventory_bridge.py", "wowlevel.py", "wow_items.py", "wow_items_rules.json"]
 TOOLS_LATER = ["wowaccount.py", "wowbg3-chatcmd.py", "wowbg3cmd.py",  # playthrough accounts, chat commands
                "tavtex.py", "bg3tex.py", "bg3pak.py", "bg3shade.py", "bg3index.py",  # Tav's textures (with --python)
@@ -142,8 +157,19 @@ def pak_files(version: str, native_plugins, release=()):
     for p in sorted((MOD_SRC / f"Public/{FOLDER}/Stats/Generated/Data").glob("*.txt")):
         files.append((f"Public/{FOLDER}/Stats/Generated/Data/{p.name}", p.read_bytes()))
     files += level_files()
+    files += atlas_files()
     files.append((f"Mods/{FOLDER}/ScriptExtender/Lua/{VERSION_LUA}", version_lua(version, build_id(files, release))))
     return files
+
+
+def atlas_files():
+    """The placeholder of WoW's icon atlas (tools/wow_icons.py placeholder: one blank icon, nothing of either game), so
+    BG3's own boot load, which reads every mod's GUI/*.lsx, has our atlas's two files in the mod's data; the
+    coordinator's boot overrides point those reads at the atlas made from the player's WoW files once it exists."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import wow_icons
+    lsx, dds = wow_icons.placeholder()
+    return [(f"Public/{FOLDER}/{wow_icons.PAK_LSX}", lsx), (f"Public/{FOLDER}/{wow_icons.PAK_DDS}", dds)]
 
 
 def level_files():
@@ -254,7 +280,168 @@ def one_python(py: Path):
 GAME_DATA = (re.compile(r'\.sql(\.gz|\.7z|\.xz)?$', re.I), re.compile(r'(^|/)abilities[-_](seed|world)', re.I),
              re.compile(r'(^|/)(items|abilities|spells)\.json$'), re.compile(r'\.(dbc|mpq|m2|blp|wmo|adt|wdt|mmtile|vmtile|vmtree)$', re.I))
 # MariaDB's own SQL (its system tables, help) is the database program's, not game data.
+# vmangos' database pack (server/sqlpack: the world dump's 7z and the rest of its SQL, GPL-2.0) is the release's own;
+# an unpacked .sql anywhere is still refused.
 GAME_DATA_OK = re.compile(r'^server/mariadb/share/')
+SQLPACK_NOTE = """# The WoW server's database
+
+These two files are the database of the vmangos project (https://github.com/vmangos), unchanged. WOW-BG3's server
+unpacks them at the first start (`../fetch-sql.py`) and loads them into its own MariaDB; every file is checked
+against the sha256 in `../sql.lock`.
+
+| File | What | Source |
+|---|---|---|
+| `{world}` | vmangos' world database, the dump of 14 June 2021, as published | {world_url} (sha256 `{world_sha}`) |
+| `vmangos-sql.tar.xz` | vmangos core's `sql/characters.sql`, `logon.sql`, `logs.sql` and its migrations since that dump, merged in the order of its own `sql/migrations/merge.sh` | https://github.com/vmangos/core at commit {commit}, folder `sql/` |
+
+Licence: GNU General Public License version 2 (`LICENSE` in this folder; the vmangos project's own licence
+file). You may copy, change and pass these files on under that licence. The complete source is the two addresses
+above: an SQL file is its own source. `release/make-sqlpack.py` in the WOW-BG3 repository makes this folder from
+them.
+"""
+
+
+def sql_pins(lock=None):
+    pins = {}
+    for line in Path(lock or ROOT / "server/sql.lock").read_text().splitlines():
+        m = re.match(r'([A-Za-z_][A-Za-z0-9_]*)=(\S+)$', line.strip())
+        if m:
+            pins[m.group(1)] = m.group(2)
+    return pins
+
+
+BG3LE_LOCK = ROOT / "patches/bg3le/build.lock.json"
+
+
+def bg3le_locked_sha(lock=None):
+    """The libbg3le.so a Linux release ships: build.lock.json's library_sha256 (None when the lock can't be read)."""
+    try:
+        return json.loads(Path(lock or BG3LE_LOCK).read_text()).get("library_sha256")
+    except (OSError, ValueError):
+        return None
+
+
+def bg3le_lock_problem(lib: Path, lock=None):
+    """What is wrong with a Linux release's libbg3le.so against patches/bg3le/build.lock.json, or None. A library
+    other than the locked one is a build from other patches or an older one left in WOWBG3_SNIPER: it must not ship."""
+    want = bg3le_locked_sha(lock)
+    if not want:
+        return f"bg3le: no library_sha256 in {lock or BG3LE_LOCK}"
+    if not Path(lib).is_file():
+        return f"bg3le (libbg3le.so): {lib} is not there"
+    got = sha256(Path(lib))
+    if got != want:
+        return (f"bg3le: libbg3le.so is not the locked build (sha256 {got}, patches/bg3le/build.lock.json "
+                f"library_sha256 {want}): build it again with patches/bg3le/build.sh")
+    return None
+
+
+SQLPACK_REST = "vmangos-sql.tar.xz"
+# The pack's tar member for each pin of sql.lock (server/fetch-sql.py OUTPUTS, without the world dump).
+SQLPACK_MEMBERS = {"characters": "characters.sql", "logon": "logon.sql", "logs": "logs.sql",
+                   "world_updates": "migrations/world_db_updates.sql", "characters_updates": "migrations/characters_db_updates.sql",
+                   "logon_updates": "migrations/logon_db_updates.sql", "logs_updates": "migrations/logs_db_updates.sql"}
+
+
+def add_sqlpack(server: Path, pack: Path, pins=None):
+    """The database pack into server/sqlpack with its source note and licence. Returns what is wrong, or None."""
+    pins = pins or sql_pins()
+    world = Path(pins["WORLD_DB_URL"]).name
+    for f in (world, SQLPACK_REST):
+        if not (pack / f).is_file():
+            return f"no {f} in {pack}"
+    dest = server / "sqlpack"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in (world, SQLPACK_REST):
+        shutil.copy2(pack / f, dest / f)
+    (dest / "SOURCE.md").write_text(SQLPACK_NOTE.format(
+        world=world, world_url=pins["WORLD_DB_URL"], world_sha=pins["WORLD_DB_SHA256"], commit=pins["CORE_SQL_COMMIT"]))
+    shutil.copy2(ROOT / "LICENSES/vmangos/LICENSE", dest / "LICENSE")
+    return None
+
+
+def sqlpack_problem(server: Path, pins=None):
+    """What is wrong with a release's server/sqlpack against sql.lock's pins, or None: the first start has no
+    network to fall back on, so a release without the pinned database must not be built."""
+    import tarfile
+    pins = pins or sql_pins()
+    dest = server / "sqlpack"
+    world = dest / Path(pins["WORLD_DB_URL"]).name
+    for f in (world, dest / SQLPACK_REST, dest / "SOURCE.md", dest / "LICENSE"):
+        if not f.is_file() or not f.stat().st_size:
+            return f"no {f.relative_to(server)}"
+    if sha256(world) != pins["WORLD_DB_SHA256"]:
+        return f"{world.name} is not the pinned world database (sha256 {sha256(world)})"
+    if "GNU GENERAL PUBLIC LICENSE" not in (dest / "LICENSE").read_text(errors="replace"):
+        return "sqlpack/LICENSE is not the GPL"
+    note = (dest / "SOURCE.md").read_text()
+    if pins["CORE_SQL_COMMIT"] not in note or pins["WORLD_DB_URL"] not in note:
+        return "sqlpack/SOURCE.md does not name the pinned sources"
+    got = {}
+    try:
+        with tarfile.open(dest / SQLPACK_REST, "r:xz") as t:
+            for m in t:
+                if m.isfile():
+                    h = hashlib.sha256()
+                    src = t.extractfile(m)
+                    for b in iter(lambda: src.read(1 << 20), b""):
+                        h.update(b)
+                    got[m.name] = h.hexdigest()
+    except (tarfile.TarError, EOFError, OSError) as e:
+        return f"{SQLPACK_REST} cannot be read ({e})"
+    for key, rel in SQLPACK_MEMBERS.items():
+        if got.get(rel) != pins["SQL_SHA256_" + key]:
+            return f"{SQLPACK_REST}: {rel} is not the pinned file (sha256 {got.get(rel, 'missing')})"
+    return None
+
+
+DBPACK_FILES = ("db.sha256", "sql.version", "SOURCE.md", "pack.info")
+
+
+def mariadb_version(pins=None):
+    """The MariaDB every server pack is built with (server/pins.sh MARIADB_VERSION; the Windows zip and the macOS
+    build are the same version)."""
+    for line in Path(pins or ROOT / "server/pins.sh").read_text().splitlines():
+        if line.startswith("MARIADB_VERSION="):
+            return line.split("=", 1)[1].strip().strip('"')
+    sys.exit("build-release: no MARIADB_VERSION in server/pins.sh")
+
+
+def sql_version(lock=None):
+    """The identity of the SQL server/sql.lock pins, as server/fetch-sql.py version gives it."""
+    spec = importlib.util.spec_from_file_location("fetch_sql", str(ROOT / "server/fetch-sql.py"))
+    fs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fs)
+    return fs.version(fs.pins(lock or ROOT / "server/sql.lock"))
+
+
+def add_dbpack(server: Path, pack: Path, lock=None):
+    """The ready-made database into server/dbpack with its source note and vmangos' licence. Returns what is wrong
+    with the pack, or None: a pack that is damaged or made from other SQL than sql.lock pins must not ship."""
+    pack = Path(pack)
+    for f in DBPACK_FILES:
+        if not (pack / f).is_file():
+            return f"{pack}/{f} is missing (server/wowbg3-server.sh dbpack makes the pack)"
+    want, name = (pack / "db.sha256").read_text().split()
+    if name not in ("db.tar.zst", "db.tar.xz") or not (pack / name).is_file():
+        return f"{pack}: no {name}"
+    if hashlib.sha256((pack / name).read_bytes()).hexdigest() != want:
+        return f"{pack}/{name} does not match db.sha256"
+    if (pack / "sql.version").read_text().strip() != sql_version(lock):
+        return f"{pack} was made from other SQL than server/sql.lock pins (make it again)"
+    # One pack format on every system: the same MariaDB opens it there, and every name in it is lowercase (the dbpack
+    # command checks), which Windows' MariaDB (lower_case_table_names 1) and macOS's (2) need.
+    info = dict(l.split("=", 1) for l in (pack / "pack.info").read_text().splitlines() if "=" in l)
+    if not info.get("mariadb", "").startswith(mariadb_version() + "-"):
+        return f"{pack} was made by MariaDB {info.get('mariadb')}, not the pinned {mariadb_version()} (make it again)"
+    if info.get("names") != "lowercase":
+        return f"{pack}: its names were not checked lowercase (make it again)"
+    dest = server / "dbpack"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in DBPACK_FILES + (name,):
+        shutil.copy2(pack / f, dest / f)
+    shutil.copy2(ROOT / "LICENSES/vmangos/LICENSE", dest / "LICENSE")
+    return None
 
 
 def check_no_game_data(folder: Path):
@@ -275,14 +462,31 @@ def main():
     ap.add_argument("--render", action="append", default=None,
                     help="render plugin .so (repeatable; default WOWBG3_BUILD/wowbg3-render/wowbg3_render.so)")
     ap.add_argument("--server", help="the packed portable server folder (server/pack-portable.sh; has wowbg3-server.sh)")
+    ap.add_argument("--sqlpack", default=str(BUILD / "sqlpack"),
+                    help="vmangos' database pack (release/make-sqlpack.py OUT_DIR): goes to WOW-BG3/server/sqlpack")
+    ap.add_argument("--dbpack", default=os.environ.get("WOWBG3_DBPACK"),
+                    help="the ready-made database (server/wowbg3-server.sh dbpack OUT_DIR): server/dbpack")
     ap.add_argument("--benilla", help="the player build of benilla (WOWBG3_BUILD/benilla-target-sniper-player/release/benilla)")
     ap.add_argument("--cursor-plugin", default=str(BUILD / "wowbg3-early/wowbg3-early.so"),
-                    help="wowbg3-early.so (WoW's quest cursors in BG3; WowCursor.lua needs it)")
+                    help="wowbg3-early.so (WoW's quest cursors in BG3; WowCursor.lua needs it); Windows: wowbg3-early.dll, "
+                         "macOS: wowbg3-early.dylib")
     ap.add_argument("--fight-bridge", help="the fight bridge's sniper build (WOWBG3_BUILD/link-target-sniper/release/wow-bg3-link)")
     ap.add_argument("--bg3le", default=str(SNIPER / "bg3le/libbg3le.so"),
-                    help="the bg3le build with WOW-BG3's patches (its sha256 should be patches/bg3le/build.lock.json's)")
+                    help="the bg3le build with WOW-BG3's patches (its sha256 must be patches/bg3le/build.lock.json's library_sha256)")
     ap.add_argument("--python", help="a portable python with numpy, Pillow, lz4, zstandard (release/python/pack.sh): WOW-BG3/python")
-    ap.add_argument("--fastlz", help="libfastlz.so built for sniper (Tav's textures)")
+    ap.add_argument("--fastlz", help="FastLZ for Tav's textures: libfastlz.so for sniper or macOS, the DLL on Windows (tools/fastlz/build.sh)")
+    ap.add_argument("--platform", choices=("linux", "macos", "windows"), default="linux")
+    ap.add_argument("--host", help="windows: the plugin host wowbg3_host.dll (plugins/host-win/build.sh)")
+    ap.add_argument("--loader", help="windows: the loader version.dll (plugins/host-win/build.sh)")
+    # The host attaches through the extender's native interface (SEGetAPIVersion, SERegisterLuaStateChangeCallback,
+    # SEScheduleCallbackOnThread). Release 33 has none of it; the first build that has it is 34 on the Devel channel.
+    # When a Release-channel build carries it, the channel default goes back to "".
+    ap.add_argument("--extender-version", default="34.0.0.0",
+                    help="windows: the Script Extender version the host's Lua is built for (its updater's TargetVersion)")
+    ap.add_argument("--extender-channel", default="Devel",
+                    help="windows: the Script Extender update channel that version is on (its updater's UpdateChannel; '' for none)")
+    ap.add_argument("--extender-updater", help="windows: the Script Extender's updater DWrite.dll (from the pinned "
+                    "BG3SE-Updater zip of github.com/Norbyte/bg3se releases), shipped unchanged in install-windows/")
     ap.add_argument("--allow-missing", action="store_true")
     ap.add_argument("--source", action="append", default=[], help="NAME=DIR for the sources archive")
     ap.add_argument("--sources", help="upstream sources of the GPL/LGPL/MPL parts, made by release/licences/collect.py "
@@ -298,7 +502,9 @@ def main():
 
     missing = []
     out = Path(a.out).resolve()
-    name = f"WOW-BG3-{a.version}"
+    mac = a.platform == "macos"
+    win = a.platform == "windows"
+    name = f"WOW-BG3-{a.version}" + ("-macos" if mac else "-windows" if win else "")
     dist = out / name
     if dist.exists():
         raise SystemExit(f"{dist} exists; pick a new version or move it aside")
@@ -311,13 +517,36 @@ def main():
         if p.is_file():
             shutil.copy2(p, folder / p.name)
             os.chmod(folder / p.name, 0o755)
-            plugins.append(p.name)
+            # The pak names a plugin as on Linux, on every system.
+            plugins.append(re.sub(r"\.(dylib|dll)$", ".so", p.name))
         else:
             missing.append(f"plugin {so}")
     # The launcher loads first (name order), then wowbg3.so and the render plugin.
     plugins.sort()
 
-    shutil.copy2(HERE / "launcher.conf.in", folder / "launcher.conf")
+    shutil.copy2(HERE / ("win/launcher.conf.in" if win else "launcher.conf.in"), folder / "launcher.conf")
+    if win:
+        # The plugin host beside the plugins, and the one step outside Mods (install-windows/install.py).
+        if a.host and Path(a.host).is_file():
+            shutil.copy2(a.host, folder / "wowbg3_host.dll")
+        else:
+            missing.append("plugin host (wowbg3_host.dll)")
+        inst = dist / "install-windows"
+        inst.mkdir()
+        shutil.copy2(HERE / "win/install.py", inst / "install.py")
+        if a.loader and Path(a.loader).is_file():
+            shutil.copy2(a.loader, inst / "version.dll")
+            loaders = [sha256(inst / "version.dll")]
+        else:
+            missing.append("loader (version.dll)")
+            loaders = []
+        # The Script Extender's own updater (DWrite.dll, Norbyte's release, unchanged), for a game that has none:
+        # install.py copies it beside bg3.exe only then.
+        if a.extender_updater and Path(a.extender_updater).is_file():
+            shutil.copy2(a.extender_updater, inst / "DWrite.dll")
+        else:
+            missing.append("the Script Extender's updater (DWrite.dll, --extender-updater)")
+        (inst / "extender.json").write_text(json.dumps(dict({"TargetVersion": a.extender_version}, **({"UpdateChannel": a.extender_channel} if a.extender_channel else {}), LoaderSha256=loaders), indent=2) + "\n")
     shutil.copy2(HERE / "settings.conf", folder / "settings.conf")
     # The render plugin's colour table (a displayed colour to the light BG3 shows it as, measured once against BG3's
     # display transform). The plugin reads it from the player's data folder, where wowbg3-coord.py puts this copy.
@@ -328,22 +557,44 @@ def main():
     else:
         missing.append("plugins/capture/fxbg-table.bin")
 
-    # The portable server pack, with this tree's wowbg3-server.sh (run, WOWBG3_SERVER_VAR) and SQL download
-    # (fetch-sql.py, sql.lock). An older pack's sql/ (vmangos' database) stays out.
-    if a.server and (Path(a.server) / "wowbg3-server.sh").is_file():
+    # The portable server pack, with this tree's wowbg3-server.sh (run, WOWBG3_SERVER_VAR) and SQL unpacker
+    # (fetch-sql.py, sql.lock). An older pack's unpacked sql/ stays out: the database ships as server/sqlpack.
+    # (The Windows pack, server/build-windows.sh, has the Python control program and no shell script.)
+    server_mark = "wowbg3_server.py" if win else "wowbg3-server.sh"
+    if a.server and (Path(a.server) / server_mark).is_file():
         shutil.copytree(a.server, folder / "server", symlinks=False, ignore=server_ignore(a.server))
-        for f in ("wowbg3-server.sh", "fetch-sql.py", "sql.lock"):
+        # dbpack.py: the first start unpacks server/dbpack with it when the release carries one (the database
+        # ready made, wowbg3-server.sh dbpack); without one the SQL of the sqlpack is imported as before.
+        for f in ("wowbg3-server.sh", "wowbg3_server.py", "fetch-sql.py", "sql.lock", "dbpack.py"):
             shutil.copy2(ROOT / "server" / f, folder / "server" / f)
         os.chmod(folder / "server/wowbg3-server.sh", 0o755)
         os.chmod(folder / "server/fetch-sql.py", 0o755)
+        # The database ready made (the docstring says why), in every release: made by wowbg3-server.sh dbpack with
+        # --cross-bootstrap (MariaDB's own way to make a data folder on Unix for another machine: no account named
+        # after the machine), the pinned MariaDB version everywhere, every name lowercase (Windows keeps names
+        # lowercase, lower_case_table_names 1; macOS's case-insensitive disk lower_case_table_names 2, where a
+        # lowercase name is stored and looked up as it is; MyISAM, InnoDB and Aria files are the same bytes on every
+        # system after a clean shutdown). pack.info says which system made it. A release without it still works the
+        # same way (the sqlpack's SQL is imported), so it is a missing part, not a broken build.
+        if a.dbpack:
+            wrong = add_dbpack(folder / "server", Path(a.dbpack))
+            if wrong:
+                sys.exit(f"build-release: {wrong}")
+        else:
+            missing.append("server/dbpack (--dbpack: server/wowbg3-server.sh dbpack OUT_DIR)")
     else:
-        missing.append("server (wowbg3-server.sh)")
+        missing.append("server (%s)" % server_mark)
+    # vmangos' database, for the first start (no network there): the pack, its source note and its licence.
+    problem = add_sqlpack(folder / "server", Path(a.sqlpack)) or sqlpack_problem(folder / "server")
+    if problem:
+        missing.append(f"server/sqlpack: {problem} (release/make-sqlpack.py {a.sqlpack})")
     # benilla: the binary, its world-mode HUD addon, its licences.
     ben = folder / "benilla"
     ben.mkdir()
     if a.benilla and Path(a.benilla).is_file():
-        shutil.copy2(a.benilla, ben / "benilla")
-        os.chmod(ben / "benilla", 0o755)
+        bname = "benilla.exe" if win else "benilla"
+        shutil.copy2(a.benilla, ben / bname)
+        os.chmod(ben / bname, 0o755)
     else:
         missing.append("benilla (player build)")
     copy_tree(ROOT / "wow-addon/WowBg3Layout", ben / "AddOns/WowBg3Layout")
@@ -372,7 +623,19 @@ def main():
     b3 = folder / "bg3le"
     b3.mkdir()
     bg3le_note = ""
-    if Path(a.bg3le).is_file():
+    if win:
+        b3.rmdir()   # no bg3le on Windows: the stock Script Extender (install-windows/install.py finds or copies it)
+    elif mac and Path(a.bg3le).is_file():
+        shutil.copy2(a.bg3le, b3 / "libbg3le.dylib")
+        shutil.copy2(HERE / "mac/install.py", b3 / "install.py")
+        shutil.copy2(HERE / "mac/install.sh", b3 / "install.sh")
+        shutil.copy2(BG3LE_SRC / "install.py", b3 / "bg3le_install.py")
+        shutil.copy2(HERE / "mac/wowbg3-steam-launch.sh", b3 / "wowbg3-steam-launch.sh")
+        for f in ("libbg3le.dylib", "install.py", "install.sh", "wowbg3-steam-launch.sh"):
+            os.chmod(b3 / f, 0o755)
+        bg3le_note = "bg3le library %s (macOS build: patches/bg3le-macos)" % sha256(b3 / "libbg3le.dylib")
+        print(bg3le_note)
+    elif Path(a.bg3le).is_file():
         shutil.copy2(a.bg3le, b3 / "libbg3le.so")
         os.chmod(b3 / "libbg3le.so", 0o755)
         shutil.copy2(HERE / "bg3le-install.py", b3 / "install.py")
@@ -381,25 +644,34 @@ def main():
         os.chmod(b3 / "bg3le-launch", 0o755)
         os.chmod(b3 / "install.py", 0o755)
         lib_sha = sha256(b3 / "libbg3le.so")
-        try:
-            locked = json.loads((ROOT / "patches/bg3le/build.lock.json").read_text()).get("library_sha256")
-        except (OSError, ValueError):
-            locked = None
         bg3le_note = "bg3le library %s (patches/bg3le/build.lock.json library_sha256: %s)" % (
-            lib_sha, "the same" if locked == lib_sha else "DIFFERS, %s" % locked)
+            lib_sha, "the same" if lib_sha == bg3le_locked_sha() else "DIFFERS, %s" % bg3le_locked_sha())
         print(bg3le_note)
+        # Only the locked build ships: another one lacks or carries other patches (0.2.0.7 shipped a library without
+        # 0012, so the mod's files went to BG3's stock Script Extender folder). A real release stops here.
+        wrong = bg3le_lock_problem(b3 / "libbg3le.so")
+        if wrong:
+            missing.append(wrong)
     else:
-        missing.append("bg3le (libbg3le.so)")
-    if a.python and (Path(a.python) / "bin/python3").exists():
+        missing.append("bg3le (libbg3le.dylib)" if mac else "bg3le (libbg3le.so)")
+    if win and a.python and (Path(a.python) / "python.exe").exists():
+        # Windows: the embeddable python is one folder with python.exe at its top, no bin/.
+        shutil.copytree(a.python, folder / "python", ignore=shutil.ignore_patterns(*PYTHON_OUT))
+    elif a.python and (Path(a.python) / "bin/python3").exists():
         shutil.copytree(a.python, folder / "python", symlinks=True, ignore=shutil.ignore_patterns(*PYTHON_OUT))
         one_python(folder / "python")
     else:
         print("note: no --python: the runtime's python3 runs the tools; Tav stays untextured")
+    # FastLZ for Tav's textures, under one file name on every system (bg3tex.py loads libfastlz.so by name; on Windows
+    # it is a DLL, tools/fastlz/build.sh windows). A run-time file: without it Tav stays untextured, so it is required.
     if a.fastlz and Path(a.fastlz).is_file():
         shutil.copy2(a.fastlz, tools / "link/tools/libfastlz.so")
+    else:
+        missing.append("FastLZ (tools/link/tools/libfastlz.so, --fastlz: tools/fastlz/build.sh%s)" % (" windows" if win else " macos" if mac else ""))
     if a.fight_bridge and Path(a.fight_bridge).is_file():
-        shutil.copy2(a.fight_bridge, tools / "bin/wow-bg3-link")
-        os.chmod(tools / "bin/wow-bg3-link", 0o755)
+        lname = "wow-bg3-link.exe" if win else "wow-bg3-link"
+        shutil.copy2(a.fight_bridge, tools / "bin" / lname)
+        os.chmod(tools / "bin" / lname, 0o755)
     else:
         missing.append("fight bridge (wow-bg3-link, sniper build)")
     wow = folder / "WoW"
@@ -424,6 +696,10 @@ def main():
                 .replace(f"WOW-BG3 {RELEASE_VERSION}", f"WOW-BG3 {a.version}"))
     (dist / "README.md").write_text(versioned((ROOT / "README.md").read_text(encoding="utf-8")), encoding="utf-8")
     shutil.copytree(ROOT / "docs", dist / "docs", ignore=shutil.ignore_patterns("__pycache__"))
+    if mac:  # the Mac's own install page (the README's steps are the Linux ones)
+        (dist / "docs" / "install-macos.md").write_text(versioned((HERE / "mac/README-player.md").read_text(encoding="utf-8")), encoding="utf-8")
+    if win:  # the same for Windows
+        (dist / "docs" / "install-windows.md").write_text(versioned((HERE / "win/README-player.md").read_text(encoding="utf-8")), encoding="utf-8")
     for page in (dist / "docs").glob("*.md"):
         page.write_text(versioned(page.read_text(encoding="utf-8")), encoding="utf-8")
     shutil.copy2(ROOT / "LICENSE", dist / "LICENSE")
@@ -447,6 +723,8 @@ def main():
                        ("wow-bg3-server-patches", ROOT / "patches/vmangos"),
                        ("wow-bg3-benilla-patches", ROOT / "patches/benilla"),
                        ("wow-bg3-bg3le-patches", ROOT / "patches/bg3le"),
+                       *([("wow-bg3-bg3le-macos-patches", ROOT / "patches/bg3le-macos"),
+                          ("wow-bg3-build/mac", HERE / "mac")] if mac else []),
                        ("wow-bg3-build/server-portable", ROOT / "server"),
                        ("wow-bg3-build/build-env.sh", HERE / "build-env.sh"),
                        ("wow-bg3-build/licences", HERE / "licences")]:

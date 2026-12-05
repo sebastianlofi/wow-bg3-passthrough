@@ -6,8 +6,8 @@ Run by the wowbg3-launcher plugin as BG3's child inside Steam's runtime containe
 release what the PC launchers (link/tools/world-headless.sh, play-world.sh) and their systemd units do
 in the harness:
 
-  * first start: waits for the portable server (launcher.conf [server], wowbg3-server.sh run: it downloads the
-    database SQL and imports it; its step goes in run/coord.json Detail, why it failed in Error and, for the
+  * first start: waits for the portable server (launcher.conf [server], wowbg3-server.sh run: it unpacks the
+    release's database SQL and imports it; its step goes in run/coord.json Detail, why it failed in Error and, for the
     player, wow-bg3/server-error.json, which WowSave.lua shows in a message box), makes
     the default WoW account (account.env, mode 600) and the fight bridge's creature numbers;
     wow-bg3/host.json (the host level) and window.json (BG3's window size, for the mod's cursor);
@@ -24,15 +24,19 @@ Folders come from the launcher's environment (relenv.py). Logs: one line per ste
 launcher writes to {data}/logs (Mods/WOW-BG3/data/logs)/coord.log; every child logs to logs/NAME.log.
 Settings: WOW-BG3/settings.conf (`key = value`, see the shipped file).
 """
-import argparse, ctypes, hashlib, importlib.util, json, os, re, secrets, signal, struct, subprocess, sys, threading, time
+import argparse, ctypes, hashlib, importlib.util, json, os, re, secrets, shutil, signal, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 HOME = Path(os.environ.get('WOWBG3_HOME') or Path(__file__).resolve().parents[1])
 TOOLS = HOME / 'tools/link/tools'
 sys.path.insert(0, str(TOOLS))
 import relenv  # noqa: E402
+import osproc  # noqa: E402
 
 P = relenv.configure()
+# Our interpreter for every child that runs a Python tool (the fight bridge's wow_arena.py): Windows has no python3 on
+# PATH and the release ships its own Python.
+os.environ['WOWBG3_PYTHON'] = sys.executable
 import lifecycle  # noqa: E402
 import colour_table  # noqa: E402
 import crashreport  # noqa: E402
@@ -126,12 +130,11 @@ def loading_note(phase, extra):
 
 
 # ---- children ----
-_libc = ctypes.CDLL(None)
-
-
-def _child_setup():
-    os.setsid()
-    _libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG: they go with the coordinator
+MAC = sys.platform == 'darwin'
+EXE = '.exe' if os.name == 'nt' else ''   # a program's file name ends so on Windows
+# A child gets a group of its own and goes with the coordinator (osproc.start: Linux's parent-death signal,
+# Windows' job). macOS has no parent-death signal: benilla exits with the coordinator through WOW_BG3_EXIT_WITH
+# (benilla_env), and the coordinator stops, and stops every child, once its BG3 is gone (main: bg3_watch).
 
 
 class Procs:
@@ -145,8 +148,7 @@ class Procs:
         with open(str(LOGS / ('%s.log' % name)), 'a') as f:
             f.write('---- %s %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), ' '.join(map(str, argv))))
             f.flush()
-            proc = subprocess.Popen([str(a) for a in argv], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT,
-                                    env=env or os.environ.copy(), cwd=str(cwd or DATA), preexec_fn=_child_setup)
+            proc = osproc.start(argv, f, env=env or os.environ.copy(), cwd=str(cwd or DATA))
         with self.lock:
             self.p[name] = proc
         log('%s: started pid %d (log logs/%s.log)' % (name, proc.pid, name))
@@ -157,20 +159,15 @@ class Procs:
             proc = self.p.get(name)
         return proc is not None and proc.poll() is None
 
-    def stop(self, name, grace=8.0, sig=signal.SIGTERM):
+    def stop(self, name, grace=8.0, hard=False):
+        """hard: killed at once (osproc.stop), not asked to stop. A flag, not a signal: Windows has no SIGKILL (the
+        WoW side's restart failed there with AttributeError)."""
         with self.lock:
             proc = self.p.pop(name, None)
         if proc is None or proc.poll() is not None:
             return False
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
+        if not osproc.stop(proc, grace, hard=hard):
             return False
-        try:
-            proc.wait(grace)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(5)
         log('%s: stopped (exit %s)' % (name, proc.returncode))
         return True
 
@@ -203,9 +200,15 @@ def server_state():
     except OSError:
         return 'none'
     if st == 'running':
+        # The pid file is "PID" (wowbg3-server.sh) or "PID START" (wowbg3_server.py, the Windows server: its start
+        # time tells our mangosd from a later process with the same pid). Read as one number, the second form made
+        # every Windows start "starting" for ever, with the server up.
         try:
-            os.kill(int((VAR / 'run/mangosd.pid').read_text().strip()), 0)
+            pid, _, started = (VAR / 'run/mangosd.pid').read_text().strip().partition(' ')
+            pid = int(pid)
         except (OSError, ValueError):
+            return 'starting'
+        if not osproc.alive(pid) or (started and osproc.start_time(pid) != started.strip()):
             return 'starting'
     return st
 
@@ -248,11 +251,26 @@ def wait_server(stop):
 
 
 def ports():
+    """A server set up before the socket files: its TCP ports (ports.env), as WOW_HOST names the logon server."""
     out = {'WORLD_PORT': '8105', 'AUTH_PORT': '3744'}
     try:
         for line in (VAR / 'ports.env').read_text().split():
             k, _, v = line.partition('=')
             out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def sockets():
+    """The world and logon servers' socket files (sockets.env, written at each server start): benilla connects there,
+    and nothing of the server listens on the network. {} for a server that still listens on TCP ports."""
+    out = {}
+    try:
+        for line in (VAR / 'sockets.env').read_text().splitlines():
+            k, _, v = line.partition('=')
+            if k in ('WORLD_SOCKET', 'AUTH_SOCKET') and v:
+                out[k] = v
     except OSError:
         pass
     return out
@@ -334,19 +352,44 @@ def host_json():
         log('host level: %s (wow-bg3/host.json)' % host)
 
 
-def window():
-    """window.json {Width, Height} from BG3's own graphicSettings.lsx (the size it renders at)."""
-    g = PROFILE / 'graphicSettings.lsx'
-    w, h = 1920, 1080
+def bg3_size():
+    """BG3's picture size now, (W, H), from link/bg3size.txt ("W H"): the render plugin writes it whenever BG3 makes
+    its swapchain (at its start, and again when a resolution or aspect ratio is changed in its options while playing),
+    and benilla's window follows that file (patch 0143). None when there is none (the plugin has not written it)."""
     try:
-        t = g.read_text()
-        def val(key):
-            m = re.search(r'value="%s"/>\s*<attribute id="Type" type="int32" value="0"/>\s*<attribute id="Value" type="int32" value="(\d+)"' % key, t)
-            return int(m.group(1)) if m else None
-        w, h = val('ScreenWidth') or w, val('ScreenHeight') or h
-    except OSError:
-        pass
-    write_json(IO / 'window.json', {'Width': w, 'Height': h, 'Mode': 'release'})
+        v = [int(x) for x in (LINK / 'bg3size.txt').read_text().split()[:2]]
+    except (OSError, ValueError):
+        return None
+    return (v[0], v[1]) if len(v) == 2 and 0 < v[0] <= 16384 and 0 < v[1] <= 16384 else None
+
+
+def window():
+    """BG3's window size (W, H), also written to window.json (the mod's Lua takes it until BG3's HUD gives its own):
+    what BG3 renders at now (link/bg3size.txt, the size benilla's window follows), else the size graphicSettings.lsx holds.
+    Asked at every benilla start (WOW_WIN): read once at the coordinator's start, a resolution changed in BG3's options
+    while playing gave every later benilla start, and the Lua's cursor, the size before."""
+    now = bg3_size()
+    if now:
+        w, h = now
+    else:
+        g = PROFILE / 'graphicSettings.lsx'
+        w, h = 1920, 1080
+        try:
+            t = g.read_text()
+            def val(key):
+                m = re.search(r'value="%s"/>\s*<attribute id="Type" type="int32" value="0"/>\s*<attribute id="Value" type="int32" value="(\d+)"' % key, t)
+                return int(m.group(1)) if m else None
+            w, h = val('ScreenWidth') or w, val('ScreenHeight') or h
+        except OSError:
+            pass
+    want = {'Width': w, 'Height': h, 'Mode': 'release'}
+    try:
+        same = json.loads((IO / 'window.json').read_text()) == want
+    except (OSError, ValueError):
+        same = False
+    if not same:
+        write_json(IO / 'window.json', want)
+        log('BG3 window %dx%d (%s): window.json' % (w, h, 'link/bg3size.txt' if now else 'graphicSettings.lsx'))
     return w, h
 
 
@@ -359,11 +402,7 @@ def bridge_project():
     # Rewritten when it points anywhere else: the folder is per user id, not per install, so another install with the
     # same user id (a Wolf container's next to the desktop's, a moved Steam library) leaves its own link there, and every
     # fight then failed on a wow_arena.py that was not there (a play report: the guards' stand-ins came and went at once).
-    t = proj / 'link/tools'
-    if t.is_symlink() and os.readlink(t) != str(TOOLS):
-        t.unlink()
-    if not t.is_symlink():
-        t.symlink_to(TOOLS)
+    osproc.dir_link(proj / 'link/tools', TOOLS)
     return proj
 
 
@@ -385,10 +424,13 @@ def charcreate(since):
     return d if float(d.get('Time') or 0) >= since else None
 
 
+exe_path = osproc.exe_path
+
+
 def game_data():
-    """BG3's Data folder: its executable is <game>/bin/bg3."""
+    """BG3's Data folder: its executable is <game>/bin/bg3 (Linux) or <app>/Contents/MacOS/Baldur's Gate 3 (macOS)."""
     try:
-        return Path(os.readlink('/proc/%s/exe' % os.environ.get('WOWBG3_BG3_PID'))).parents[1] / 'Data'
+        return exe_path(os.environ.get('WOWBG3_BG3_PID')).parents[1] / 'Data'
     except (OSError, ValueError):
         return None
 
@@ -442,6 +484,7 @@ class Release:
 
     def benilla_env(self, char=None, spec=None, account=None):
         seed_msaa(DATA / 'benilla' / 'config.toml')
+        self.size = window()  # BG3's size now: it may have changed in BG3's options since the last start
         user, pw = credentials(account)
         e = os.environ.copy()
         for k in ('WAYLAND_DISPLAY', 'DISPLAY', 'WOW_CHAR', 'WOW_BG3_CREATE'):
@@ -455,10 +498,18 @@ class Release:
                   'WOW_DATA': str(WOW / 'Data'), 'BENILLA_HOME': str(DATA / 'benilla'), 'WOW_GM': 'off',
                   'WOW_GOD': 'off', 'WOW_USER': user, 'WOW_PASS': pw})
         rt = e.get('XDG_RUNTIME_DIR', '')
-        if S.get('wow_sound') != '1' or not (e.get('PULSE_SERVER') or (rt and os.path.exists(rt + '/pulse/native'))):
+        sound = MAC or e.get('PULSE_SERVER') or (rt and os.path.exists(rt + '/pulse/native'))  # macOS: CoreAudio
+        if S.get('wow_sound') != '1' or not sound:
             e['WOW_NOSOUND'] = '1'
+        if MAC:
+            e['WOW_BG3_EXIT_WITH'] = str(os.getpid())  # no parent-death signal on macOS (_child_setup)
         if S.get('view_distance'):
             e['WOW_FARCLIP'] = S['view_distance']
+        if os.environ.get('WOWBG3_FRAMES_SHM'):  # Windows: the frames' shared memory (launcher, benilla patch 0149)
+            e['WOW_BG3_FRAMES_SHM'] = os.environ['WOWBG3_FRAMES_SHM']
+        sock = sockets()
+        if len(sock) == 2:                   # benilla patch 0147: these, not WOW_HOST's address or the realm list's
+            e['WOW_BG3_LOGON_SOCKET'], e['WOW_BG3_WORLD_SOCKET'] = sock['AUTH_SOCKET'], sock['WORLD_SOCKET']
         if char:
             e['WOW_CHAR'] = char
         if spec:
@@ -467,6 +518,14 @@ class Release:
 
     def benilla_start(self, char=None, spec=None, account=None):
         (SHM / 'tav').mkdir(parents=True, exist_ok=True)
+        # Tav's texture baker with benilla, not after the world bridge: benilla has the plan a few seconds after its
+        # start and draws the meshes untextured once 12 s pass without their maps, while the baker loads BG3's index
+        # for seconds before it serves. Started after the world bridge (behind lc create's wait for benilla), it
+        # served 7 s after benilla's 12 s had run out at every start. tick() starts it once the index exists.
+        if not PROCS.alive('tavtex'):
+            self.tav_pending = tav_ok()
+            if self.tav_pending and self.tav_start():
+                self.tav_pending = False
         try:  # benilla's crash files: it writes one at a panic and removes none
             crashreport.prune_crashes(DATA / 'benilla/Diagnostics')
         except OSError:
@@ -475,20 +534,21 @@ class Release:
         addons.mkdir(parents=True, exist_ok=True)
         src = HOME / 'benilla/AddOns'
         if src.is_dir():  # WoW's world-mode HUD (chat, minimap, tracker clear of BG3's HUD)
-            subprocess.run(['cp', '-rT', str(src), str(addons)], check=False)
+            # Python's copy, not cp: Windows has no cp (the hero's start failed there with FileNotFoundError).
+            shutil.copytree(src, addons, dirs_exist_ok=True)
             if S.get('waypoints') == '1':  # the map pins (wow_waypoints.py); the copy above is fresh each start
                 with open(addons / 'WowBg3Layout/Settings.lua', 'a') as fh:
                     fh.write('\nWowBg3Layout_Waypoints = true\n')
         conf = DATA / 'benilla/config.toml'
         if not conf.exists():  # benilla picks the saved realm by itself (else it parks at the realm list)
             conf.write_text('# benilla local config (WOW-BG3 release: the local server\'s realm)\n[cvars]\nrealmName = "WOW-BG3"\n')
-        return PROCS.start('benilla', [HOME / 'benilla/benilla'], self.benilla_env(char, spec, account), cwd=HOME / 'benilla')
+        return PROCS.start('benilla', [HOME / 'benilla' / ('benilla' + EXE)], self.benilla_env(char, spec, account), cwd=HOME / 'benilla')
 
     def world_down(self):
         self.fight_pending = None
         self.tav_pending = False
         for name in ('tavtex', 'chatcmd', 'inventory', 'fight', 'world'):
-            PROCS.stop(name, grace=2.0, sig=signal.SIGKILL if name == 'world' else signal.SIGTERM)
+            PROCS.stop(name, grace=2.0, hard=name == 'world')
         c = CAPTURE / 'compose'
         if c.exists():
             c.replace(CAPTURE / 'compose.off')
@@ -506,13 +566,15 @@ class Release:
             PROCS.stop('benilla', grace=10.0)
             t0 = time.time()
             self.benilla_start(char=char, account=account)
-            for i in range(90):
+            # Looked at ten times a second: benilla is in the world about 1.5 s after its start, and a look every
+            # second made that 2 s on every load.
+            while time.time() - t0 < 90:
                 if placed(t0):
                     self.hero = char
-                    return 0, 'benilla in the world as %s (%d s)' % (char, i)
+                    return 0, 'benilla in the world as %s (%.1f s)' % (char, time.time() - t0)
                 if not PROCS.alive('benilla'):
                     return 1, 'benilla exited before placing %s (logs/benilla.log)' % char
-                time.sleep(1)
+                time.sleep(0.1)
             return 1, 'benilla did not place %s in 90 s' % char
         if action == 'create':
             spec, account = args[0], (args[1] if len(args) > 1 else None)
@@ -522,18 +584,18 @@ class Release:
             PROCS.stop('benilla', grace=10.0)
             t0 = time.time()
             self.benilla_start(spec=spec, account=account)
-            for i in range(150):
+            while time.time() - t0 < 150:
                 r = charcreate(t0)
                 res = '%s %s %s' % (r.get('Result'), r.get('Code'), r.get('Reason')) if r else 'none'
                 if placed(t0):
                     self.hero = name
-                    return 0, 'benilla in the world as %s (%d s; %s)' % (name, i, res)
+                    return 0, 'benilla in the world as %s (%.1f s; %s)' % (name, time.time() - t0, res)
                 if r and r.get('Result') in ('refused', 'timeout', 'login-refused', 'invalid'):
                     PROCS.stop('benilla')
                     return 2, 'create %s failed: %s' % (name, res)
                 if not PROCS.alive('benilla'):
                     return 1, 'benilla exited (%s; logs/benilla.log)' % res
-                time.sleep(1)
+                time.sleep(0.1)
             PROCS.stop('benilla')
             return 1, 'benilla did not place %s in 150 s' % name
         if action == 'world':
@@ -561,7 +623,8 @@ class Release:
         e.setdefault('WOW_BG3_LAYER', '-20')
         e['WOWBG3_CAPTURE_DIR'] = str(CAPTURE)  # Camp: the compose file aside during a trip
         PROCS.start('world', py('world_bridge', '--maps', P['maps']), e)
-        self.tav_pending = tav_ok()  # Tav's textures for benilla (tick() starts the baker once its index exists)
+        if not PROCS.alive('tavtex'):  # (started with benilla: benilla_start)
+            self.tav_pending = tav_ok()  # Tav's textures for benilla (tick() starts the baker once its index exists)
         self.fight_pending = time.time()  # started by tick() once BG3's client runs the level
         char = self.hero or 'Test'
         if S.get('inventory') == '1':
@@ -596,7 +659,7 @@ class Release:
         return True
 
     def tick(self):
-        if self.tav_pending and PROCS.alive('world') and self.tav_start():
+        if self.tav_pending and self.tav_start():   # the index is there now (not waiting for the world bridge)
             self.tav_pending = False
         """From the main loop (children are started from the main thread only: PR_SET_PDEATHSIG fires
         when the starting thread ends). The fight bridge needs BG3's client Running (bridge.rs); under the
@@ -610,7 +673,7 @@ class Release:
             return
         self.fight_pending = None
         proj = bridge_project()
-        PROCS.start('fight', [HOME / 'tools/bin/wow-bg3-link', 'bridge', LINK, IO, '--template', TEMPLATE,
+        PROCS.start('fight', [HOME / 'tools/bin' / ('wow-bg3-link' + EXE), 'bridge', LINK, IO, '--template', TEMPLATE,
                               '--faction', FACTION, '--stats', creature_stats()], cwd=proj / 'link')
 
 
@@ -623,7 +686,7 @@ def db_env():
     srv, var = Path(os.environ['WOW_BG3_SERVER']), VAR
     sec = dict(l.split('=', 1) for l in (var / 'secrets.env').read_text().split() if '=' in l)
     e = os.environ.copy()
-    e.update(PATH='%s:%s' % (srv / 'mariadb/bin', e.get('PATH', '/usr/bin:/bin')), LD_LIBRARY_PATH=str(srv / 'lib'),
+    e.update(PATH=os.pathsep.join([str(srv / 'mariadb/bin'), e.get('PATH', '/usr/bin:/bin')]), LD_LIBRARY_PATH=str(srv / 'lib'),
              MYSQL_UNIX_PORT=str(wowserver.db_socket(var)), MARIADB_ROOT_PASSWORD=sec['ROOT_PASS'])
     return e
 
@@ -746,15 +809,60 @@ def camp_grid():
     return line
 
 
-def boot_overrides():
-    """This start's overrides file: it ends bg3le's wait for it (patch 0006). BG3's stats load no longer reads the
-    mobs' copies: Abilities.lua makes a stand-in's copies when it is granted (bg3le patch 0009), so nothing of them is
-    made at BG3's boot and a new install's first session has them too. The one line now: our level's AI grid with the
-    camp in it (camp_grid), read in place of the pak's."""
-    lines = [l for l in (camp_grid(),) if l]
+ATLAS_BOOT = IO / 'gui/wow-icons-boot.json'   # {RunId, Atlas}: WoW's icon atlas was in this start's boot overrides
+
+
+def atlas_lines():
+    """Boot overrides for WoW's icon atlas, once wow_icons.py made it: BG3's own boot load reads the placeholder the
+    mod's pak carries (release/build-release.py atlas_files) from the made files instead. BG3 reads atlases once, at
+    boot, so an atlas made during a session shows from the next start."""
+    import wow_icons as WI
+    made = [IO / 'gui' / (WI.ATLAS + '.lsx'), IO / 'gui' / (WI.ATLAS + '.dds')]
+    if not icons_current() or not all(p.is_file() for p in made):
+        return []
+    return ['Public/WOWBG3/%s\t%s' % (WI.PAK_LSX, made[0]), 'Public/WOWBG3/%s\t%s' % (WI.PAK_DDS, made[1])]
+
+
+def boot_write(lines):
     tmp = IO / 'boot-path-overrides.tmp'
     tmp.write_text(''.join(l + '\n' for l in lines))
     os.replace(tmp, BOOT_OVERRIDES)
+
+
+def boot_overrides():
+    """This start's overrides file: it ends bg3le's wait for it (patch 0006). BG3's stats load no longer reads the
+    mobs' copies: Abilities.lua makes a stand-in's copies when it is granted (bg3le patch 0009), so nothing of them is
+    made at BG3's boot and a new install's first session has them too. Its lines: our level's AI grid with the camp in
+    it (camp_grid), read in place of the pak's; WoW's icon atlas (atlas_lines).
+
+    BG3 loads its atlases in the same batch of jobs as its stats, so the atlas lines must be in the file before BG3
+    starts: the extender (the Windows host, bg3le) also reads the file as it is when it sets up, before BG3's module
+    load, and this rewrite comes moments after BG3 starts. So datagen writes them too as soon as it makes the atlas
+    (boot_atlas_refresh), and ATLAS_BOOT says whether this start's boot had them: only when the file already held them
+    before this rewrite (the mod's Lua gives items WoW's icon names then, InventoryClient.lua)."""
+    try:
+        before = BOOT_OVERRIDES.read_text().splitlines()
+    except OSError:
+        before = []
+    atlas = atlas_lines()
+    boot_write([l for l in (camp_grid(),) if l] + atlas)
+    import wow_icons as WI
+    in_boot = bool(atlas) and all(l in before for l in atlas)
+    write_json(ATLAS_BOOT, {'RunId': os.environ.get('WOW_BG3_RUN_ID'), 'Atlas': WI.ATLAS if in_boot else None})
+    log('icons: WoW\'s icon atlas %s' % ('in this start\'s boot overrides' if in_boot else
+                                        'made, in the boot overrides from the next start' if atlas else 'not made yet'))
+
+
+def boot_atlas_refresh():
+    """After datagen made the atlas: its lines into the boot overrides file now, the other lines kept, so the next
+    start's boot reads the made atlas (boot_overrides)."""
+    import wow_icons as WI
+    games = {'Public/WOWBG3/' + WI.PAK_LSX, 'Public/WOWBG3/' + WI.PAK_DDS}
+    try:
+        kept = [l for l in BOOT_OVERRIDES.read_text().splitlines() if l and l.split('\t', 1)[0] not in games]
+    except OSError:
+        kept = []
+    boot_write(kept + atlas_lines())
 
 
 def abilities_run(argv, env=None):
@@ -801,9 +909,9 @@ def datagen_needed():
 def datagen():
     """`wowbg3-coord.py --datagen`: what the inventory and the quest cursors need, made once from the player's
     WoW files, BG3's paks and the server's database (link/tools wow_items.py, wow_icons.py, wowcursor.py; about
-    a minute), and BG3's see-through noise for benilla (seenoise.py, from BG3's paks). The mod's client Lua hands
-    the icon atlas to BG3's own atlas load when it is there (InventoryClient.lua), and benilla picks the noise up
-    while it runs: nothing here waits for a restart."""
+    a minute), and BG3's see-through noise for benilla (seenoise.py, from BG3's paks). The icon atlas goes into the
+    boot overrides as soon as it is made (boot_atlas_refresh): BG3's boot load takes it from the next start. benilla
+    picks the noise up while it runs."""
     rc = 0
     steps = []
     if not items_current():
@@ -829,6 +937,8 @@ def datagen():
         r = subprocess.run([str(a) for a in argv], env=env, stdin=subprocess.DEVNULL)
         log('datagen %s: exit %d in %.1f s' % (name, r.returncode, time.time() - t0))
         rc |= r.returncode
+        if name == 'icons' and r.returncode == 0:
+            boot_atlas_refresh()
         if name == 'items' and r.returncode:
             break
     return rc
@@ -905,15 +1015,21 @@ def tiles_busy():
 # ---- the watcher, pointed at the release ----
 def bg3_run():
     """The running BG3's run id (the launcher puts WOW_BG3_RUN_ID into BG3 and us), None once BG3 is gone."""
-    try:
-        os.kill(int(os.environ.get('WOWBG3_BG3_PID') or 0), 0)
-    except (OSError, ValueError):
+    if not osproc.alive(os.environ.get('WOWBG3_BG3_PID') or 0):
         return None
     return os.environ.get('WOW_BG3_RUN_ID')
 
 
 def console(args, timeout=30):
     return WC.send(args)
+
+
+def where(e):
+    """The frames of our own tools an exception went through, innermost last ("lifecycle.py:512 < wowsave.py:88"): a
+    step error said only FileNotFoundError, not which call."""
+    import traceback
+    own = [f for f in traceback.extract_tb(e.__traceback__) if Path(f.filename).resolve().parent in (Path(__file__).resolve().parent, TOOLS.resolve())]
+    return ' < '.join('%s:%d' % (Path(f.filename).name, f.lineno) for f in own[-4:]) or 'outside our tools'
 
 
 def lc(self, action, *args, timeout=240):
@@ -937,6 +1053,9 @@ def level_stop(self):
 
 
 lifecycle.bg3_run = bg3_run
+# benilla is our child: the process table says whether it runs, on every system (lifecycle's own look reads /proc or
+# ps, and Windows has neither: every step after the WoW side came up failed there with FileNotFoundError).
+lifecycle.benilla_runs = lambda: PROCS.alive('benilla')
 lifecycle.console = console
 lifecycle.Life.lc = lc
 lifecycle.Life.level_watch = level_watch
@@ -946,10 +1065,21 @@ lifecycle.Life.level_stop = level_stop
 def main():
     global REL
     stop = {'now': False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
-    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    osproc.on_stop(lambda: stop.update(now=True))
     log('wowbg3-coord: WOW-BG3 %s, data %s, run %s, BG3 pid %s' % (HOME, DATA, os.environ.get('WOW_BG3_RUN_ID'),
                                                                    os.environ.get('WOWBG3_BG3_PID')))
+    if MAC and os.environ.get('WOWBG3_BG3_PID'):
+        # macOS has no parent-death signal (_child_setup): a BG3 that crashes or is killed would leave this
+        # coordinator running, and the next BG3 would start a second one beside it (both writing run/coord.json).
+        # So it watches for its own BG3 and stops as on SIGTERM, wherever it is waiting.
+        def bg3_watch():
+            while not stop['now']:
+                if bg3_run() is None:
+                    log('BG3 (pid %s) is gone: stopping' % os.environ.get('WOWBG3_BG3_PID'))
+                    stop.update(now=True)
+                    return
+                time.sleep(1.0)
+        threading.Thread(target=bg3_watch, daemon=True).start()
     for d in (LOGS, RUN, LINK, CAPTURE, SHM / 'tav'):
         d.mkdir(parents=True, exist_ok=True)
     host_json()
@@ -997,7 +1127,7 @@ def main():
                 log('BG3 stopped: lifecycle done')
                 break
         except Exception as e:
-            log('step error: %r' % e)
+            log('step error: %r (at %s)' % (e, where(e)))
             time.sleep(5.0)
         REL.tick()
         if server_state() != 'running':
@@ -1005,7 +1135,7 @@ def main():
             life.down('the WoW server stopped')
             if not wait_server(stop):
                 break
-        time.sleep(0.5)
+        time.sleep(0.1)  # a pass reads a few small files; at 0.5 s a loaded session waited a quarter second on average
     stop['now'] = True   # ends the Busy writer
     time.sleep(0.1)
     status('stopping')

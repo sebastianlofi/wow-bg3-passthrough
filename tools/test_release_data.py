@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The release ships no Blizzard-derived data: release/build-release.py's check and the server pack's scripts."""
+"""The release ships no Blizzard-derived data and nothing made from the player's files: release/build-release.py's
+check and the server pack's scripts. (vmangos' database ships as a pack: tools/test_release_sqlpack.py.)"""
 import importlib.util, re, tempfile
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def test_nothing_ships_the_sql_or_a_seed():
     assert 'abilities_seed' not in rel and 'abilities-seed.json.gz"' not in rel
     assert not any('seed' in t for t in br.TOOLS + br.TOOLS_LATER)
     srv = (ROOT / 'server/wowbg3-server.sh').read_text()
-    assert '$ROOT/sql/' not in srv and 'fetch-sql.py" fetch' in srv
+    assert '$ROOT/sql/' not in srv and 'fetch-sql.py" fetch' in srv and '$ROOT/sqlpack' in srv
     # The server's pins are in one place, sourced by the build too.
     assert 'sql.lock' in (ROOT / 'server/pins.sh').read_text()
 

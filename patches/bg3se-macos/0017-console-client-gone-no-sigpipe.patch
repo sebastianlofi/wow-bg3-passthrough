@@ -1,0 +1,17 @@
+diff --git a/src/console/console.c b/src/console/console.c
+index d225b31..6a9aaf8 100644
+--- a/src/console/console.c
++++ b/src/console/console.c
+@@ -234,6 +234,12 @@ static void socket_accept_clients(void) {
+         int flags = fcntl(client_fd, F_GETFL, 0);
+         fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+ 
++        // WOW-BG3 patch 0017: a write to a client that has gone must fail with EPIPE, not raise
++        // SIGPIPE. Its default action ends the process: a console client that closed before its
++        // command's output was written (`echo cmd | nc -U`) ended the game, with no crash report.
++        int no_sigpipe = 1;
++        setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
++
+         // Find a free slot
+         int slot = -1;
+         for (int i = 0; i < MAX_CLIENTS; i++) {

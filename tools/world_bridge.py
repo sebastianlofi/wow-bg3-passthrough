@@ -47,8 +47,10 @@ LINK = IO / 'link'
 CELLS = Path('/tmp/wowbg3/cells')  # wow_arena.py output per square (tmpfs, overwritten)
 sys.path.insert(0, str(ROOT / 'link/tools'))
 import wow_arena  # noqa: E402
+import osproc  # noqa: E402
 import wow_stand  # noqa: E402
 import wow_places  # noqa: E402
+import tile_parts  # noqa: E402
 
 
 YD = 0.9144
@@ -133,6 +135,19 @@ def run_id():
     return c['RunId']
 
 
+def bridge_id(pid=None):
+    """This bridge as world mode's owner: "PID START" (osproc.start_time tells it from a later process with the
+    same pid). WorldMode.lua keeps it with the session it starts (world-status.json Owner)."""
+    pid = os.getpid() if pid is None else pid
+    return '%d %s' % (pid, osproc.start_time(pid))
+
+
+def owner_alive(owner):
+    """Whether the bridge named `owner` ("PID START") still runs."""
+    pid, _, started = str(owner or '').partition(' ')
+    return pid.isdigit() and started != '' and osproc.start_time(int(pid)) == started
+
+
 def player_wow():
     raw = (LINK / 'camera.bin').read_bytes()
     assert len(raw) >= 96 and raw[:4] == b'WBC1', 'no benilla camera stream'
@@ -170,21 +185,6 @@ def tav(since=0.0):
     wx, wy, wz, bx, by, bz, yaw = struct.unpack_from('<7f', raw, 8)
     flags, seq2 = struct.unpack_from('<II', raw, 36)
     return ((wx, wy, wz), (bx, by, bz)) if seq == seq2 else None
-
-
-def tav_flags(since=0.0):
-    """tav.bin's flags (1 the hero in a BG3 fight, 2 BG3's sound muted), 0 without a fresh record."""
-    try:
-        path = LINK / 'tav.bin'
-        if path.stat().st_mtime < since:
-            return 0
-        raw = path.read_bytes()
-    except FileNotFoundError:
-        return 0
-    if len(raw) < 44 or raw[:4] != b'TAV1':
-        return 0
-    flags, = struct.unpack_from('<I', raw, 36)
-    return flags
 
 
 def camp_state(run):
@@ -336,7 +336,7 @@ def wait_hero(seconds):
             print(time.strftime('%H:%M:%S'), 'hero', h.get('Uuid'), h.get('Name'), 'in', h.get('Region'), flush=True)
             return h
         assert time.time() < end, 'no hero ready for world mode (wow-bg3/hero.json: %s)' % (h,)
-        time.sleep(1.0)
+        time.sleep(0.1)
 
 
 def atomic_write(path, data):
@@ -535,6 +535,16 @@ def prune_cuts():
                 shutil.rmtree(d, ignore_errors=True)
 
 
+def partial_tiles(out, map_id):
+    """The movement tiles (their names) a cut in folder `out` read as parts (tile_parts.py): its ground ends at their
+    window's edge, and the square is cut again once a whole tile is there (World.recut_whole)."""
+    try:
+        meta = json.loads((Path(out) / 'arena.json').read_text())
+    except (OSError, ValueError):
+        return []
+    return ['%03d%02d%02d' % (map_id, tx, ty) for tx, ty in meta.get('partial_tiles') or ()]
+
+
 def face_under(tris, x, y, z):
     """The height of the nearest WoW face under a walker's feet at BG3 (x, y, z), or None: nothing of WoW's lies
     under it, the only real fall. Anything else is standing, or in the air over what it will land on (a shove off
@@ -577,6 +587,27 @@ class Walker:
         self.seen = 0.0
         self.pos = None          # its BG3 position as last read
         self.at = None           # the WoW point its squares are cut for (World.at_for), None: the session's
+
+
+WHOLE = None   # tile_parts.Whole: whole movement tiles built ahead (and behind parts), for every session of this bridge
+# The movement tiles within this many yards of a member are built ahead, on spare cores below the game (follow:
+# prefetch). The ground the bridge keeps reaches about 180 yd from a member (4 squares a side, each cut 3 yd past its
+# square), so a tile is under way well before a square of it is cut, and walking into a new tile does not wait for
+# its build (the cut finds it built, or waits for the build already running).
+PREFETCH_YD = float(os.environ.get('WOWBG3_TILE_PREFETCH_YD') or 320.0)
+
+
+def start_whole(map_id, maps, wx, wy, reach):
+    """The whole movement tiles under WoW (wx, wy) +- reach that are missing start building behind the parts the cut
+    builds (tile_parts.py: on spare cores, low priority, the server swaps each part for its whole tile). At once, so the
+    whole tile is under way while the part is built."""
+    global WHOLE
+    import tile_parts   # beside wow_arena.py
+    if WHOLE is None:
+        WHOLE = tile_parts.Whole(wow_stand.data_dir('WOW_BG3_MMAPS', 'mmaps'))
+    for tx, ty in sorted({tile_parts.adt(x, y) for x in (wx - reach, wx + reach) for y in (wy - reach, wy + reach)}):
+        if (Path(maps) / ('%03d%02d%02d.map' % (map_id, tx, ty))).exists() or wow_arena.bare(maps, map_id):
+            WHOLE.start(map_id, tx, ty)
 
 
 class World:
@@ -655,7 +686,7 @@ class World:
                     return s.get('OK') is True, s.get('Error')
             except (FileNotFoundError, json.JSONDecodeError):
                 pass
-            time.sleep(0.2)
+            time.sleep(0.02)  # the mod reads its commands every tick now; 0.2 s here was a tenth of a second lost a command
         return False, 'no report from the mod in %d s' % timeout
 
     # ---- squares ----
@@ -691,10 +722,17 @@ class World:
         if len(todo) < 2:
             return
         maps, mmaps = wow_stand.data_dir('WOW_BG3_MAPS', 'maps'), wow_stand.data_dir('WOW_BG3_MMAPS', 'mmaps')
-        for ij in todo:
-            minx, minz = self.cell_min(ij)
-            wx, wy = self.wow_xy(minx + CELL / 2, minz + CELL / 2)
-            wow_arena.ensure_mmtiles(mmaps, maps, self.map, wx, wy, CELL / 2 / wow_arena.YD + 3)
+        if tile_parts.PARTS:   # the whole tiles under way while the parts build
+            for ij in todo:
+                minx, minz = self.cell_min(ij)
+                start_whole(self.map, maps, *self.wow_xy(minx + CELL / 2, minz + CELL / 2), CELL / 2 / wow_arena.YD + 3)
+        # The movement map under all of them in one go: square by square, a part (tile_parts.py) was rebuilt wider for
+        # each next square (four builds for a Start's four squares, each larger than the last).
+        mids = [self.wow_xy(self.cell_min(ij)[0] + CELL / 2, self.cell_min(ij)[1] + CELL / 2) for ij in todo]
+        x0, x1 = min(m[0] for m in mids), max(m[0] for m in mids)
+        y0, y1 = min(m[1] for m in mids), max(m[1] for m in mids)
+        wow_arena.ensure_mmtiles(mmaps, maps, self.map, (x0 + x1) / 2, (y0 + y1) / 2,
+                                 max(x1 - x0, y1 - y0) / 2 + CELL / 2 / wow_arena.YD + 3)
         with concurrent.futures.ThreadPoolExecutor(CUT_JOBS) as pool:
             for ij, f in [(ij, pool.submit(subprocess.run, cmds[ij][0], check=True, stdout=subprocess.DEVNULL)) for ij in todo]:
                 f.result()
@@ -711,6 +749,10 @@ class World:
         if ij in self.ready:
             self.ready.discard(ij)
         elif cmd:
+            if tile_parts.PARTS:   # the whole tiles under way while the cut builds its parts
+                minx, minz = self.cell_min(ij)
+                start_whole(self.map, wow_stand.data_dir('WOW_BG3_MAPS', 'maps'),
+                            *self.wow_xy(minx + CELL / 2, minz + CELL / 2), CELL / 2 / YD + 3)
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         minx, minz = self.cell_min(ij)
         cx, cz = minx + CELL / 2, minz + CELL / 2
@@ -739,7 +781,7 @@ class World:
         base = math.floor((min(floors) - 0.5) * 50) / 50
         assert max(floors) - base < 1300, 'a square spans more height than a subgrid holds'
         cell = {'ij': ij, 'min': (minx, minz), 'base': base, 'tiles': tiles, 'section': section, 'tris': tris,
-                'kinds': kinds, 'storey': None, 'under': under}
+                'kinds': kinds, 'storey': None, 'under': under, 'partial': partial_tiles(out, self.map)}
         if STOREYS:
             meta = json.loads((out / 'arena.json').read_text())
             ups = meta.get('storey_levels') or []
@@ -1217,10 +1259,14 @@ class World:
         cells = self.cells_for(pairs)
         self.write_triangles(want)
         self.rays = sorted(want)
-        seq = self.command('Start', Centre=list(self.centre), WowOrigin=list(self.origin), Spot=list(self.spot()),
-                           Cells=cells, PoolSize=self.pool,
-                           Layer=self.a.layers[0], Layers=self.a.layers)
+        start = dict(Centre=list(self.centre), WowOrigin=list(self.origin), Spot=list(self.spot()), Cells=cells,
+                     PoolSize=self.pool, Layer=self.a.layers[0], Layers=self.a.layers, Bridge=bridge_id())
+        self.take_over()
+        seq = self.command('Start', **start)
         ok, err = self.wait_done(seq, 90)
+        if not ok and self.take_over():  # a session whose Start was still running when the status above was read
+            seq = self.command('Start', **start)
+            ok, err = self.wait_done(seq, 90)
         assert ok, 'Start failed: %s' % err
         self.placed = dict(pairs)
         try:
@@ -1233,6 +1279,28 @@ class World:
         print('start: %d squares cut now, %d read from cuts kept' % tuple(self.cuts), flush=True)
         self.started = time.time()
         self.publish(True)
+
+    def take_over(self):
+        """The world session a bridge that is gone left running (ended by force with its coordinator, it sent no
+        Stop): stopped here, with the Stop that bridge never sent, so its pool goes home and a Start can take it.
+        A session whose bridge still runs is never touched. True when a session was stopped."""
+        try:
+            s = json.loads((IO / 'world-status.json').read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return False
+        if s.get('RunId') != self.run or s.get('Active') is not True:
+            return False
+        owner = s.get('Owner')
+        if owner == bridge_id():
+            return False  # this bridge's own session: its moves stop it themselves
+        # Every bridge of this release names itself at Start; a session without an owner has no bridge to ask.
+        assert not owner_alive(owner), 'world mode is running for another bridge (%s), which still runs' % owner
+        print(time.strftime('%H:%M:%S'), 'world mode left running by %s, which is gone: stopping it'
+              % ('bridge %s' % owner if owner else 'a bridge that named no owner'), flush=True)
+        seq = self.command('Stop')
+        ok, err = self.wait_done(seq, 60)
+        assert ok, 'Stop of the session bridge %s left failed: %s' % (owner, err)
+        return True
 
     def took(self, k, ij):
         """Pool subgrid k has square ij now, on both sides."""
@@ -1358,9 +1426,10 @@ class World:
         if cross and not arrived and not (isinstance(m.get('Via'), str) and isinstance(m.get('Char'), str)):
             answer(False, 'another continent needs Via (a game_tele place there) and Char')
             return self
-        if tav_flags(self.started + 1.0) & 1:
-            answer(False, 'not during a BG3 fight')
-            return self
+        # A move asked for in a BG3 fight goes: the mod ends the fight for those it takes, as a flee does, and then
+        # moves them (Party.lua's Move on a jump; its LeaveFight at the Stop of a move through a Stop and a Start).
+        # It was refused here by tav.bin's flag, the client's view and a file behind: a fight that had just begun
+        # passed, and the hero was moved inside BG3's combat and downed.
         if camp_state(self.run):
             answer(False, 'not from camp')
             return self
@@ -1399,7 +1468,7 @@ class World:
                 return self
             print('move: no jump (%s); the whole party moves through a Stop and a Start' % why, flush=True)
         covered()
-        seq = self.command('Stop')
+        seq = self.command('Stop', LeaveFight=True)
         ok, err = self.wait_done(seq, 60)
         if not ok:
             print('Stop before the move failed:', err, flush=True)
@@ -1533,13 +1602,44 @@ class World:
             return 'world-console.py: %s' % ((r.stderr or r.stdout or '').strip()[-200:])
         return self.arrive(target)
 
+    def recut_whole(self):
+        """Squares cut from a movement tile's part (tile_parts.py) whose whole tile is there now: out of the cache, and
+        the placed ones restamped (follow: the same pool subgrid, the same place, the new cut), so the ground that
+        ended at the part's edge goes on. The part's polygons are the whole tile's, so nothing else of them changes."""
+        mmaps = Path(wow_stand.data_dir('WOW_BG3_MMAPS', 'mmaps'))
+        for ij, cell in list(self.cells.items()):
+            names = cell.get('partial')
+            if not names:
+                continue
+            whole = [n for n in names if (mmaps / (n + '.mmtile')).exists()]
+            if not whole:
+                continue
+            self.cells.pop(ij, None)
+            self.ready.discard(ij)
+            placed = {q for q in self.placed.values() if q[:2] == ij}
+            self.restamp |= placed
+            print(time.strftime('%H:%M:%S'), 'ground: square %s cut again from whole movement tile %s (it was cut from '
+                  'a part; %s)' % (ij, ' '.join(whole), 'placed, restamped' if placed else 'not placed'), flush=True)
+
+    def prefetch(self, members):
+        """The movement tiles within PREFETCH_YD of every member start building ahead (start_whole): the first walk
+        into a tile used to hold its squares back for the tile's whole build."""
+        maps = wow_stand.data_dir('WOW_BG3_MAPS', 'maps')
+        for _, p, _ in members:
+            try:
+                start_whole(self.map, maps, *self.wow_xy(p[0], p[2]), PREFETCH_YD)
+            except OSError as e:
+                print('prefetch: %r' % e, flush=True)
+
     def follow(self):
+        self.recut_whole()
         # Tav's record counts once WorldMode has teleported her (it publishes only after Start).
         t = tav(self.started + 1.0)
         if not t:
             return
         _, hero_pos = t
         members = self.read_members(hero_pos)
+        self.prefetch(members)
         for w, p, dead in members:
             if not dead:
                 self.fall_alarm(w, p[0], p[1], p[2])
@@ -1735,20 +1835,14 @@ def main():
     # --party-floor is what every run does now: a treadmill per party member.
     a.floor = max(2, min(6, a.floor))
     wait_hero(a.wait_hero)
-    # The first trip to a flight point waits for nothing: its movement tiles and its squares are built ahead, at the lowest priority.
-    if os.environ.get('WOW_BG3_SERVER') and os.environ.get('WOWBG3_SERVER_VAR'):
-        try:
-            subprocess.Popen(['nice', '-n', '19', sys.executable, str(Path(__file__).resolve().parent / 'wow_waypoints.py'), 'prewarm',
-                              str(Path(os.environ['WOWBG3_SERVER_VAR']) / 'data/5875/dbc')]  + [str(a.floor)],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError as e:
-            print('movement tiles ahead:', e, flush=True)
+    # Nothing is built ahead for the flight points any more (it was, at the lowest priority, at every session's
+    # start: every point's movement tiles and squares, most of them for places the player never goes): a place's
+    # tiles and squares are made when the party goes there, under the move's cover (move: ensure_mmtiles, cut).
     w = World(a)
     # A bridge that was killed left Active true: Camp.lua would take the coming Start's jump to the void for BG3's own travel.
     w.publish(False)
     stop = {'now': False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
-    signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
+    osproc.on_stop(lambda: stop.update(now=True))
     load_lifts(a.maps)
     w.start()
     sight = FarSight(w)

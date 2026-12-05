@@ -9,14 +9,14 @@ The release zip has its own README with the same steps; this page adds what is b
 - Your own World of Warcraft 1.12.1 client, build 5875, English. WOW-BG3 never runs `WoW.exe`; it
   reads the client's `Data/` folder to build the local server's data and the textures it needs.
 - About 15 GB of free disk space: your WoW client copy (about 5 GB) and up to about 10 GB the mod builds from it.
-- An internet connection for the first start only (a 48 MB download, see below).
+- No internet connection, at the first start or later: everything is in the release.
 - Nothing else: the release brings the Linux Script Extender (bg3le with WOW-BG3's patches), the
-  local WoW server (vmangos and MariaDB), the WoW engine (benilla), a Python for its tools and the
-  licence texts of all of them.
+  local WoW server (vmangos and MariaDB) with vmangos' world database, the WoW engine (benilla), a
+  Python for its tools and the licence texts of all of them.
 
 ## Steps
 
-1. Download `WOW-BG3-0.1.0.zip` from the [Releases page](https://github.com/sebastianlofi/wow-bg3-passthrough/releases) and unpack it anywhere.
+1. Download `WOW-BG3-0.2.0.zip` from the [Releases page](https://github.com/sebastianlofi/wow-bg3-passthrough/releases) and unpack it anywhere.
 2. Copy `WOW-BG3.pak` and the `WOW-BG3/` folder into BG3's Mods folder,
    `~/.local/share/Larian Studios/Baldur's Gate 3/Mods/`, side by side.
 3. Copy your WoW 1.12.1 client into `Mods/WOW-BG3/WoW/`, so that `Mods/WOW-BG3/WoW/Data/` exists.
@@ -36,19 +36,17 @@ The release zip has its own README with the same steps; this page adds what is b
    character. The loading screen stays up until the WoW side is ready; then you stand in the WoW start
    zone of your character's race.
 
-The very first start builds the server's data from your WoW files and the first movement maps, and
-downloads the server's world database once (about 48 MB from vmangos' public sources, checked against the
-hashes in `server/sql.lock`; kept in `Mods/WOW-BG3/data/server/downloads`): about three minutes behind
-the loading screen. It needs the internet that once; offline it stops with a message, and the next start
-tries again. The mobs' abilities are made from that database and your WoW files before BG3 reads its stats
-(bg3le patch 0008), so the first time WOW-BG3 runs BG3 stays on its loading screen for about two minutes
-before the main menu. Later starts and loads take under a minute and need no internet.
+The very first start builds the server's maps from your WoW files, unpacks the server's world database and
+builds the first movement map: under twenty seconds, most of it while you are in character creation, and a
+few seconds more on the first loading screen. No internet is needed, then or later.
 
-Why the download: the WoW server needs a world database (every NPC, quest, item, vendor and spawn).
-It is Blizzard-derived, so this mod can't ship it, and your WoW client doesn't contain it, so it can't
-be built from your client either. The first start fetches it from vmangos' public sources (the WoW
-server this mod uses), at a pinned version, and checks every file against the checksums that ship with
-the mod (`server/sql.lock`) before using it. Nothing else is downloaded, and nothing is sent anywhere.
+About the world database: the WoW server needs one (every NPC, quest, item, vendor and spawn), and your WoW
+client doesn't contain it. The release carries the one the vmangos project publishes (the WoW server this mod
+uses), at a pinned version, with its licence (GPL-2.0) and a note of where it comes from. It is the vmangos
+project's own work, not a copy of Blizzard's files. It comes ready made in `server/dbpack/` (MariaDB's data
+folder after the import; the first start checks it against its checksum and unpacks it) and as its SQL in
+`server/sqlpack/` (the source of the ready-made folder, checked against `server/sql.lock`). Nothing is
+downloaded, and nothing is sent anywhere.
 
 ## What happens on your machine
 
@@ -61,7 +59,7 @@ the mod (`server/sql.lock`) before using it. Nothing else is downloaded, and not
   matches your BG3 character's race and class. You never log in to anything.
 - Data lives in the mod's own folder, `Mods/WOW-BG3/data/` (nothing outside BG3's Mods folder): the server's data and database, the WoW side of your
   saves (snapshots), logs (`logs/`) and status files (`run/launcher.json`, `run/coord.json`: during the first
-  start its `Detail` says the server's step, such as the download's progress, and `Error` why it failed).
+  start its `Detail` says the server's step, such as the database import's progress, and `Error` why it failed).
 - Settings: `Mods/WOW-BG3/settings.conf` (WoW's sound, view distance, test chat commands). Read when
   BG3 starts. This beta ships `debug_commands = 1`, so every `/wowbg3` command typed in WoW's chat
   works, the test ones included (`refill`, `tp`, `where`, `find`, `faction`, `level`, `xprate`, `learn`, `unlearn`); `0`
@@ -89,9 +87,12 @@ While BG3 runs, WoW's picture is passed through a folder in memory, `/dev/shm/wo
 container beside the desktop) never share it. Only you can read it. If a folder of that name is already there and is
 not yours, the mod leaves it alone and uses one of its own in your runtime folder (`$XDG_RUNTIME_DIR/wow-bg3`) instead.
 
-- **Network.** The first start downloads the WoW server's world database once (above). Nothing else is downloaded
-  and nothing is sent anywhere. The local WoW server answers on your own machine only (127.0.0.1, ports 3744 and
-  8105); its database has no network port at all. Nothing else listens. The Script Extender has a Lua debugger for
+- **Network.** Nothing is downloaded and nothing is sent anywhere: the WoW server's world database is in the
+  release (above), and the hidden WoW client does not fetch the login screen's server alert. The local WoW server
+  opens no network port: its logon and world servers and its database each listen on a socket file (in the mod's
+  own folder, or your temp folder when that path is too long; a named pipe for the database on Windows), which only
+  programs on your machine can open. Nothing else
+  listens. The Script Extender has a Lua debugger for
   mod authors (127.0.0.1:9998), which stock bg3le opens at every start; WOW-BG3's build keeps it closed unless you
   ask for it (`BG3LE_DEBUG=1` in BG3's launch options, or `"EnableLuaDebugger": true` in
   `ScriptExtenderSettings.json`), because it runs whatever Lua any program on your PC sends it.

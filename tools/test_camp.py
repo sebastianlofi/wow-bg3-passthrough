@@ -330,6 +330,31 @@ class Publish(unittest.TestCase):
         self.assertGreater(len(self.sent()), n)
         self.assertEqual(self.sent()[-1][0], -2000)
 
+    def test_world_modes_own_jump_goes_out_at_once(self):
+        """jump() names the spot it sends the hero to (camp.Own). The Move takes ticks, and the publishes in them
+        take the old spot as Last again: the landing used to be held 210 ticks like a trip to camp (Mac 0.2.0.4:
+        the camera stayed at the place left after every jump over 150 m)."""
+        L = self.L
+        self.run_ticks(6)
+        L.execute('camp_table.Last, camp_table.Hold, camp_table.Own = nil, nil, {S = {-2000, 121, -1000}, Until = ticks + 600}')
+        self.run_ticks(6)   # the Move has not landed: the old spot goes out and is Last again
+        self.assertEqual(self.sent()[-1][0], -2600)
+        L.execute('where = {-2001, 120, -1000}')   # landed, a metre from the spot asked for
+        self.run_ticks(3)
+        self.assertEqual(self.sent()[-1][0], -2001)
+        self.assertIsNone(L.eval('camp_table.Hold'))
+        self.assertIsNone(L.eval('camp_table.Own'))
+
+    def test_another_jump_during_an_own_one_is_still_held(self):
+        L = self.L
+        self.run_ticks(6)
+        n = len(self.sent())
+        L.execute('camp_table.Own = {S = {-2000, 121, -1000}, Until = ticks + 600}')
+        L.execute('where = {384, 6, -752}')   # camp, not the spot world mode asked for
+        self.run_ticks(30)
+        self.assertEqual(len(self.sent()), n)
+        self.assertIsNotNone(L.eval('camp_table.Hold'))
+
     def test_undone_travel_never_goes_out(self):
         L = self.L
         self.run_ticks(6)

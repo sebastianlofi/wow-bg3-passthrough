@@ -544,7 +544,7 @@ local function putBack(u, member, count, why)
     pcall(Osi.ToInventory, u, member, count, 0, 0)
 end
 
--- ---- a WoW item put on BG3's ground (the maintainer, 2026-11-14: "items should be placable on the ground"; his
+-- ---- a WoW item put on BG3's ground (the maintainer: "items should be placable on the ground"; his
 -- choice: WoW loses it while it lies there and gets it back when it is picked up) ----
 -- An item of a member's lying in the world (dropped, placed, landed after a throw) leaves WoW at once (the bridge's
 -- `del`) and carries what it was (PARK_VAR: member, entry, count, WoW's random property and durability) under a tag of
@@ -1745,7 +1745,7 @@ local function returnPiece(u, h)
     if amount then pcall(Osi.SetStackAmount, stack, amount + (q(Osi.GetStackAmount, u) or 0)) end
     dropPiece(u)
 end
--- A part split off a member's stack and put in another member's bag (the maintainer, 2026-11-14: moves between the party's
+-- A part split off a member's stack and put in another member's bag (the maintainer: moves between the party's
 -- inventories are fully supported and keep where the player put the item; food moved to another member had gone back,
 -- or been made again where BG3 sends new food, the Camp Supply Sack). WoW moves that many of the entry from the one to
 -- the other (del, add); the part becomes the receiver's stack where it lies, or joins the one it has (onReplies).
@@ -1978,41 +1978,49 @@ function M.Start(id)
     end)
     Ext.Events.Tick:Subscribe(function()
         tick = tick + 1
+        -- Each step under its own name (LuaProf.Section): one that holds the tick for long is logged by name. This
+        -- handler held the server's tick 6.0 s on a new game's first seconds (Mac 0.2.0.4) and 4.2 s the night
+        -- before; the items it made took the last 0.2 s of it, the rest is not known yet.
+        local P = Ext.Require("LuaProf.lua").Section
         -- Every tick: a take's place is where the looter stood at BG3's take (M.PlaceOf), to the frame.
-        if Ext.Utils.GetGameState() == "Running" then pcall(lootMerged) end
+        if Ext.Utils.GetGameState() == "Running" then P("inventory lootMerged", pcall, lootMerged) end
         if tick % 10 ~= 0 or Ext.Utils.GetGameState() ~= "Running" then return end
-        if not made then M.MakeAll() end
-        pcall(settleWares)
-        ledger = ledger or readLedger()
-        pcall(lookArrows)
-        pcall(lookPurses)
-        pcall(settleRest) -- after the looks: a trade that closed has written its last into its own day
+        if not made then P("inventory MakeAll", M.MakeAll) end
+        P("inventory settleWares", pcall, settleWares)
+        ledger = ledger or P("inventory readLedger", readLedger)
+        P("inventory lookArrows", pcall, lookArrows)
+        P("inventory lookPurses", pcall, lookPurses)
+        P("inventory settleRest", pcall, settleRest) -- after the looks: a trade that closed has written its last into its own day
         if reqSeq == 0 then M.Request({Op = "list"}) end -- hello: the bridge answers this state from now on
-        if not M.Redressed then M.Redressed = M.Redress() end
+        if not M.Redressed then M.Redressed = P("inventory Redress", M.Redress) end
         if tick % 60 == 0 and M.IconsIn() then
-            local okR, n = pcall(M.Redress)
+            local okR, n = P("inventory Redress (icons)", pcall, M.Redress)
             Ext.Log.Print("WOW-BG3 inventory: WoW's icons are in BG3's atlas map: " .. tostring(okR and n or 0) .. " items dressed again")
         end
-        for u, f in pairs(M.Fresh) do
-            if tick - f.Tick >= 10 then M.Fresh[u] = nil; pcall(M.DressFresh, u, f.Row) end
-        end
+        P("inventory DressFresh", function()
+            for u, f in pairs(M.Fresh) do
+                if tick - f.Tick >= 10 then M.Fresh[u] = nil; pcall(M.DressFresh, u, f.Row) end
+            end
+        end)
         if tick % 20 == 0 then
-            pcall(M.NotePieces)
-            pcall(M.SetPrices)
-            pcall(M.PriceArrows)
+            P("inventory NotePieces", pcall, M.NotePieces)
+            P("inventory SetPrices", pcall, M.SetPrices)
+            P("inventory PriceArrows", pcall, M.PriceArrows)
         end
         for u, t in pairs(pendingItem) do if tick - t > 1800 then pendingItem[u] = nil end end
-        for u, d in pairs(M.CorpseDue) do
-            local lt = lastInv and (lastInv.Loot or {})[d.Guid]
-            if d.Asked and lt and ((lt.Money or 0) > 0 or #(lt.Items or {}) > 0) then
-                M.CorpseDue[u] = nil -- WoW's loot is there
-            elseif tick >= d.Tick then
-                M.OpenCorpse(u, d.Guid, Hero.Uuid())
-                d.Asked, d.Left, d.Tick = true, d.Left - 1, tick + 30
-                if d.Left <= 0 then M.CorpseDue[u] = nil end
+        P("inventory corpses", function()
+            for u, d in pairs(M.CorpseDue) do
+                local lt = lastInv and (lastInv.Loot or {})[d.Guid]
+                if d.Asked and lt and ((lt.Money or 0) > 0 or #(lt.Items or {}) > 0) then
+                    M.CorpseDue[u] = nil -- WoW's loot is there
+                elseif tick >= d.Tick then
+                    M.OpenCorpse(u, d.Guid, Hero.Uuid())
+                    d.Asked, d.Left, d.Tick = true, d.Left - 1, tick + 30
+                    if d.Left <= 0 then M.CorpseDue[u] = nil end
+                end
             end
-        end
-        pcall(research, rstate)
+        end)
+        P("inventory research", pcall, research, rstate)
         local raw = Ext.IO.LoadFile(IO .. "inventory.json")
         if raw and raw ~= lastRaw then
             lastRaw = raw
@@ -2023,15 +2031,15 @@ function M.Start(id)
                 state.Seq = inv.Seq
                 lastInv = inv
                 local okR, err = pcall(function()
-                    onReplies(inv)
-                    M.Reconcile(inv)
-                    fillVendors(inv)
+                    P("inventory onReplies", onReplies, inv)
+                    P("inventory Reconcile", M.Reconcile, inv)
+                    P("inventory fillVendors", fillVendors, inv)
                 end)
                 if not okR then note(err) end
             end
         end
         if tick % 60 == 0 then
-            pcall(M.SaveUsed)
+            P("inventory SaveUsed", pcall, M.SaveUsed)
             state.Tick, state.RunId, state.MadeMs, state.ReqSeq = tick, runId, M.MadeMs, reqSeq
             state.Stolen, state.Strays = M.Stolen, M.Strays
             Ext.IO.SaveFile(IO .. "inventory-status.json", Ext.Json.Stringify(state))

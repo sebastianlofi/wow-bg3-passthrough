@@ -1,0 +1,199 @@
+diff --git a/contrib/vmap_extractor/vmapextract/model.cpp b/contrib/vmap_extractor/vmapextract/model.cpp
+--- a/contrib/vmap_extractor/vmapextract/model.cpp
++++ b/contrib/vmap_extractor/vmapextract/model.cpp
+@@ -168,19 +168,15 @@ ModelInstance::ModelInstance(MPQFile& f, const char* ModelInstName, uint32 mapID
+     char tempname[512];
+     snprintf(tempname, sizeof(tempname), "%s/%s", szWorkDirWmo, ModelInstName);
+ 
+-    FILE* input = fopen(tempname, "r+b");
+-    if (!input)
++    int nVertices;
++    int const got = ReadModelVertexCount(tempname, nVertices);
++    if (!got)
+     {
+         //printf("ModelInstance::ModelInstance couldn't open %s\n", tempname);
+         return;
+     }
+ 
+-    fseek(input, 8, SEEK_SET); // get the correct no of vertices
+-    int nVertices;
+-    int count = fread(&nVertices, sizeof (int), 1, input);
+-    fclose(input);
+-
+-    if (count != 1 || nVertices == 0)
++    if (got != 1 || nVertices == 0)
+         return;
+ 
+     uint16 adtId = 0; // not used for models
+@@ -254,16 +250,12 @@ void Doodad::ExtractSet(WMODoodadData const& doodadData, ADT::MODF const& wmo, u
+         }
+ 
+         std::string tempname = std::string(szWorkDirWmo) + "/" + ModelInstName;
+-        FILE* input = fopen(tempname.c_str(), "r+b");
+-        if (!input)
+-            continue;
+-
+-        fseek(input, 8, SEEK_SET); // get the correct no of vertices
+         int nVertices;
+-        int count = fread(&nVertices, sizeof(int), 1, input);
+-        fclose(input);
++        int const got = ReadModelVertexCount(tempname.c_str(), nVertices);
++        if (!got)
++            continue;
+ 
+-        if (count != 1 || nVertices == 0)
++        if (got != 1 || nVertices == 0)
+             continue;
+ 
+         ++doodadId;
+diff --git a/contrib/vmap_extractor/vmapextract/vmapexport.cpp b/contrib/vmap_extractor/vmapextract/vmapexport.cpp
+--- a/contrib/vmap_extractor/vmapextract/vmapexport.cpp
++++ b/contrib/vmap_extractor/vmapextract/vmapexport.cpp
+@@ -40,6 +40,7 @@
+ 
+ #include <map>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ //From Extractor
+ #include "wdtfile.h"
+@@ -95,14 +96,48 @@ uint32 GenerateUniqueObjectId(uint32 clientId, uint16 clientDoodadId)
+ 
+ bool FileExists(const char* file)
+ {
++    // Asked for every model of every map tile that names it. A file found once stays: nothing here deletes a file
++    // after it has been found (ExtractSingleWmo removes only the broken WMO it has just written, which this
++    // answered "missing" for), so only "found" is remembered and "missing" is asked again.
++    static std::unordered_set<std::string> found;
++    if (found.count(file))
++        return true;
+     if (FILE* n = fopen(file, "rb"))
+     {
+         fclose(n);
++        found.emplace(file);
+         return true;
+     }
+     return false;
+ }
+ 
++int ReadModelVertexCount(const char* path, int& nVertices)
++{
++    // Each placed instance of a model asked for it with its own fopen: tens of thousands of opens of the same few
++    // thousand files, most of VMapExtractor's time.
++    static std::unordered_map<std::string, int> counts;
++    auto known = counts.find(path);
++    if (known != counts.end())
++    {
++        if (known->second < 0)
++            return -1;
++        nVertices = known->second;
++        return 1;
++    }
++    FILE* input = fopen(path, "r+b");
++    if (!input)
++        return 0;
++    fseek(input, 8, SEEK_SET); // get the correct no of vertices
++    int n;
++    int count = fread(&n, sizeof(int), 1, input);
++    fclose(input);
++    counts.emplace(path, count == 1 ? n : -1);
++    if (count != 1)
++        return -1;
++    nVertices = n;
++    return 1;
++}
++
+ void strToLower(char* str)
+ {
+     while (*str)
+diff --git a/contrib/vmap_extractor/vmapextract/vmapexport.h b/contrib/vmap_extractor/vmapextract/vmapexport.h
+--- a/contrib/vmap_extractor/vmapextract/vmapexport.h
++++ b/contrib/vmap_extractor/vmapextract/vmapexport.h
+@@ -45,6 +45,12 @@ extern std::unordered_map<std::string, WMODoodadData> WmoDoodads;
+ uint32 GenerateUniqueObjectId(uint32 clientId, uint16 clientDoodadId);
+ 
+ bool FileExists(const char* file);
++// The vertex count at offset 8 of a converted model or WMO file in szWorkDirWmo. 0: no such file; 1: read into
++// nVertices; -1: the file is shorter (nVertices untouched). Read from disk once per file: one there is never
++// written again once it exists (every writer checks FileExists first, and a broken WMO is removed before its
++// writer returns), so its count cannot change. A missing file is asked again each time: another path with the
++// same plain name may still be extracted later.
++int ReadModelVertexCount(const char* path, int& nVertices);
+ void strToLower(char* str);
+ 
+ bool ExtractSingleWmo(std::string& fname);
+diff --git a/contrib/vmap_extractor/vmapextract/wmo.cpp b/contrib/vmap_extractor/vmapextract/wmo.cpp
+--- a/contrib/vmap_extractor/vmapextract/wmo.cpp
++++ b/contrib/vmap_extractor/vmapextract/wmo.cpp
+@@ -566,20 +566,13 @@ WMOInstance::WMOInstance(MPQFile& f, const char* WmoInstName, uint32 mapID, uint
+ 
+     char tempname[512];
+     snprintf(tempname, sizeof(tempname), "%s/%s", szWorkDirWmo, WmoInstName);
+-    FILE* input;
+-    input = fopen(tempname, "r+b");
+-
+-    if (!input)
++    int nVertices = 0;   // a file too short to hold it counts as none (it read an unset value)
++    if (!ReadModelVertexCount(tempname, nVertices))
+     {
+         printf("WMOInstance::WMOInstance: couldn't open %s\n", tempname);
+         return;
+     }
+ 
+-    fseek(input, 8, SEEK_SET); // get the correct no of vertices
+-    int nVertices;
+-    IgnoreResult(fread(&nVertices, sizeof(int), 1, input));
+-    fclose(input);
+-
+     if (nVertices == 0)
+         return;
+ 
+diff --git a/src/game/vmap/TileAssembler.cpp b/src/game/vmap/TileAssembler.cpp
+--- a/src/game/vmap/TileAssembler.cpp
++++ b/src/game/vmap/TileAssembler.cpp
+@@ -258,11 +258,19 @@ namespace VMAP
+         modelPosition.iScale = spawn.iScale;
+         modelPosition.init();
+ 
+-        WorldModel_Raw raw_model;
+-        if (!raw_model.Read(modelFilename.c_str()))
+-            return false;
++        auto known = m2Vertices.find(modelFilename);
++        if (known == m2Vertices.end())
++        {
++            WorldModel_Raw raw_model;
++            if (!raw_model.Read(modelFilename.c_str()))
++                return false;
++            std::vector<std::vector<Vector3>> groupVertices(raw_model.groupsArray.size());
++            for (size_t g = 0; g < groupVertices.size(); ++g)
++                groupVertices[g].swap(raw_model.groupsArray[g].vertexArray);
++            known = m2Vertices.emplace(modelFilename, std::move(groupVertices)).first;
++        }
+ 
+-        uint32 groups = raw_model.groupsArray.size();
++        uint32 groups = known->second.size();
+         if (groups != 1)
+             printf("Warning: '%s' does not seem to be a M2 model!\n", modelFilename.c_str());
+ 
+@@ -270,7 +278,7 @@ namespace VMAP
+         bool boundEmpty = true;
+         for (uint32 g = 0; g < groups; ++g) // should be only one for M2 files...
+         {
+-            std::vector<Vector3>& vertices = raw_model.groupsArray[g].vertexArray;
++            std::vector<Vector3> const& vertices = known->second[g];
+ 
+             if (vertices.empty())
+             {
+diff --git a/src/game/vmap/TileAssembler.h b/src/game/vmap/TileAssembler.h
+--- a/src/game/vmap/TileAssembler.h
++++ b/src/game/vmap/TileAssembler.h
+@@ -95,6 +95,9 @@ namespace VMAP
+             std::string iSrcDir;
+             MapData mapData;
+             std::set<std::string> spawnedModelFiles;
++            // Each M2 file's group vertices, read once: calculateTransformedBound needs them for every placed copy
++            // and read the whole file again for each (most of the assembler's time).
++            std::map<std::string, std::vector<std::vector<Vector3>>> m2Vertices;
+ 
+         public:
+             TileAssembler(std::string const& pSrcDirName, std::string const& pDestDirName);

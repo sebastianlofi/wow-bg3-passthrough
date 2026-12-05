@@ -1,0 +1,222 @@
+diff --git a/src/input/input_hooks.m b/src/input/input_hooks.m
+index 6aafb3c..7d0d7df 100644
+--- a/src/input/input_hooks.m
++++ b/src/input/input_hooks.m
+@@ -1,14 +1,15 @@
+ /**
+- * input_hooks.m - CGEventTap for Input Capture
++ * input_hooks.m - in-process input capture
+  *
+- * Uses Core Graphics event tap to intercept keyboard events
+- * system-wide. BG3 macOS renders through its own Metal window
+- * (native Cocoa/AppKit, not SDL) and consumes input before
+- * standard responder-chain hooks see it, so a system-level
+- * tap is required.
+- *
+- * Note: Requires Accessibility permissions on macOS.
++ * WOW-BG3 patch: BG3 macOS takes keyboard and mouse input as Cocoa events through its own
++ * NSApplication subclass (-[BG3Application sendEvent:], then -[LSMTLView keyDown:/keyUp:/
++ * flagsChanged:/mouseMoved:]; IOHID is only its gamepad path). We hook the application's
++ * sendEvent: inside the game and hand each event's CGEvent to the same handler the upstream
++ * CGEventTap used. This sees exactly the game's own input, needs no macOS permission (a
++ * system-wide HID tap needs Input Monitoring and sees every app's keys), and injected keys go
++ * into the game's own event queue, never to another app.
+  */
++#import <objc/runtime.h>
+ 
+ #import <AppKit/AppKit.h>
+ #import <Carbon/Carbon.h>
+@@ -36,9 +37,9 @@
+ static int s_hotkey_count = 0;
+ static int s_next_hotkey_handle = 1;
+ 
+-// CGEventTap
+-static CFMachPortRef s_event_tap = NULL;
+-static CFRunLoopSourceRef s_run_loop_source = NULL;
++// The hooked -[NSApplication sendEvent:] of the game's application class, and its original IMP
++static Class s_hooked_class = Nil;
++static IMP s_orig_send_event = NULL;
+ 
+ // ============================================================================
+ // Thread-safe Key Event Queue (drained from Lua-owning tick thread)
+@@ -128,15 +129,6 @@ static CGEventRef event_tap_callback(CGEventTapProxy proxy, CGEventType type,
+     (void)proxy;
+     (void)refcon;
+ 
+-    // Handle tap being disabled (happens if we take too long)
+-    if (type == kCGEventTapDisabledByTimeout ||
+-        type == kCGEventTapDisabledByUserInput) {
+-        if (s_event_tap) {
+-            CGEventTapEnable(s_event_tap, true);
+-        }
+-        return event;
+-    }
+-
+     // Forward mouse events to ImGui
+     // Note: SDL-based games may not trigger NSEvent local monitors, so we
+     // forward events directly from CGEventTap
+@@ -318,73 +310,47 @@ static bool check_hotkeys(uint16_t keyCode, uint32_t modifiers) {
+ // Public API - Initialization
+ // ============================================================================
+ 
++// The game's application class: sendEvent: hands every event to the tap handler, then to the game.
++static void hooked_send_event(id self, SEL _cmd, NSEvent *event) {
++    CGEventRef cg = event ? [event CGEvent] : NULL;
++    if (cg) {
++        event_tap_callback(NULL, CGEventGetType(cg), cg, NULL);
++    }
++    ((void (*)(id, SEL, NSEvent *))s_orig_send_event)(self, _cmd, event);
++}
++
+ bool input_init(void) {
+     if (s_initialized) {
+         return true;
+     }
+ 
+-    LOG_INPUT_INFO("Initializing input system (CGEventTap)...");
+-
+-    // Create event tap for keyboard and mouse events
+-    CGEventMask eventMask = (1 << kCGEventKeyDown) |
+-                            (1 << kCGEventKeyUp) |
+-                            (1 << kCGEventFlagsChanged) |
+-                            (1 << kCGEventLeftMouseDown) |
+-                            (1 << kCGEventLeftMouseUp) |
+-                            (1 << kCGEventRightMouseDown) |
+-                            (1 << kCGEventRightMouseUp) |
+-                            (1 << kCGEventMouseMoved) |
+-                            (1 << kCGEventLeftMouseDragged) |
+-                            (1 << kCGEventRightMouseDragged) |
+-                            (1 << kCGEventScrollWheel);
+-
+-    // Tap at the HID level (lowest CGEvent tap point) rather than the session
+-    // level: in-game, BG3 grabs regular keyboard input before session-level taps
+-    // see it, so a session tap only ever receives modifier (FlagsChanged) events.
+-    // A HID head-insert tap sees key events before the game consumes them, so mod
+-    // keybindings (MCM etc.) can work on normal keys. Still listen-only (we never
+-    // consume, so the game keeps receiving input too).
+-    s_event_tap = CGEventTapCreate(kCGHIDEventTap,
+-                                   kCGHeadInsertEventTap,
+-                                   kCGEventTapOptionListenOnly,
+-                                   eventMask,
+-                                   event_tap_callback,
+-                                   NULL);
+-    if (!s_event_tap) {
+-        // Fall back to a session-level tap if HID-level isn't permitted.
+-        LOG_INPUT_INFO("HID-level tap unavailable; falling back to session tap");
+-        s_event_tap = CGEventTapCreate(kCGSessionEventTap,
+-                                       kCGHeadInsertEventTap,
+-                                       kCGEventTapOptionListenOnly,
+-                                       eventMask,
+-                                       event_tap_callback,
+-                                       NULL);
+-    }
++    LOG_INPUT_INFO("Initializing input system (in-process sendEvent: hook)...");
+ 
+-    if (!s_event_tap) {
+-        LOG_INPUT_ERROR("Failed to create CGEventTap. Check Accessibility permissions.");
+-        LOG_INPUT_ERROR("System Preferences > Security & Privacy > Privacy > Accessibility");
++    // BG3's own NSApplication subclass; NSApp's class if it is ever renamed.
++    Class cls = NSClassFromString(@"BG3Application");
++    if (!cls && NSApp) {
++        cls = object_getClass(NSApp);
++    }
++    if (!cls) {
++        LOG_INPUT_ERROR("No application class to hook (BG3Application missing, NSApp not created)");
+         return false;
+     }
+-
+-    // Create run loop source
+-    s_run_loop_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault,
+-                                                       s_event_tap, 0);
+-    if (!s_run_loop_source) {
+-        LOG_INPUT_ERROR("Failed to create run loop source");
+-        CFRelease(s_event_tap);
+-        s_event_tap = NULL;
++    SEL sel = @selector(sendEvent:);
++    Method m = class_getInstanceMethod(cls, sel);
++    if (!m) {
++        LOG_INPUT_ERROR("%s has no sendEvent:", class_getName(cls));
+         return false;
+     }
+-
+-    // Add to main run loop
+-    CFRunLoopAddSource(CFRunLoopGetMain(), s_run_loop_source, kCFRunLoopCommonModes);
+-
+-    // Enable the tap
+-    CGEventTapEnable(s_event_tap, true);
++    // Hook only this class: if sendEvent: is inherited, add an override here first.
++    IMP inherited = method_getImplementation(m);
++    if (class_addMethod(cls, sel, inherited, method_getTypeEncoding(m))) {
++        m = class_getInstanceMethod(cls, sel);
++    }
++    s_orig_send_event = method_setImplementation(m, (IMP)hooked_send_event);
++    s_hooked_class = cls;
+ 
+     s_initialized = true;
+-    LOG_INPUT_INFO("Input system initialized (CGEventTap active)");
++    LOG_INPUT_INFO("Input system initialized (-[%s sendEvent:] hooked)", class_getName(cls));
+ 
+     return true;
+ }
+@@ -396,17 +362,13 @@ void input_shutdown(void) {
+ 
+     LOG_INPUT_INFO("Shutting down input system...");
+ 
+-    // Remove from run loop and release
+-    if (s_run_loop_source) {
+-        CFRunLoopRemoveSource(CFRunLoopGetMain(), s_run_loop_source, kCFRunLoopCommonModes);
+-        CFRelease(s_run_loop_source);
+-        s_run_loop_source = NULL;
+-    }
+-
+-    if (s_event_tap) {
+-        CGEventTapEnable(s_event_tap, false);
+-        CFRelease(s_event_tap);
+-        s_event_tap = NULL;
++    if (s_hooked_class && s_orig_send_event) {
++        Method m = class_getInstanceMethod(s_hooked_class, @selector(sendEvent:));
++        if (m) {
++            method_setImplementation(m, s_orig_send_event);
++        }
++        s_hooked_class = Nil;
++        s_orig_send_event = NULL;
+     }
+ 
+     // Clear hotkeys
+@@ -487,6 +449,18 @@ uint32_t input_get_modifiers(void) {
+ // Public API - Key Injection
+ // ============================================================================
+ 
++// Into the game's own event queue (it reaches sendEvent: like a real key), never system-wide.
++static void post_to_game(CGEventRef cg) {
++    NSEvent *ev = [NSEvent eventWithCGEvent:cg];
++    if (!ev) {
++        LOG_INPUT_ERROR("Could not convert an injected key to an NSEvent");
++        return;
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [NSApp postEvent:ev atStart:NO];
++    });
++}
++
+ void input_inject_key_down(uint16_t keyCode, uint32_t modifiers) {
+     CGEventRef event = CGEventCreateKeyboardEvent(NULL, keyCode, true);
+     if (!event) {
+@@ -502,7 +476,7 @@ void input_inject_key_down(uint16_t keyCode, uint32_t modifiers) {
+     if (modifiers & INPUT_MOD_CMD)   flags |= kCGEventFlagMaskCommand;
+ 
+     CGEventSetFlags(event, flags);
+-    CGEventPost(kCGHIDEventTap, event);
++    post_to_game(event);
+     CFRelease(event);
+ 
+     LOG_INPUT_DEBUG("Injected key down: code=%d mods=0x%x", keyCode, modifiers);
+@@ -523,7 +497,7 @@ void input_inject_key_up(uint16_t keyCode, uint32_t modifiers) {
+     if (modifiers & INPUT_MOD_CMD)   flags |= kCGEventFlagMaskCommand;
+ 
+     CGEventSetFlags(event, flags);
+-    CGEventPost(kCGHIDEventTap, event);
++    post_to_game(event);
+     CFRelease(event);
+ 
+     LOG_INPUT_DEBUG("Injected key up: code=%d mods=0x%x", keyCode, modifiers);

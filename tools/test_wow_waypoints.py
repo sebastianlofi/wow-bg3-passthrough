@@ -298,11 +298,15 @@ class Verb(unittest.TestCase):
         with self.assertRaisesRegex(C.CmdError, 'which one'):
             self.run_cmd('waypoint go ,')
 
-    def test_in_fight_refused(self):
+    def test_in_a_fight_the_travel_goes(self):
+        """The maintainer's choice: travel asked for in a BG3 fight always works. The command asks the bridge as ever
+        (the mod ends the fight for the party as a flee does and then moves it: Party.lua's Move)."""
         self.tav(flags=1)
-        with self.assertRaisesRegex(C.CmdError, '^waypoint: not during a BG3 fight'):
-            self.run_cmd('waypoint go stormwind')
-        self.assertFalse((self.io / 'world-move.json').exists())
+        self.camera(-9429.0, -2231.0, 0)
+        self.bridge((-8840.0, 489.0, 0))
+        self.run_cmd('waypoint go stormwind')
+        self.assertEqual(self.request['What'], 'Stormwind, Elwynn')
+        self.assertIn('there', self.lines[-1])
 
     def test_at_camp_refused(self):
         (self.io / 'camp-state.json').write_text(json.dumps({'RunId': 'r1', 'Seq': 1, 'InCamp': True}))

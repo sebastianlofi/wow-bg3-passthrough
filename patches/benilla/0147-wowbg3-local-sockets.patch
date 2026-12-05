@@ -1,0 +1,496 @@
+WOW-BG3 benilla patch 0147: logon and world through local socket files (on top of 0001-0146).
+
+WOW-BG3's server runs on the player's own machine, and it listened on TCP ports (127.0.0.1:3744 and 8105). Its
+vmangos can now listen on socket files instead (vmangos patch 0035, BindIP "unix:PATH"), so nothing of the mod
+listens on the network and no port can clash with another program. $WOW_BG3_LOGON_SOCKET and $WOW_BG3_WORLD_SOCKET
+name the two files: when set, benilla connects there and does not dial the address that $WOW_HOST or the realm list
+gives. Unset, everything is as before.
+
+The connection type is benilla-protocol's new Stream: TCP, or a local stream socket. On Linux and macOS the latter is
+std's UnixStream; Windows has AF_UNIX stream sockets since Windows 10 1803 but std has nothing for them, so a small
+Winsock wrapper does connect, send, receive, the receive timeout and the duplicate handle the world reader needs (a
+probe on Windows 11 confirmed each of these against an IOCP AcceptEx server, as vmangos runs). TCP_NODELAY does
+nothing on a local socket (Windows refuses it there; there is no Nagle to turn off).
+
+diff --git a/crates/benilla-app/src/net/io.rs b/crates/benilla-app/src/net/io.rs
+index 4658bec5..1531281e 100644
+--- a/crates/benilla-app/src/net/io.rs
++++ b/crates/benilla-app/src/net/io.rs
+@@ -981,7 +981,11 @@ fn world(
+             {
+                 return Ok(WorldEnd::Cycle(Cycle::Exit));
+             }
+-            bevy::log::info!("net: connected to {world_addr}");
++            // WOW-BG3 (patch 0147): a world server on a socket file is reached there, not at the realm's address.
++            match benilla_protocol::stream::world_socket() {
++                Some(path) => bevy::log::info!("net: connected to {} (the realm's {world_addr} not dialed)", path.display()),
++                None => bevy::log::info!("net: connected to {world_addr}"),
++            }
+ 
+             let reason = match stream(&mut reader, park_rx, events_tx, ping_clock, tails_announced)?
+             {
+diff --git a/crates/benilla-protocol/src/lib.rs b/crates/benilla-protocol/src/lib.rs
+index 71622700..817ee77b 100644
+--- a/crates/benilla-protocol/src/lib.rs
++++ b/crates/benilla-protocol/src/lib.rs
+@@ -5,6 +5,7 @@ pub mod auth;
+ pub mod events;
+ pub mod guid;
+ pub mod messages;
++pub mod stream;
+ pub mod wire;
+ pub mod world;
+ pub use auth::{AuthReject, LogonReply};
+@@ -24,7 +25,7 @@ pub use world::{
+     WorldReader, WorldSession, WorldWriter, WORLD_PORT,
+ };
+ 
+-use std::net::TcpStream;
++use stream::Stream;
+ 
+ use anyhow::{anyhow, Context, Result};
+ use benilla_srp::{NormalizedString, PublicKey, SrpClientChallenge, SESSION_KEY_LENGTH};
+@@ -72,7 +73,17 @@ impl std::error::Error for DialFailure {}
+ 
+ /// Resolves, then tries every resolved address in turn: `localhost` gives `::1` first, and a
+ /// server may bind only IPv4.
+-fn dial(host: &str, port: u16) -> Result<TcpStream> {
++fn dial(host: &str, port: u16) -> Result<Stream> {
++    // WOW-BG3: a logon server on a socket file (stream.rs) is reached there, whatever the address says.
++    if let Some(path) = stream::logon_socket() {
++        return Stream::connect_local(&path).map_err(|e| {
++            anyhow::Error::new(DialFailure {
++                address: path.display().to_string(),
++                unresolved: false,
++            })
++            .context(format!("connecting: {e}"))
++        });
++    }
+     use std::net::ToSocketAddrs;
+     let address = format!("{host}:{port}");
+     let addrs: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
+@@ -91,7 +102,7 @@ fn dial(host: &str, port: u16) -> Result<TcpStream> {
+             unresolved: true,
+         }));
+     }
+-    TcpStream::connect(&addrs[..]).map_err(|e| {
++    Stream::connect(&addrs[..]).map_err(|e| {
+         anyhow::Error::new(DialFailure {
+             address,
+             unresolved: false,
+@@ -130,7 +141,7 @@ pub struct Logon {
+     pub session_key: [u8; SESSION_KEY_LENGTH],
+     pub realms: Vec<RealmInfo>,
+     /// `None` once a refresh has failed; the held list is then final.
+-    stream: Option<TcpStream>,
++    stream: Option<Stream>,
+ }
+ 
+ impl Logon {
+@@ -237,7 +248,7 @@ pub fn logon(host: &str, username: &str, password: &str) -> Result<Logon> {
+ }
+ 
+ /// An authenticated logon's tail: the realm list over the same socket.
+-fn finish_logon(mut stream: TcpStream, session_key: [u8; SESSION_KEY_LENGTH]) -> Result<Logon> {
++fn finish_logon(mut stream: Stream, session_key: [u8; SESSION_KEY_LENGTH]) -> Result<Logon> {
+     auth::write_realm_list_request(&mut stream).context("requesting realm list")?;
+     let realms = auth::read_realm_list(&mut stream).context("reading realm list")?;
+ 
+diff --git a/crates/benilla-protocol/src/stream.rs b/crates/benilla-protocol/src/stream.rs
+new file mode 100644
+index 00000000..6d5f8046
+--- /dev/null
++++ b/crates/benilla-protocol/src/stream.rs
+@@ -0,0 +1,284 @@
++//! WOW-BG3: the connection to the logon or world server, TCP or a local stream socket.
++//!
++//! A server on this machine can listen on a socket file instead of a TCP port (WOW-BG3's own vmangos, patch 0035:
++//! `BindIP = "unix:PATH"`). Then nothing listens on the network and no port can clash with another program.
++//! `$WOW_BG3_LOGON_SOCKET` and `$WOW_BG3_WORLD_SOCKET` name those files. When one is set, its connection goes there,
++//! and the address the realm list or `$WOW_HOST` gives is not dialed. On Linux and macOS this is a Unix socket
++//! (std's [`UnixStream`]); on Windows, which has AF_UNIX stream sockets since Windows 10 1803 but nothing for them in
++//! std, a small Winsock wrapper ([`LocalStream`]).
++
++use std::io::{self, Read, Write};
++use std::net::{TcpStream, ToSocketAddrs};
++use std::path::{Path, PathBuf};
++use std::time::Duration;
++
++#[cfg(unix)]
++use std::os::unix::net::UnixStream as LocalStream;
++#[cfg(windows)]
++use windows_local::LocalStream;
++
++/// The socket file for the logon server, when one is set.
++pub fn logon_socket() -> Option<PathBuf> {
++    socket_env("WOW_BG3_LOGON_SOCKET")
++}
++
++/// The socket file for the world server, when one is set.
++pub fn world_socket() -> Option<PathBuf> {
++    socket_env("WOW_BG3_WORLD_SOCKET")
++}
++
++fn socket_env(name: &str) -> Option<PathBuf> {
++    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
++}
++
++/// One connection to a server.
++pub enum Stream {
++    Tcp(TcpStream),
++    Local(LocalStream),
++}
++
++impl Stream {
++    /// TCP to the first of `addrs` that answers.
++    pub fn connect(addrs: impl ToSocketAddrs) -> io::Result<Self> {
++        TcpStream::connect(addrs).map(Stream::Tcp)
++    }
++
++    /// The local stream socket at `path`.
++    pub fn connect_local(path: &Path) -> io::Result<Self> {
++        LocalStream::connect(path).map(Stream::Local)
++    }
++
++    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++        match self {
++            Stream::Tcp(s) => s.set_read_timeout(timeout),
++            Stream::Local(s) => s.set_read_timeout(timeout),
++        }
++    }
++
++    /// Nagle off on TCP. A local socket has no Nagle to turn off (Windows refuses the option there:
++    /// WSAENOPROTOOPT), so for it this does nothing.
++    pub fn set_nodelay(&self, on: bool) -> io::Result<()> {
++        match self {
++            Stream::Tcp(s) => s.set_nodelay(on),
++            Stream::Local(_) => Ok(()),
++        }
++    }
++
++    /// A second handle on the same connection (the world reader's, beside the writer's).
++    pub fn try_clone(&self) -> io::Result<Self> {
++        match self {
++            Stream::Tcp(s) => s.try_clone().map(Stream::Tcp),
++            Stream::Local(s) => s.try_clone().map(Stream::Local),
++        }
++    }
++}
++
++impl Read for Stream {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        match self {
++            Stream::Tcp(s) => s.read(buf),
++            Stream::Local(s) => s.read(buf),
++        }
++    }
++}
++
++impl Write for Stream {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        match self {
++            Stream::Tcp(s) => s.write(buf),
++            Stream::Local(s) => s.write(buf),
++        }
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        match self {
++            Stream::Tcp(s) => s.flush(),
++            Stream::Local(s) => s.flush(),
++        }
++    }
++}
++
++#[cfg(windows)]
++mod windows_local {
++    //! An AF_UNIX stream socket through Winsock: connect, blocking send and receive, a receive timeout and a
++    //! duplicate handle, which is all [`super::Stream`] asks of it.
++
++    use std::io;
++    use std::path::Path;
++    use std::sync::Once;
++    use std::time::Duration;
++
++    type Socket = usize;
++    const INVALID_SOCKET: Socket = !0;
++    const SOCKET_ERROR: i32 = -1;
++    const AF_UNIX: i32 = 1;
++    const SOCK_STREAM: i32 = 1;
++    const SOL_SOCKET: i32 = 0xffff;
++    const SO_RCVTIMEO: i32 = 0x1006;
++    const FROM_PROTOCOL_INFO: i32 = -1;
++    const WSA_FLAG_OVERLAPPED: u32 = 0x01;
++    const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
++    const UNIX_PATH_MAX: usize = 108;
++
++    #[repr(C)]
++    struct SockaddrUn {
++        sun_family: u16,
++        sun_path: [u8; UNIX_PATH_MAX],
++    }
++
++    /// WSAPROTOCOL_INFOW, only passed between WSADuplicateSocketW and WSASocketW (628 bytes on every Windows).
++    #[repr(C, align(4))]
++    struct ProtocolInfo([u8; 628]);
++
++    #[link(name = "ws2_32")]
++    unsafe extern "system" {
++        fn WSAStartup(version: u16, data: *mut u8) -> i32;
++        fn WSAGetLastError() -> i32;
++        fn socket(af: i32, ty: i32, protocol: i32) -> Socket;
++        fn connect(s: Socket, name: *const SockaddrUn, len: i32) -> i32;
++        fn recv(s: Socket, buf: *mut u8, len: i32, flags: i32) -> i32;
++        fn send(s: Socket, buf: *const u8, len: i32, flags: i32) -> i32;
++        fn setsockopt(s: Socket, level: i32, name: i32, value: *const u8, len: i32) -> i32;
++        fn closesocket(s: Socket) -> i32;
++        fn WSADuplicateSocketW(s: Socket, pid: u32, info: *mut ProtocolInfo) -> i32;
++        fn WSASocketW(af: i32, ty: i32, protocol: i32, info: *const ProtocolInfo, group: u32, flags: u32) -> Socket;
++    }
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetCurrentProcessId() -> u32;
++    }
++
++    fn last_error() -> io::Error {
++        // SAFETY: reads this thread's last Winsock error.
++        io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
++    }
++
++    fn startup() {
++        static ONCE: Once = Once::new();
++        ONCE.call_once(|| {
++            let mut data = [0u8; 512]; // WSADATA (408 bytes on 64-bit)
++            // SAFETY: a buffer larger than WSADATA. Winsock counts startups, so std's own later one is fine.
++            unsafe { WSAStartup(0x0202, data.as_mut_ptr()) };
++        });
++    }
++
++    pub struct LocalStream(Socket);
++
++    impl LocalStream {
++        pub fn connect(path: &Path) -> io::Result<Self> {
++            startup();
++            // Winsock's AF_UNIX takes the path as bytes; ours are the server's own folder names.
++            let bytes = path.to_str().ok_or_else(|| {
++                io::Error::new(io::ErrorKind::InvalidInput, "socket path is not valid Unicode")
++            })?;
++            let bytes = bytes.as_bytes();
++            if bytes.is_empty() || bytes.len() >= UNIX_PATH_MAX || bytes.contains(&0) {
++                return Err(io::Error::new(
++                    io::ErrorKind::InvalidInput,
++                    format!("socket path must be 1 to {} bytes: {}", UNIX_PATH_MAX - 1, path.display()),
++                ));
++            }
++            let mut addr = SockaddrUn { sun_family: AF_UNIX as u16, sun_path: [0; UNIX_PATH_MAX] };
++            addr.sun_path[..bytes.len()].copy_from_slice(bytes);
++            // SAFETY: plain Winsock calls on a socket this function owns until it is returned or closed.
++            unsafe {
++                let s = socket(AF_UNIX, SOCK_STREAM, 0);
++                if s == INVALID_SOCKET {
++                    return Err(last_error());
++                }
++                if connect(s, &addr, std::mem::size_of::<SockaddrUn>() as i32) == SOCKET_ERROR {
++                    let e = last_error();
++                    closesocket(s);
++                    return Err(e);
++                }
++                Ok(LocalStream(s))
++            }
++        }
++
++        pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
++            let ms: u32 = match timeout {
++                Some(d) if d.is_zero() => {
++                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero read timeout"))
++                }
++                Some(d) => d.as_millis().clamp(1, u32::MAX as u128) as u32,
++                None => 0,
++            };
++            // SAFETY: a DWORD option value on our own socket.
++            let r = unsafe { setsockopt(self.0, SOL_SOCKET, SO_RCVTIMEO, (&ms as *const u32).cast(), 4) };
++            if r == SOCKET_ERROR { Err(last_error()) } else { Ok(()) }
++        }
++
++        pub fn try_clone(&self) -> io::Result<Self> {
++            let mut info = ProtocolInfo([0; 628]);
++            // SAFETY: duplicates our own socket into this same process.
++            unsafe {
++                if WSADuplicateSocketW(self.0, GetCurrentProcessId(), &mut info) == SOCKET_ERROR {
++                    return Err(last_error());
++                }
++                let s = WSASocketW(FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
++                    WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
++                if s == INVALID_SOCKET { Err(last_error()) } else { Ok(LocalStream(s)) }
++            }
++        }
++    }
++
++    impl io::Read for LocalStream {
++        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++            let len = buf.len().min(i32::MAX as usize) as i32;
++            // SAFETY: receives into `buf`, at most its length.
++            let n = unsafe { recv(self.0, buf.as_mut_ptr(), len, 0) };
++            if n == SOCKET_ERROR { Err(last_error()) } else { Ok(n as usize) }
++        }
++    }
++
++    impl io::Write for LocalStream {
++        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++            let len = buf.len().min(i32::MAX as usize) as i32;
++            // SAFETY: sends from `buf`, at most its length.
++            let n = unsafe { send(self.0, buf.as_ptr(), len, 0) };
++            if n == SOCKET_ERROR { Err(last_error()) } else { Ok(n as usize) }
++        }
++
++        fn flush(&mut self) -> io::Result<()> {
++            Ok(())
++        }
++    }
++
++    impl Drop for LocalStream {
++        fn drop(&mut self) {
++            // SAFETY: closes the socket this value owns, once.
++            unsafe { closesocket(self.0) };
++        }
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests {
++    use super::*;
++    use std::os::unix::net::UnixListener;
++
++    #[test]
++    fn local_round_trip_and_clone() {
++        let dir = std::env::temp_dir().join(format!("benilla-stream-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("s.sock");
++        let _ = std::fs::remove_file(&path);
++        let listener = UnixListener::bind(&path).unwrap();
++        let server = std::thread::spawn(move || {
++            let (mut c, _) = listener.accept().unwrap();
++            let mut b = [0u8; 4];
++            c.read_exact(&mut b).unwrap();
++            c.write_all(&b).unwrap();
++        });
++        let mut s = Stream::connect_local(&path).unwrap();
++        s.set_nodelay(true).unwrap();
++        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        let mut r = s.try_clone().unwrap();
++        s.write_all(b"ping").unwrap();
++        let mut b = [0u8; 4];
++        r.read_exact(&mut b).unwrap();
++        assert_eq!(&b, b"ping");
++        server.join().unwrap();
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/benilla-protocol/src/world/mod.rs b/crates/benilla-protocol/src/world/mod.rs
+index 639c4eba..cb23136a 100644
+--- a/crates/benilla-protocol/src/world/mod.rs
++++ b/crates/benilla-protocol/src/world/mod.rs
+@@ -5,7 +5,7 @@
+ //! server, 6-byte client), bodies never, starting with `SMSG_AUTH_RESPONSE`.
+ 
+ use std::io::{Read, Write};
+-use std::net::TcpStream;
++use crate::stream::Stream;
+ use std::sync::OnceLock;
+ 
+ use anyhow::{anyhow, Result};
+@@ -28,7 +28,7 @@ pub const WORLD_PORT: u16 = 8085;
+ 
+ /// Read, decrypt and parse one packet; `decrypter` is `None` only for `SMSG_AUTH_CHALLENGE`.
+ pub(super) fn recv_packet(
+-    stream: &mut TcpStream,
++    stream: &mut Stream,
+     decrypter: Option<&mut DecrypterHalf>,
+ ) -> Result<ServerPacket> {
+     let mut header = [0u8; 4];
+@@ -88,7 +88,7 @@ pub fn observe_sends(observer: SendObserver) {
+ /// Write one client packet: a 6-byte header, its size counting opcode and body, then the body.
+ /// The sole write path of the world socket, so the one place [`observe_sends`] reports from.
+ pub(super) fn send_packet(
+-    stream: &mut TcpStream,
++    stream: &mut Stream,
+     encrypter: Option<&mut EncrypterHalf>,
+     opcode: u16,
+     body: &[u8],
+diff --git a/crates/benilla-protocol/src/world/reader.rs b/crates/benilla-protocol/src/world/reader.rs
+index 565b7712..b208b74a 100644
+--- a/crates/benilla-protocol/src/world/reader.rs
++++ b/crates/benilla-protocol/src/world/reader.rs
+@@ -1,5 +1,5 @@
+ use std::io::Read;
+-use std::net::TcpStream;
++use crate::stream::Stream;
+ 
+ use anyhow::{anyhow, Result};
+ use benilla_srp::vanilla_header::DecrypterHalf;
+@@ -12,7 +12,7 @@ use super::recv_packet;
+ /// and what the connection learned before the split, for
+ /// [`WorldSession::rejoin`](super::WorldSession::rejoin).
+ pub struct WorldReader {
+-    pub(super) stream: TcpStream,
++    pub(super) stream: Stream,
+     pub(super) decrypter: DecrypterHalf,
+     pub(super) link: super::session::LinkFacts,
+ }
+diff --git a/crates/benilla-protocol/src/world/session.rs b/crates/benilla-protocol/src/world/session.rs
+index 384f0054..bf67d2f4 100644
+--- a/crates/benilla-protocol/src/world/session.rs
++++ b/crates/benilla-protocol/src/world/session.rs
+@@ -1,4 +1,6 @@
+-use std::net::{TcpStream, ToSocketAddrs};
++use std::net::ToSocketAddrs;
++
++use crate::stream::{self, Stream};
+ 
+ use anyhow::{anyhow, bail, Context, Result};
+ use benilla_srp::vanilla_header::{HeaderCrypto, ProofSeed};
+@@ -56,7 +58,7 @@ impl std::error::Error for WardenRequired {}
+ 
+ /// An authenticated world-server session with 1.12 header obfuscation active.
+ pub struct WorldSession {
+-    stream: TcpStream,
++    stream: Stream,
+     crypto: HeaderCrypto,
+     link: LinkFacts,
+     /// The language chat sends speak, the character's faction tongue: vmangos drops chat, even
+@@ -114,7 +116,12 @@ impl WorldSession {
+         on_event: &mut dyn FnMut(WorldConnectEvent) -> bool,
+     ) -> Result<Self> {
+         let mut queued = false;
+-        let mut stream = TcpStream::connect(addr).context("connecting to world server")?;
++        // WOW-BG3: a world server on a socket file (stream.rs) is reached there, whatever the realm list says.
++        let mut stream = match stream::world_socket() {
++            Some(path) => Stream::connect_local(&path)
++                .with_context(|| format!("connecting to world server at {}", path.display()))?,
++            None => Stream::connect(addr).context("connecting to world server")?,
++        };
+         if !on_event(WorldConnectEvent::Connected) {
+             bail!("world connect abandoned");
+         }
+diff --git a/crates/benilla-protocol/src/world/writer/mod.rs b/crates/benilla-protocol/src/world/writer/mod.rs
+index c34a89ad..1b6e2ef3 100644
+--- a/crates/benilla-protocol/src/world/writer/mod.rs
++++ b/crates/benilla-protocol/src/world/writer/mod.rs
+@@ -1,7 +1,7 @@
+ //! The world session's write half: [`WorldWriter`] and one method per thing the player can do.
+ //! Each family module mirrors its namesake in `crate::messages`, which builds the bodies.
+ 
+-use std::net::TcpStream;
++use crate::stream::Stream;
+ 
+ use anyhow::Result;
+ use benilla_srp::vanilla_header::EncrypterHalf;
+@@ -58,7 +58,7 @@ mod vendor;
+ /// ([`WorldSession::set_active_mover`](super::WorldSession::set_active_mover)). Positions are raw
+ /// WoW yards; `orientation` is radians.
+ pub struct WorldWriter {
+-    pub(super) stream: TcpStream,
++    pub(super) stream: Stream,
+     pub(super) encrypter: EncrypterHalf,
+     /// The character's faction language, set at login from its race, which a chat send naming no
+     /// language carries. vmangos drops the whole message, dot-commands included, when the

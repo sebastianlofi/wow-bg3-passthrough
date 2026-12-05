@@ -1,0 +1,137 @@
+--- a/src/plugins.cpp
++++ b/src/plugins.cpp
+@@ -51,9 +51,45 @@
+     std::map<std::string, double> saved;  // the settings file, read before init
+ };
+ 
++// A plugin's file suffix and BG3's profile folder are the system's (WOW-BG3: the same host on Windows).
++#ifdef _WIN32
++#define BG3LE_PLUGIN_SUFFIX ".dll"
++#else
++#define BG3LE_PLUGIN_SUFFIX ".so"
++#endif
++
+ namespace bg3le {
+ 
+ namespace {
++
++const std::size_t kSuffix = sizeof(BG3LE_PLUGIN_SUFFIX) - 1;
++
++// The folder programs keep their data in, with forward slashes: $XDG_DATA_HOME or ~/.local/share; on Windows
++// %LOCALAPPDATA%, where BG3 keeps its profile too. "" when it cannot be told.
++std::string data_home() {
++#ifdef _WIN32
++    const char* local = std::getenv("LOCALAPPDATA");
++    if (local == nullptr || *local == '\0') return "";
++    std::string out = local;
++    std::replace(out.begin(), out.end(), '\\', '/');
++    return out;
++#else
++    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) return xdg;
++    if (const char* home = std::getenv("HOME")) return std::string(home) + "/.local/share";
++    return "";
++#endif
++}
++
++// BG3's Mods folder: beside its profile, which Linux BG3 keeps in ~/.local/share whatever XDG_DATA_HOME says.
++std::string mods_dir() {
++#ifdef _WIN32
++    const std::string data = data_home();
++    return data.empty() ? "" : data + "/Larian Studios/Baldur's Gate 3/Mods";
++#else
++    char const* home = std::getenv("HOME");
++    return home == nullptr ? "" : std::string(home) + "/.local/share/Larian Studios/Baldur's Gate 3/Mods";
++#endif
++}
+ 
+ std::recursive_mutex g_mutex;
+ std::vector<std::unique_ptr<bg3le_plugin>> g_plugins;
+@@ -88,15 +124,8 @@
+ 
+ std::string plugins_dir() {
+     if (const char* dir = std::getenv("BG3LE_PLUGINS_DIR")) return dir;
+-    std::string data;
+-    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+-        data = xdg;
+-    } else if (const char* home = std::getenv("HOME")) {
+-        data = std::string(home) + "/.local/share";
+-    } else {
+-        return "";
+-    }
+-    return data + "/bg3le/plugins";
++    const std::string data = data_home();
++    return data.empty() ? "" : data + "/bg3le/plugins";
+ }
+ 
+ std::string base_name(std::string const& path) {
+@@ -245,9 +274,15 @@
+ 
+ // From bg3le's own object, so RTLD_NEXT is SDL's real function, past ours.
+ void* host_sdl_function(const char* name) {
++#ifdef _WIN32
++    // The game's own SDL2.dll: nothing of the host's stands in front of its exports.
++    if (HMODULE h = ::GetModuleHandleA("SDL2.dll")) return (void*)::GetProcAddress(h, name);
++    return nullptr;
++#else
+     if (void* next = ::dlsym(RTLD_NEXT, name)) return next;
+     if (void* h = ::dlopen("libSDL2-2.0.so.0", RTLD_LAZY | RTLD_NOLOAD)) return ::dlsym(h, name);
+     return nullptr;
++#endif
+ }
+ 
+ int host_add_setting(bg3le_plugin* self, const char* id, bg3le_setting_type type, void* value,
+@@ -337,9 +372,8 @@
+ // stray library dropped in the folder does not.
+ std::vector<std::string> mod_plugin_files(std::vector<std::string>* early = nullptr) {
+     std::vector<std::string> out;
+-    char const* home = std::getenv("HOME");
+-    if (home == nullptr) return out;
+-    const std::string mods = std::string(home) + "/.local/share/Larian Studios/Baldur's Gate 3/Mods";
++    const std::string mods = mods_dir();
++    if (mods.empty()) return out;
+     DIR* d = ::opendir(mods.c_str());
+     if (d == nullptr) return out;
+     std::vector<std::string> paks;
+@@ -371,12 +405,14 @@
+                 }
+             });
+         for (std::string const& n : names) {
++            // One pak for every system: it lists its plugins by their .so names, and the file is the one that ends
++            // as this system's libraries do (wowbg3.so in the list is wowbg3.dll on Windows).
+             if (n.empty() || n.find('/') != std::string::npos || n[0] == '.' || !ends_with(n, ".so")) {
+                 statusf("WARNING: %s lists native plugin \"%s\", which is not a plain .so file name; ignored",
+                         pak.c_str(), n.c_str());
+                 continue;
+             }
+-            const std::string file = folder + "/" + n;
++            const std::string file = folder + "/" + n.substr(0, n.size() - 3) + BG3LE_PLUGIN_SUFFIX;
+             if (::stat(file.c_str(), &st) != 0) {
+                 statusf("WARNING: %s lists native plugin %s, which is not in %s", pak.c_str(), n.c_str(),
+                         folder.c_str());
+@@ -405,7 +441,7 @@
+     if (d != nullptr) {
+         while (dirent* e = ::readdir(d)) {
+             std::string name = e->d_name;
+-            if (name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0) files.push_back(dir + "/" + name);
++            if (name.size() > kSuffix && ends_with(name, BG3LE_PLUGIN_SUFFIX)) files.push_back(dir + "/" + name);
+         }
+         ::closedir(d);
+     }
+@@ -413,7 +449,7 @@
+     if (early != nullptr) {
+         for (std::string const& file : files) {
+             struct stat st{};
+-            if (::stat((file.substr(0, file.size() - 3) + ".early").c_str(), &st) == 0) early->push_back(file);
++            if (::stat((file.substr(0, file.size() - kSuffix) + ".early").c_str(), &st) == 0) early->push_back(file);
+         }
+     }
+     // Then the ones mods ship beside their archives, in the mods' name order;
+@@ -447,7 +483,7 @@
+         bg3le_plugin* p = plugin.get();
+         p->file = file;
+         p->name = base_name(file);
+-        p->settings_path = file.substr(0, file.size() - 3) + ".settings.json";
++        p->settings_path = file.substr(0, file.size() - kSuffix) + ".settings.json";
+         p->saved = read_settings(p->settings_path);
+         {
+             std::lock_guard<std::recursive_mutex> held(g_mutex);

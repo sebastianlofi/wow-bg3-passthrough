@@ -1,0 +1,50 @@
+{
+ "name": "preview-examine",
+ "title": "Examine: the character picture of a WoW creature",
+ "tiers": [
+  1,
+  2
+ ],
+ "setup": {
+  "place": "NorthshireValley",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "default",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "examine",
+   "target": "nearest-npc"
+  },
+  "settle_s": 3
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "preview",
+   "compose"
+  ],
+  "regions": [
+   "hud"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "preview"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Examine: the character picture of a WoW creature"
+}

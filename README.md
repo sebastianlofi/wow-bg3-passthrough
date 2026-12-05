@@ -30,7 +30,7 @@ A proper, actual, for real, playable WoW 1 to 60 experience with the BG3 charact
 | Baldur's Gate 3 | The native Linux build from Steam, not the Windows build under Proton |
 | World of Warcraft 1.12.1 | Your own client: build 5875, English |
 | Disk space | About 15 GB free: your WoW client (about 5 GB) and up to about 10 GB the mod builds from it |
-| Internet | Once, at the first start (a 48 MB download): the WoW server's world database (every NPC, quest, item and spawn). It's Blizzard-derived, so the mod can't ship it, and it isn't in your WoW client either, so it's fetched from vmangos' public sources and checked against checksums. Nothing is sent anywhere |
+| Internet | Not needed, at the first start or later. The WoW server's world database (every NPC, quest, item and spawn) is in the release, ready made: the one the vmangos project publishes (GPL-2.0), not a copy of Blizzard's files. Nothing is downloaded, and nothing is sent anywhere |
 
 Tested only on:
 
@@ -163,7 +163,7 @@ Type them in WoW's chat:
 
 ## Install
 
-Download `WOW-BG3-0.1.0.zip` from this repository's [Releases page](https://github.com/sebastianlofi/wow-bg3-passthrough/releases); the README in it has every step. In short:
+Download `WOW-BG3-0.2.0.zip` from this repository's [Releases page](https://github.com/sebastianlofi/wow-bg3-passthrough/releases); the README in it has every step. In short:
 
 1. Unpack the zip into BG3's Mods folder, usually `~/.local/share/Larian Studios/Baldur's Gate 3/Mods/`, and copy your WoW 1.12.1 client into `WOW-BG3/WoW/`, so it looks like this:
 
@@ -181,11 +181,11 @@ Download `WOW-BG3-0.1.0.zip` from this repository's [Releases page](https://gith
 2. With Steam closed, run once: `python3 ~/.local/share/"Larian Studios/Baldur's Gate 3/Mods/WOW-BG3/bg3le/install.py"`. It installs the Linux Script Extender (bg3le) with WOW-BG3's patches and sets BG3's Steam launch option. It still runs your other Script Extender mods; `--uninstall` undoes it. Steam installed as a Flatpak isn't supported by the installer yet: use Steam from your distribution's packages or Valve's own.
 3. Start BG3, enable WoW-BG3 Passthrough in the mod manager, start a New Game.
 
-**The first time you start a game will take some time** and needs the internet once: the local WoW server builds its data from your WoW files and downloads its world database (about 48 MB, from vmangos' public sources; this mod ships no game data). Later starts and loads take under a minute and need no internet. Switching WoW-BG3 Passthrough off in the mod manager stops the whole WoW side.
+**The first time you start a game** the local WoW server builds its maps from your WoW files and unpacks its world database, which is in the release (vmangos' own database, GPL-2.0): under twenty seconds, most of it while you make your character. Loads take about as long as BG3's own. No internet is needed. Switching WoW-BG3 Passthrough off in the mod manager stops the whole WoW side.
 
 > **Experimental:** make backups of your existing saves before installing!
 
-Why the download: the WoW server needs a world database (every NPC, quest, item, vendor and spawn). It is Blizzard-derived, so it fetches it from vmangos' public sources (the WoW server this mod uses), at a pinned version, and checks every file against the checksums that ship with the mod (`server/sql.lock`) before using it. Nothing else is downloaded, and nothing is sent anywhere.
+About the world database: the WoW server needs one (every NPC, quest, item, vendor and spawn), and your WoW client doesn't contain it. The release carries the one the vmangos project publishes (the WoW server this mod uses) in `server/sqlpack/`, at a pinned version, with its licence (GPL-2.0) and a note of where it comes from. It is the vmangos project's own work, not a copy of Blizzard's files. The first start checks every file of it against the checksums in `server/sql.lock` before using it. Nothing is downloaded, and nothing is sent anywhere.
 
 To update, replace `WOW-BG3.pak` and `WOW-BG3/` with the new ones (keep your `WoW/` folder, your `settings.conf` and the `data/` folder, where the mod keeps its server, snapshots and logs) and run the installer again. Your saves stay.
 
@@ -199,7 +199,7 @@ Everything the mod makes stays in `Mods/WOW-BG3/`, apart from the Script Extende
 
 ## Building from source
 
-Every part of the release zip is built from this repository plus pinned upstream sources: `release/build-all.sh` (version 0.1.0 unless given). What it needs and what each step does: [docs/build.md](docs/build.md).
+Every part of the release zip is built from this repository plus pinned upstream sources: `release/build-all.sh` (version 0.2.0 unless given). What it needs and what each step does: [docs/build.md](docs/build.md).
 
 | Folder | What it is |
 | --- | --- |

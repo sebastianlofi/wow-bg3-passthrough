@@ -5,11 +5,26 @@
 -- tells how much of that thread is the mod's and whose.
 local M = {}
 
--- A part of a handler, timed under its own name while the profiler runs (a no-op otherwise).
+-- A part of a handler, timed under its own name while the profiler runs. Always (profiler or not), a part that takes
+-- longer than SLOW_MS is logged by name: "WOW-BG3 slow: <name> took <ms> ms (<side>)". BG3 logs only the handler
+-- ("Dispatching event Tick (Inventory.lua) took 6037 ms"), and a handler that holds the server's tick for seconds
+-- holds every answer the client waits for (world mode's Start failed "Limits: no result" behind one, Results.lua).
+M.SLOW_MS = 500
 local section = nil
+local function clock()
+    local ok, ms = pcall(Ext.Utils.MonotonicTime)
+    return ok and type(ms) == "number" and ms or os.clock() * 1000.0
+end
+local function finish(name, t0, ...)
+    local d = clock() - t0
+    if d > M.SLOW_MS then
+        Ext.Log.Print(string.format("WOW-BG3 slow: %s took %.0f ms (%s)", name, d, Ext.IsClient() and "client" or "server"))
+    end
+    return ...
+end
 function M.Section(name, fn, ...)
     if section then return section(name, fn, ...) end
-    return fn(...)
+    return finish(name, clock(), fn(...))
 end
 
 function M.Install(context)
@@ -20,6 +35,9 @@ function M.Install(context)
         local r = table.pack(fn(...))
         local d = now() - t0
         local key = "section " .. name
+        if d > M.SLOW_MS * 1000 then
+            Ext.Log.Print(string.format("WOW-BG3 slow: %s took %.0f ms (%s)", name, d / 1000, Ext.IsClient() and "client" or "server"))
+        end
         acc[key] = (acc[key] or 0) + d
         calls[key] = (calls[key] or 0) + 1
         if d > (peak[key] or 0) then peak[key] = d end

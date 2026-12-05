@@ -303,17 +303,8 @@ local function newBackend(actors, void, runId, session)
         local seq = (old and old.RunId == runId and math.type(old.Sequence) == "integer") and old.Sequence + 1 or 1
         c.RunId, c.Sequence = runId, seq
         Ext.IO.SaveFile("wow-bg3/" .. stem .. ".json", Ext.Json.Stringify(c))
-        local got = {}
-        waitFor(function()
-            for _, name in ipairs(results) do
-                if not got[name] then
-                    local r = readJson(name)
-                    if r and r.RunId == runId and r.Sequence == seq then got[name] = r end
-                end
-            end
-            for _, name in ipairs(results) do if not got[name] then return false end end
-            return true
-        end, 300, c.Action .. ": no result")
+        -- In wall time (Results.lua): the server answers on its own tick, which this side's ticks do not measure.
+        local got = Ext.Require("Results.lua").Wait(readJson, runId, seq, c.Action, results, function() return ticks end)
         for _, name in ipairs(results) do
             if got[name].OK ~= true then error(c.Action .. " failed: " .. tostring(got[name].Value), 0) end
         end

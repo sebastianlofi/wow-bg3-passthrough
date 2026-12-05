@@ -1,0 +1,277 @@
+diff --git a/contrib/mmap/src/MapBuilder.cpp b/contrib/mmap/src/MapBuilder.cpp
+index b173329..3a64d14 100644
+--- a/contrib/mmap/src/MapBuilder.cpp
++++ b/contrib/mmap/src/MapBuilder.cpp
+@@ -366,7 +366,11 @@ namespace MMAP
+ 
+         processQueuedTiles();
+ 
+-        printf("[Map %03i] Generated file: mmaps/%03u%02u%02u.mmtile\n", mapID, mapID, tileY, tileX);
++        if (windowed())
++            printf("[Map %03i] Generated file: mmaps/%03u%02u%02u.part.mmtile (sub-tiles %d,%d to %d,%d)\n", mapID, mapID,
++                   tileY, tileX, m_window[0], m_window[1], m_window[2], m_window[3]);
++        else
++            printf("[Map %03i] Generated file: mmaps/%03u%02u%02u.mmtile\n", mapID, mapID, tileY, tileX);
+     }
+ 
+     void MapBuilder::buildMap(uint32 mapID)
+diff --git a/contrib/mmap/src/MapBuilder.h b/contrib/mmap/src/MapBuilder.h
+index 1c8a371..d39263f 100644
+--- a/contrib/mmap/src/MapBuilder.h
++++ b/contrib/mmap/src/MapBuilder.h
+@@ -100,6 +100,19 @@ namespace MMAP
+             // instead of pretending the run succeeded
+             bool HasErrors() const { return m_anyError.load(); }
+ 
++            // --window: only the sub-tiles x0..x1, y0..y1 (inclusive, TILES_PER_MAP a side) of a single
++            // tile are built, and the result goes to MMMYYXX.part.mmtile. Each sub-tile comes out as in a
++            // whole build (it reads the same geometry), so the part is the whole tile's polygons inside
++            // the window and nothing else: the ground outside it is simply not there yet.
++            void setWindow(int const (&window)[4]) { for (int k = 0; k < 4; ++k) m_window[k] = window[k]; }
++            bool windowed() const { return m_window[0] >= 0; }
++            bool inWindow(int x, int y) const
++            {
++                return !windowed() || (x >= m_window[0] && x <= m_window[2] && y >= m_window[1] && y <= m_window[3]);
++            }
++            int windowX0() const { return windowed() ? m_window[0] : 0; }
++            int windowY0() const { return windowed() ? m_window[1] : 0; }
++
+         private:
+             // detect maps and tiles
+             void discoverTiles();
+@@ -138,6 +151,7 @@ namespace MMAP
+             std::atomic<bool> m_cancel;
+             std::atomic<bool> m_anyError;
+             uint8 m_threads;
++            int m_window[4] = { -1, -1, -1, -1 };
+     };
+ }
+ 
+diff --git a/contrib/mmap/src/TileWorker.cpp b/contrib/mmap/src/TileWorker.cpp
+index 9aeb282..a713d28 100644
+--- a/contrib/mmap/src/TileWorker.cpp
++++ b/contrib/mmap/src/TileWorker.cpp
+@@ -2,6 +2,8 @@
+ #include "MapBuilder.h"
+ #include "Maps/GridMapDefines.h"
+ #include "DetourNavMeshQuery.h"
++#include <cmath>
++#include <cstdio>
+ 
+ inline static void calcTriNormal(const float* v0, const float* v1, const float* v2, float* norm)
+ {
+@@ -618,6 +620,9 @@ namespace MMAP
+             for (int x = 0; x < TILES_PER_MAP; ++x)
+             {
+                 Tile& tile = tiles[x + y * TILES_PER_MAP];
++                // --window: a sub-tile outside it is left out (no pmesh, so the merge below skips it)
++                if (!m_mapBuilder->inWindow(x, y))
++                    continue;
+                 Tile liquidsTile;
+ 
+                 // Calculate the per tile bounding box.
+@@ -795,6 +800,31 @@ namespace MMAP
+         }
+         rcMergePolyMeshDetails(m_rcContext, dmmerge, nmerge, *iv.polyMeshDetail);
+ 
++        // The merged mesh's corner is the lowest corner of the sub-tiles merged, and its vertices count
++        // from there; the tile below is written with the whole tile's corner (bmin). In a whole build the
++        // two are the same; for a --window they differ by the window's offset, which goes into the
++        // vertices here, so the part's polygons sit where the whole tile has them.
++        {
++            int const ox = int(floorf((iv.polyMesh->bmin[0] - bmin[0]) / config.cs + 0.5f));
++            int const oy = int(floorf((iv.polyMesh->bmin[1] - bmin[1]) / config.ch + 0.5f));
++            int const oz = int(floorf((iv.polyMesh->bmin[2] - bmin[2]) / config.cs + 0.5f));
++            if (ox || oy || oz)
++            {
++                if (!m_mapBuilder->windowed())
++                    printf("%s merged mesh corner off by %d,%d,%d cells: moved to the tile's     \n", tileString, ox, oy, oz);
++                for (int v = 0; v < iv.polyMesh->nverts; ++v)
++                {
++                    unsigned short* vert = &iv.polyMesh->verts[v * 3];
++                    vert[0] = (unsigned short)(vert[0] + ox);
++                    vert[1] = (unsigned short)(vert[1] + oy);
++                    vert[2] = (unsigned short)(vert[2] + oz);
++                }
++                iv.polyMesh->bmin[0] = bmin[0];
++                iv.polyMesh->bmin[1] = bmin[1];
++                iv.polyMesh->bmin[2] = bmin[2];
++            }
++        }
++
+         // free things up
+         delete[] pmmerge;
+         delete[] dmmerge;
+@@ -935,10 +965,14 @@ namespace MMAP
+ 
+             validateOffMeshConnections(meshData, navMesh, params, tileString);
+ 
+-            // file output
++            // file output: written beside under .tmp and renamed into place when whole, so a reader (the
++            // server loading the tile, a tool reading its polygons) never sees half a tile
+             char fileName[255];
+-            snprintf(fileName, sizeof(fileName), "mmaps/%03u%02i%02i.mmtile", mapID, tileY, tileX);
+-            FILE* file = fopen(fileName, "wb");
++            snprintf(fileName, sizeof(fileName), "mmaps/%03u%02i%02i%s.mmtile", mapID, tileY, tileX,
++                     m_mapBuilder->windowed() ? ".part" : "");
++            char tmpName[260];
++            snprintf(tmpName, sizeof(tmpName), "%s.tmp", fileName);
++            FILE* file = fopen(tmpName, "wb");
+             if (!file)
+             {
+                 char message[1024];
+@@ -958,8 +992,24 @@ namespace MMAP
+             fwrite(&header, sizeof(MmapTileHeader), 1, file);
+ 
+             // write data
+-            fwrite(navData, sizeof(unsigned char), navDataSize, file);
+-            fclose(file);
++            bool const written = fwrite(navData, sizeof(unsigned char), navDataSize, file) == size_t(navDataSize);
++            if (fclose(file) != 0 || !written)
++            {
++                printf("[Map %03i] Failed writing %s!             \n", mapID, tmpName);
++                std::remove(tmpName);
++                m_mapBuilder->m_anyError.store(true);
++                navMesh->removeTile(tileRef, nullptr, nullptr);
++                continue;
++            }
++            std::remove(fileName);   // Windows' rename does not replace a file
++            if (std::rename(tmpName, fileName) != 0)
++            {
++                printf("[Map %03i] Failed renaming %s to %s!             \n", mapID, tmpName, fileName);
++                std::remove(tmpName);
++                m_mapBuilder->m_anyError.store(true);
++                navMesh->removeTile(tileRef, nullptr, nullptr);
++                continue;
++            }
+ 
+             if (m_debug)
+             {
+diff --git a/contrib/mmap/src/generator.cpp b/contrib/mmap/src/generator.cpp
+index 3c5e4c5..2f9af29 100644
+--- a/contrib/mmap/src/generator.cpp
++++ b/contrib/mmap/src/generator.cpp
+@@ -83,6 +83,8 @@ void printUsage()
+     printf("[#] : Build only the map specified by #.\n");
+     printf("--tile [#,#] : Build the specified tile\n");
+     printf("--threads : amount of threads to use for extraction.\n");
++    printf("--window [x0,y0,x1,y1] : with --tile, build only those sub-tiles (0 to %d each, inclusive) and write\n"
++           "                         mmaps/MMMYYXX.part.mmtile; x runs with the tile's X, y with its Y\n", MMAP::TILES_PER_MAP - 1);
+     printf("--skipLiquid : liquid data for maps\n");
+     printf("--skipContinents : skip continents\n");
+     printf("--skipJunkMaps : junk maps include some unused\n");
+@@ -113,7 +115,8 @@ bool handleArgs(int argc, char** argv,
+                 bool& buildOnlyGameobjectModels,
+                 char const*& offMeshInputPath,
+                 char const*& configInputPath,
+-                int& threads)
++                int& threads,
++                int (&window)[4])
+ {
+     char* param = nullptr;
+     for (int i = 1; i < argc; ++i)
+@@ -146,6 +149,23 @@ bool handleArgs(int argc, char** argv,
+                 return false;
+             }
+         }
++        else if (strcmp(argv[i], "--window") == 0)
++        {
++            param = argv[++i];
++            if (!param)
++                return false;
++            int v[4];
++            char tail = 0;
++            if (sscanf(param, "%d,%d,%d,%d%c", &v[0], &v[1], &v[2], &v[3], &tail) != 4 ||
++                v[0] < 0 || v[1] < 0 || v[0] > v[2] || v[1] > v[3] ||
++                v[2] >= MMAP::TILES_PER_MAP || v[3] >= MMAP::TILES_PER_MAP)
++            {
++                printf("invalid window (x0,y0,x1,y1, each 0 to %d, x0 <= x1, y0 <= y1).\n", MMAP::TILES_PER_MAP - 1);
++                return false;
++            }
++            for (int k = 0; k < 4; ++k)
++                window[k] = v[k];
++        }
+         else if (strcmp(argv[i], "--threads") == 0)
+         {
+             param = argv[++i];
+@@ -245,11 +265,18 @@ int main(int argc, char** argv)
+     bool buildOnlyGameobjectModels = false;
+     bool quick = false;
+     int threads = 0;
++    int window[4] = { -1, -1, -1, -1 };
+ 
+     char const* offMeshInputPath = "offmesh.txt";
+     char const* configInputPath = "config.json";
+ 
+-    bool validParam = handleArgs(argc, argv, mapId, tileX, tileY, skipLiquid, skipContinents, skipJunkMaps, skipBattlegrounds, debug, silent, quick, buildOnlyGameobjectModels, offMeshInputPath, configInputPath, threads);
++    bool validParam = handleArgs(argc, argv, mapId, tileX, tileY, skipLiquid, skipContinents, skipJunkMaps, skipBattlegrounds, debug, silent, quick, buildOnlyGameobjectModels, offMeshInputPath, configInputPath, threads, window);
++
++    if (validParam && window[0] >= 0 && (tileX < 0 || tileY < 0 || mapId < 0))
++    {
++        printf("--window needs a map and --tile.\n");
++        validParam = false;
++    }
+ 
+     if (!validParam)
+         return silent ? EXIT_FAILURE : finish("You have specified invalid parameters (use -? for more help)", EXIT_FAILURE);
+@@ -297,6 +324,8 @@ int main(int argc, char** argv)
+     }
+ 
+     MapBuilder builder(configInputPath, skipLiquid, skipContinents, skipJunkMaps, skipBattlegrounds, debug, quick, offMeshInputPath, uint8(threads));
++    if (window[0] >= 0)
++        builder.setWindow(window);
+ 
+     if (buildOnlyGameobjectModels)
+         builder.buildTransports();
+diff --git a/src/game/Maps/MoveMap.cpp b/src/game/Maps/MoveMap.cpp
+index 3d8a23f..1a4df01 100644
+--- a/src/game/Maps/MoveMap.cpp
++++ b/src/game/Maps/MoveMap.cpp
+@@ -145,6 +145,16 @@ bool MMapManager::loadMap(uint32 mapId, int32 x, int32 y)
+ 
+     FILE* file = fopen(fileName, "rb");
+     if (!file)
++    {
++        // WOW-BG3: a tile still being built has its part around the player first (MoveMapGenerator --window,
++        // mmaps/MMMYYXX.part.mmtile): the same tile's polygons inside the window, nothing outside it. It stands in
++        // until the whole tile is written, which then replaces it (.wowbg3 - mmtile MAP X Y reload).
++        std::string const part = std::string(fileName, strlen(fileName) - strlen(".mmtile")) + ".part.mmtile";
++        file = fopen(part.c_str(), "rb");
++        if (file)
++            sLog.Out(LOG_BASIC, LOG_LVL_DETAIL, "MMAP:loadMap: %s is not built yet, its part %s stands in", fileName, part.c_str());
++    }
++    if (!file)
+     {
+         //mmaps not generated on every tile. But it's often generating, where vmap placed (most of the time)
+         if (VMAP::VMapFactory::createOrGetVMapManager()->existsMap((sWorld.GetDataPath() + "vmaps").c_str(), mapId, x, y))
+diff --git a/src/game/WowBg3Party.cpp b/src/game/WowBg3Party.cpp
+index f86d9a2..dc26750 100644
+--- a/src/game/WowBg3Party.cpp
++++ b/src/game/WowBg3Party.cpp
+@@ -1201,8 +1201,16 @@ namespace
+         char file[64];
+         snprintf(file, sizeof(file), "mmaps/%03u%02u%02u.mmtile", map, y, x);
+         std::string const path = sWorld.GetDataPath() + file;
++        // A tile still being built may have its part around the player (MMMYYXX.part.mmtile, MoveMapGenerator
++        // --window), which the mesh takes until the whole tile is there: the reply ends in "part" then.
++        bool part = false;
+         if (FILE* fh = fopen(path.c_str(), "rb"))
+             fclose(fh);
++        else if (FILE* ph = fopen((path.substr(0, path.size() - strlen(".mmtile")) + ".part.mmtile").c_str(), "rb"))
++        {
++            fclose(ph);
++            part = true;
++        }
+         else
+             return out.Add(head + "missing");
+         MMAP::MMapManager* mgr = MMAP::MMapFactory::createOrGetMMapManager();
+@@ -1212,7 +1220,8 @@ namespace
+             mgr->unloadMap(map, int32(x), int32(y));
+         bool const loaded = mgr->loadMap(map, int32(x), int32(y));
+         if (loaded)
+-            return out.Add(head + (reload ? "reloaded " : "loaded ") + std::to_string(mgr->getLoadedTilesCount()));
++            return out.Add(head + (reload ? "reloaded " : "loaded ") + std::to_string(mgr->getLoadedTilesCount()) +
++                           (part ? " part" : ""));
+         // false: already in the mesh, or the file is not a valid tile (the server log says which)
+         if (mgr->getLoadedTilesCount() == before && !reload)
+             return out.Add(head + "already " + std::to_string(before));

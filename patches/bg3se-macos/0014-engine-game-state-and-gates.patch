@@ -1,0 +1,621 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5d0cc8c..d3915cb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -220,6 +220,7 @@ add_library(bg3se SHARED
+     src/injector/main.c
+     src/core/logging.c
+     src/core/safe_memory.c
++    src/core/macho_symbols.c
+     src/core/crashlog.c
+     src/core/version_detect.c
+     src/core/offset_table.c
+@@ -274,6 +275,7 @@ add_library(bg3se SHARED
+     src/lua/lua_persistentvars.c
+     src/lua/lua_events.c
+     src/game/game_state.c
++    src/game/engine_state.c
+     src/game/global_switches.c
+     src/game/savegame_hook.h
+     src/game/savegame_hook.c
+diff --git a/src/core/macho_symbols.c b/src/core/macho_symbols.c
+new file mode 100644
+index 0000000..15ff7ee
+--- /dev/null
++++ b/src/core/macho_symbols.c
+@@ -0,0 +1,52 @@
++// macho_symbols.c: the game binary's own symbol table, read at run time (WOW-BG3 patch 0014).
++// The table lives in __LINKEDIT, which dyld maps with the image; nothing is read from disk.
++#include "macho_symbols.h"
++
++#include <mach-o/dyld.h>
++#include <mach-o/loader.h>
++#include <mach-o/nlist.h>
++#include <string.h>
++
++#include "logging.h"
++
++static const struct mach_header_64 *main_image(intptr_t *slide) {
++    for (uint32_t i = 0, n = _dyld_image_count(); i < n; i++) {
++        const struct mach_header *h = _dyld_get_image_header(i);
++        if (h != NULL && h->magic == MH_MAGIC_64 && h->filetype == MH_EXECUTE) {
++            *slide = _dyld_get_image_vmaddr_slide(i);
++            return (const struct mach_header_64 *)h;
++        }
++    }
++    return NULL;
++}
++
++uintptr_t macho_symbol(const char *mangled) {
++    intptr_t slide = 0;
++    const struct mach_header_64 *h = main_image(&slide);
++    if (h == NULL || mangled == NULL) return 0;
++    const struct segment_command_64 *linkedit = NULL;
++    const struct symtab_command *symtab = NULL;
++    const uint8_t *p = (const uint8_t *)(h + 1);
++    for (uint32_t i = 0; i < h->ncmds; i++) {
++        const struct load_command *lc = (const struct load_command *)p;
++        if (lc->cmd == LC_SEGMENT_64 && strcmp(((const struct segment_command_64 *)lc)->segname, "__LINKEDIT") == 0) {
++            linkedit = (const struct segment_command_64 *)lc;
++        } else if (lc->cmd == LC_SYMTAB) {
++            symtab = (const struct symtab_command *)lc;
++        }
++        p += lc->cmdsize;
++    }
++    if (linkedit == NULL || symtab == NULL) {
++        LOG_CORE_INFO("symbols: the game image has no symbol table; %s not found", mangled);
++        return 0;
++    }
++    const uintptr_t base = (uintptr_t)(linkedit->vmaddr + slide - linkedit->fileoff);
++    const struct nlist_64 *syms = (const struct nlist_64 *)(base + symtab->symoff);
++    const char *strings = (const char *)(base + symtab->stroff);
++    for (uint32_t i = 0; i < symtab->nsyms; i++) {
++        const struct nlist_64 *s = &syms[i];
++        if ((s->n_type & N_STAB) != 0 || (s->n_type & N_TYPE) != N_SECT || s->n_un.n_strx >= symtab->strsize) continue;
++        if (strcmp(strings + s->n_un.n_strx, mangled) == 0) return (uintptr_t)(s->n_value + slide);
++    }
++    return 0;
++}
+diff --git a/src/core/macho_symbols.h b/src/core/macho_symbols.h
+new file mode 100644
+index 0000000..4e0b075
+--- /dev/null
++++ b/src/core/macho_symbols.h
+@@ -0,0 +1,11 @@
++// macho_symbols.h: the game binary's own symbol table, read at run time (WOW-BG3 patch 0014).
++//
++// Mac BG3 ships with its local symbols (nm shows ecl::GameStateMachine::SetTargetState and the rest), so a
++// function or global can be found by its mangled name in the running image instead of by a per-build
++// offset: a hotfix that moves code keeps the names. A name that is missing gives 0, and callers stay off.
++#pragma once
++#include <stdint.h>
++
++// The runtime address of the main executable's symbol `mangled` (Mach-O spelling, leading underscore:
++// "__ZN3ecl9EocClient5m_ptrE"), or 0 when the image has no such symbol.
++uintptr_t macho_symbol(const char *mangled);
+diff --git a/src/core/offset_table.c b/src/core/offset_table.c
+index f113e3e..754e19d 100644
+--- a/src/core/offset_table.c
++++ b/src/core/offset_table.c
+@@ -348,6 +348,8 @@ static const VersionOffsets g_offset_table[] = {
+         /* Singleton pointer globals (per-entry symbol/got resolution) */
+         .eocserver_ptr            = 0x089c6f58,
+         .eocclient_ptr            = 0x089c4fc0,
++        .eocclient_entityworld    = 0x1a0,       // App::Update passes EocClient+0x1a0 to ecs::EntityWorld::Update
++                                                 // (0x100bd4fcc); +0x1D0 reads null on this build (WOW-BG3 patch 0014)
+         .spell_proto_mgr_ptr      = 0x089f3320,
+         .rpgstats_ptr             = 0x089fddd0,
+         .resource_mgr_ptr         = 0x08ac8080,
+diff --git a/src/core/offset_table.h b/src/core/offset_table.h
+index bd1bb9e..ca6d245 100644
+--- a/src/core/offset_table.h
++++ b/src/core/offset_table.h
+@@ -57,6 +57,7 @@ typedef struct {
+ 
+     uintptr_t eocserver_ptr;            // esv::EocServer::m_ptr
+     uintptr_t eocclient_ptr;            // ecl::EocClient::m_ptr
++    uintptr_t eocclient_entityworld;    // ecs::EntityWorld* field in ecl::EocClient (0: 0x1D0, upstream's)
+     uintptr_t spell_proto_mgr_ptr;      // SpellPrototypeManager::m_ptr
+     uintptr_t rpgstats_ptr;             // RPGStats::m_ptr
+     uintptr_t resource_mgr_ptr;         // ResourceManager::m_ptr
+diff --git a/src/entity/entity_system.c b/src/entity/entity_system.c
+index 6ea7e9b..2cb4045 100644
+--- a/src/entity/entity_system.c
++++ b/src/entity/entity_system.c
+@@ -106,7 +106,10 @@ static int g_TypeIdRetryCount = 0;
+ // Offset of EntityWorld* within EoCClient struct
+ // Windows BG3SE: EntityWorld at +0x1D0, PermissionsManager at +0x1D8
+ // Previous 0x1B0 was wrong (overlapped with Array fields before PermissionsManager)
+-#define OFFSET_ENTITYWORLD_IN_EOCCLIENT 0x1D0
++#define OFFSET_ENTITYWORLD_IN_EOCCLIENT_DEFAULT 0x1D0
++// This build's field (offset table), else upstream's 0x1D0 (WOW-BG3 patch 0014).
++static uintptr_t client_world_offset(void);
++#define OFFSET_ENTITYWORLD_IN_EOCCLIENT client_world_offset()
+ 
+ // Verified for 4.1.1.7209685 in
+ // ghidra/offsets/COMPONENT_OPS_AND_PROTO_INIT.md, Dig 1; re-verified for
+@@ -723,7 +726,7 @@ bool entity_discover_client_world(void) {
+         return true;
+     } else {
+         LOG_ENTITY_DEBUG("Found EoCClient but EntityWorld at +0x%x is NULL or invalid",
+-                   OFFSET_ENTITYWORLD_IN_EOCCLIENT);
++                   (unsigned)OFFSET_ENTITYWORLD_IN_EOCCLIENT);
+         LOG_ENTITY_DEBUG("(Client may need different offset - try probing)");
+     }
+ 
+@@ -733,6 +736,11 @@ bool entity_discover_client_world(void) {
+ // Which game an ECS world belongs to (WOW-BG3 patch 0012, for the ecs::EntityWorld::Update hook): 1 the server's
+ // (esv::EocServer::m_ptr -> +0x288), 2 the client's (ecl::EocClient::m_ptr -> +0x1D0), 0 neither. Read fresh each
+ // call from the per-version offset table's singletons (a new session can make new worlds); no table, no answer.
++static uintptr_t client_world_offset(void) {
++    const VersionOffsets *off = offset_table_get();
++    return off && off->eocclient_entityworld ? off->eocclient_entityworld : OFFSET_ENTITYWORLD_IN_EOCCLIENT_DEFAULT;
++}
++
+ int entity_world_side(void *world) {
+     const VersionOffsets *off = offset_table_get();
+     if (!world || !off || !g_MainBinaryBase) return 0;
+diff --git a/src/game/engine_state.c b/src/game/engine_state.c
+new file mode 100644
+index 0000000..5adf3a8
+--- /dev/null
++++ b/src/game/engine_state.c
+@@ -0,0 +1,317 @@
++// engine_state.c: the client's and server's game states as the engine holds them, and the plugins' state
++// gates (WOW-BG3 patch 0014). See engine_state.h. Layouts, read from the 4.1.1.7631656 arm64 code and the same
++// as bg3le's on Linux:
++//   ecl::EocClient +0x88 -> ecl::GameStateMachine {+0x00 current state*, +0x08 its id (u32), +0x10 queue}
++//     (App::Update's inlined machine update writes +0x00/+0x08 on a switch; ReturnToMainMenu passes +0x88 to
++//     SetTargetState);
++//   esv::EocServer +0xa0 -> esv::GameStateMachine {+0x08 current state*, +0x10 its id, +0x18 queued states (a
++//     ring of state*), +0x20 capacity, +0x24 count, +0x28 head} (esv::GameStateMachine::Update, StopServer);
++//   a state object's id at +0x10 on both sides;
++//   the client's state names: char const* names[35], indexed by id in SetTargetState's log line (found from
++//     its code: cmp wN, #34; adrp; add; ldr [table, wN, lsl #3]).
++#include "engine_state.h"
++
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "Dobby/include/dobby.h"
++#include "logging.h"
++#include "macho_symbols.h"
++#include "plugin_host.h"
++#include "safe_memory.h"
++
++#define SYM_CLIENT "__ZN3ecl9EocClient5m_ptrE"
++#define SYM_SERVER "__ZN3esv9EocServer5m_ptrE"
++#define SYM_SET_TARGET "__ZN3ecl16GameStateMachine14SetTargetStateEPNS_9GameStateE"
++#define SYM_PREPARE_VTABLE "__ZTVN3ecl23GameStatePrepareRunningE"
++#define SYM_PREPARE_CAN_EXIT "__ZNK3ecl23GameStatePrepareRunning7CanExitEv"
++#define SYM_SERVER_UPDATE "__ZN3esv16GameStateMachine6UpdateERKN2ls8GameTimeE"
++
++enum {
++    kClientMachine = 0x88, kClientStateId = 0x08,
++    kServerMachine = 0xa0, kServerCurrentId = 0x10, kServerQueue = 0x18, kServerQueueCount = 0x24,
++    kServerQueueHead = 0x28,
++    kStateId = 0x10,
++    kServerRunning = 13, kServerSave = 14,
++    kMaxStates = 64, kHeldMax = 32,
++};
++
++// esv::GameState, in BG3SE's order (Enumerations/Engine.inl); bg3le checked Running = 13 live.
++static const char *const kServerStates[] = {
++    "Unknown", "Uninitialized", "Init", "Idle", "Exit", "LoadLevel", "LoadModule", "LoadSession", "UnloadLevel",
++    "UnloadModule", "UnloadSession", "Sync", "Paused", "Running", "Save", "Disconnect", "BuildStory", "ReloadStory"};
++
++static uintptr_t g_client_ptr, g_server_ptr;  // addresses of the singletons' m_ptr
++static char g_names[kMaxStates][40];          // the client's state names, copied once
++static int g_name_count;
++
++typedef void (*SetTargetStateFn)(void *machine, void *state);
++static SetTargetStateFn g_set_target_state;
++typedef uint64_t (*CanExitFn)(void *state);
++static _Atomic(CanExitFn) g_can_exit;
++typedef uint64_t (*MachineUpdateFn)(void *machine, const void *time);
++static MachineUpdateFn g_server_update;
++
++static pthread_mutex_t g_held_lock;
++static void *g_held[kHeldMax];
++static int g_held_count;
++static void *g_held_machine;
++static atomic_bool g_any_held;
++static atomic_bool g_prepare_holding;
++
++static bool read_u32(uintptr_t a, uint32_t *out) { return a != 0 && safe_memory_read_u32((mach_vm_address_t)a, out); }
++static bool read_ptr(uintptr_t a, void **out) {
++    return a != 0 && safe_memory_read_pointer((mach_vm_address_t)a, out) && *out != NULL;
++}
++
++static const char *client_name(uint32_t id) { return id < (uint32_t)g_name_count && g_names[id][0] ? g_names[id] : "Unknown"; }
++
++static const char *queued_name(void *state) {
++    uint32_t id = 0;
++    return read_u32((uintptr_t)state + kStateId, &id) ? client_name(id) : "Unknown";
++}
++
++const char *engine_state_client(void) {
++    void *client = NULL, *machine = NULL;
++    uint32_t id = 0;
++    if (g_name_count == 0 || !read_ptr(g_client_ptr, &client) || !read_ptr((uintptr_t)client + kClientMachine, &machine)
++        || !read_u32((uintptr_t)machine + kClientStateId, &id)) {
++        return NULL;
++    }
++    return client_name(id);
++}
++
++const char *engine_state_server(void) {
++    void *server = NULL, *machine = NULL;
++    uint32_t id = 0;
++    if (!read_ptr(g_server_ptr, &server) || !read_ptr((uintptr_t)server + kServerMachine, &machine)
++        || !read_u32((uintptr_t)machine + kServerCurrentId, &id) || id >= sizeof(kServerStates) / sizeof(kServerStates[0])) {
++        return NULL;
++    }
++    return kServerStates[id];
++}
++
++bool engine_state_can_hold(const char *from, const char *to) {
++    (void)from;
++    if (g_set_target_state == NULL) return false;
++    if (to != NULL && strcmp(to, "Running") == 0 && from != NULL && strcmp(from, "PrepareRunning") == 0) {
++        return atomic_load(&g_can_exit) != NULL;
++    }
++    return true;
++}
++
++// ---- client switches -------------------------------------------------------------------------------------
++
++static void set_target_state_hook(void *machine, void *state) {
++    const char *to = queued_name(state);
++    LOG_GAME_INFO("gamestate: client queued %s", to);
++    pthread_mutex_lock(&g_held_lock);
++    if (g_held_count > 0) {
++        // Behind a held switch: the engine's order is kept.
++        if (g_held_count < kHeldMax) {
++            g_held[g_held_count++] = state;
++            g_held_machine = machine;
++            LOG_GAME_INFO("gamestate: client %s waits behind a held switch", to);
++            pthread_mutex_unlock(&g_held_lock);
++            return;
++        }
++        LOG_GAME_ERROR("gamestate: %d client switches held; %s is queued now, out of order", kHeldMax, to);
++    } else {
++        const char *from = engine_state_client();
++        if (plugins_state_held(from, to)) {
++            g_held[g_held_count++] = state;
++            g_held_machine = machine;
++            atomic_store(&g_any_held, true);
++            LOG_GAME_INFO("gamestate: a plugin holds the client's switch %s -> %s", from ? from : "?", to);
++            pthread_mutex_unlock(&g_held_lock);
++            return;
++        }
++    }
++    g_set_target_state(machine, state);
++    pthread_mutex_unlock(&g_held_lock);
++}
++
++static void release_held_states(void) {
++    if (!atomic_load(&g_any_held)) return;
++    pthread_mutex_lock(&g_held_lock);
++    while (g_held_count > 0) {
++        void *state = g_held[0];
++        const char *to = queued_name(state);
++        if (plugins_state_held(engine_state_client(), to)) break;
++        memmove(&g_held[0], &g_held[1], sizeof(g_held[0]) * (size_t)(g_held_count - 1));
++        g_held_count--;
++        LOG_GAME_INFO("gamestate: client switch to %s released", to);
++        g_set_target_state(g_held_machine, state);
++    }
++    if (g_held_count == 0) atomic_store(&g_any_held, false);
++    pthread_mutex_unlock(&g_held_lock);
++}
++
++void engine_state_client_frame(void) {
++    static const char *last = NULL;
++    release_held_states();
++    const char *now = engine_state_client();
++    if (now != NULL && last != NULL && now != last) LOG_GAME_INFO("gamestate: client %s -> %s", last, now);
++    if (now != NULL) last = now;
++}
++
++// ---- PrepareRunning -> Running (WOW-BG3 bg3le patch 0004's twin) ---------------------------------------------
++
++static uint64_t prepare_can_exit_hook(void *state) {
++    const uint64_t ready = atomic_load(&g_can_exit)(state);
++    if ((ready & 0xff) == 0) return ready;
++    if (plugins_state_held("PrepareRunning", "Running")) {
++        if (!atomic_exchange(&g_prepare_holding, true)) {
++            const char *server = engine_state_server();
++            LOG_GAME_INFO("gamestate: a plugin holds the client in PrepareRunning (server %s)", server ? server : "?");
++        }
++        return ready & ~(uint64_t)0xff;
++    }
++    if (atomic_exchange(&g_prepare_holding, false)) LOG_GAME_INFO("gamestate: the client's PrepareRunning is released");
++    return ready;
++}
++
++// CanExit's code as read on 4.1.1.7631656: ldrb w8, [x0, #0x14] (the state's done flag, as on Linux).
++static const uint32_t kCanExitFirst = 0x39405008;
++
++static void hook_prepare_running(void) {
++    const uintptr_t vtable = macho_symbol(SYM_PREPARE_VTABLE);
++    const uintptr_t can_exit = macho_symbol(SYM_PREPARE_CAN_EXIT);
++    uint32_t first = 0;
++    if (vtable == 0 || can_exit == 0 || !read_u32(can_exit, &first) || first != kCanExitFirst) {
++        LOG_GAME_INFO("gamestate: ecl::GameStatePrepareRunning::CanExit not found as it was; the client cannot be held "
++                      "in PrepareRunning");
++        return;
++    }
++    // The Itanium vtable's function slots start after offset-to-top and the type info.
++    for (int slot = 0; slot < 40; slot++) {
++        void *fn = NULL;
++        const uintptr_t at = vtable + 0x10 + 8 * (uintptr_t)slot;
++        if (!safe_memory_read_pointer((mach_vm_address_t)at, &fn)) break;
++        if ((uintptr_t)fn != can_exit) continue;
++        atomic_store(&g_can_exit, (CanExitFn)fn);
++        if (!safe_memory_write_pointer((mach_vm_address_t)at, (void *)prepare_can_exit_hook)) {
++            atomic_store(&g_can_exit, NULL);
++            LOG_GAME_ERROR("gamestate: PrepareRunning's vtable slot %d could not be written", slot);
++            return;
++        }
++        LOG_GAME_INFO("gamestate: PrepareRunning's CanExit hooked (vtable slot %d): it can be held", slot);
++        return;
++    }
++    LOG_GAME_INFO("gamestate: CanExit is in no slot of PrepareRunning's vtable; the client cannot be held there");
++}
++
++// ---- the server's queued Save while the client is held -----------------------------------------------------
++
++static bool server_save_is_next(void *machine) {
++    uint32_t current = 0, count = 0, head = 0, next = 0;
++    void *ring = NULL, *state = NULL;
++    const uintptr_t m = (uintptr_t)machine;
++    return read_u32(m + kServerCurrentId, &current) && current == kServerRunning
++        && read_u32(m + kServerQueueCount, &count) && count > 0 && read_ptr(m + kServerQueue, &ring)
++        && read_u32(m + kServerQueueHead, &head) && read_ptr((uintptr_t)ring + 8 * (uintptr_t)head, &state)
++        && read_u32((uintptr_t)state + kStateId, &next) && next == kServerSave;
++}
++
++static uint64_t server_update_hook(void *machine, const void *time) {
++    if (machine == NULL || !atomic_load(&g_prepare_holding) || !server_save_is_next(machine)) {
++        return g_server_update(machine, time);
++    }
++    static atomic_bool told;
++    if (!atomic_exchange(&told, true)) {
++        LOG_GAME_INFO("gamestate: the server's queued Save waits while the client is held in PrepareRunning");
++    }
++    uint32_t *count = (uint32_t *)((uintptr_t)machine + kServerQueueCount);
++    const uint32_t queued = *count;
++    *count = 0;
++    const uint64_t result = g_server_update(machine, time);
++    *count += queued;  // anything queued during the update comes after
++    return result;
++}
++
++// ---- install -----------------------------------------------------------------------------------------------
++
++// The names table from SetTargetState's log line: cmp wN, #LAST; adrp xT; add xT, xT, #lo; ldr xD, [xT, xN, lsl #3].
++static uintptr_t find_name_table(uintptr_t fn, int *count) {
++    uint32_t code[256];
++    if (!safe_memory_read((mach_vm_address_t)fn, code, sizeof(code))) return 0;
++    for (int i = 0; i + 3 < 256; i++) {
++        const uint32_t cmp = code[i], adrp = code[i + 2], add = code[i + 3];
++        if ((cmp & 0xFFC0001F) != 0x7100001F) continue;           // subs wzr, wN, #imm (cmp)
++        if ((adrp & 0x9F000000) != 0x90000000) continue;          // adrp xT, page
++        if ((add & 0xFFC00000) != 0x91000000) continue;           // add xT, xT, #imm12
++        const uint32_t reg = adrp & 0x1F;
++        if (((add >> 5) & 0x1F) != reg || (add & 0x1F) != reg) continue;
++        int64_t imm = (int64_t)((((adrp >> 5) & 0x7FFFF) << 2) | ((adrp >> 29) & 3));
++        if (imm & (1LL << 20)) imm -= 1LL << 21;
++        const uintptr_t pc = fn + 4 * (uintptr_t)(i + 2);
++        const uintptr_t table = (pc & ~(uintptr_t)0xFFF) + (uintptr_t)(imm << 12) + ((add >> 10) & 0xFFF);
++        // The load that indexes it, within the next instructions: ldr xD, [xT, xM, lsl #3].
++        for (int k = i + 4; k < i + 8 && k < 256; k++) {
++            if ((code[k] & 0xFFE0FC00) == 0xF8607800 && ((code[k] >> 5) & 0x1F) == reg) {
++                *count = (int)((cmp >> 10) & 0xFFF) + 1;
++                return table;
++            }
++        }
++    }
++    return 0;
++}
++
++static bool load_names(uintptr_t table, int count) {
++    if (count > kMaxStates) return false;
++    for (int i = 0; i < count; i++) {
++        void *name = NULL;
++        char text[40];
++        if (!safe_memory_read_pointer((mach_vm_address_t)(table + 8 * (uintptr_t)i), &name) || name == NULL
++            || !safe_memory_read_string((mach_vm_address_t)name, text, sizeof(text)) || text[0] == '\0') {
++            return false;
++        }
++        for (const char *c = text; *c; c++) if (*c < 0x20 || *c > 0x7e) return false;
++        strncpy(g_names[i], text, sizeof(g_names[i]) - 1);
++    }
++    g_name_count = count;
++    return true;
++}
++
++void engine_state_install(void) {
++    static atomic_bool done;
++    if (atomic_exchange(&done, true)) return;
++    pthread_mutexattr_t attr;
++    pthread_mutexattr_init(&attr);
++    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++    pthread_mutex_init(&g_held_lock, &attr);
++
++    g_client_ptr = macho_symbol(SYM_CLIENT);
++    g_server_ptr = macho_symbol(SYM_SERVER);
++    const uintptr_t set_target = macho_symbol(SYM_SET_TARGET);
++    int count = 0;
++    const uintptr_t table = set_target ? find_name_table(set_target, &count) : 0;
++    if (g_client_ptr == 0 || table == 0 || !load_names(table, count)) {
++        LOG_GAME_ERROR("gamestate: the client's state machine was not found (EocClient %s, names %s); no client state, "
++                       "no state gates", g_client_ptr ? "found" : "missing", table ? "unreadable" : "missing");
++        return;
++    }
++    LOG_GAME_INFO("gamestate: client state names: %d (%s ... %s)", g_name_count, g_names[0], g_names[g_name_count - 1]);
++    if (g_server_ptr == 0) LOG_GAME_ERROR("gamestate: esv::EocServer::m_ptr not found; no server state");
++
++    void *orig = NULL;
++    if (DobbyHook((void *)set_target, (void *)set_target_state_hook, &orig) == 0 && orig != NULL) {
++        g_set_target_state = (SetTargetStateFn)orig;
++        plugins_set_client_hooks(2);
++        LOG_GAME_INFO("gamestate: ecl::GameStateMachine::SetTargetState hooked: client switches can be held");
++    } else {
++        LOG_GAME_ERROR("gamestate: ecl::GameStateMachine::SetTargetState could not be hooked; no state gates");
++        return;
++    }
++    hook_prepare_running();
++    const uintptr_t server_update = macho_symbol(SYM_SERVER_UPDATE);
++    orig = NULL;
++    if (server_update != 0 && DobbyHook((void *)server_update, (void *)server_update_hook, &orig) == 0 && orig != NULL) {
++        g_server_update = (MachineUpdateFn)orig;
++    } else {
++        LOG_GAME_ERROR("gamestate: esv::GameStateMachine::Update could not be hooked; a server Save during a held "
++                       "PrepareRunning waits for the client");
++    }
++}
+diff --git a/src/game/engine_state.h b/src/game/engine_state.h
+new file mode 100644
+index 0000000..2f6cf58
+--- /dev/null
++++ b/src/game/engine_state.h
+@@ -0,0 +1,28 @@
++// engine_state.h: the client's and server's game states as the engine holds them, and the plugins' state
++// gates (WOW-BG3 patch 0014; the macOS twin of bg3le's src/game_state.cpp with WOW-BG3's bg3le 0003/0004).
++//
++// The states are read from the engine (ecl::EocClient -> GameStateMachine, esv::EocServer -> GameStateMachine),
++// not inferred from events. Hooks, all found by the game's own symbol names (src/core/macho_symbols.h):
++//   * ecl::GameStateMachine::SetTargetState: logs each queued client state and lets a plugin's state gate hold
++//     the switch; held switches (and every one queued after them) are queued for real, in order, from the client
++//     frame once no gate holds the first.
++//   * ecl::GameStatePrepareRunning::CanExit (its vtable slot): PrepareRunning -> Running is never queued, the
++//     client leaves by itself once CanExit says yes; while a gate holds "PrepareRunning" -> "Running" a yes is
++//     answered "not yet", so the server runs the level under the loading screen.
++//   * esv::GameStateMachine::Update: while the client is held in PrepareRunning, a Save the server queued next
++//     waits (a held client cannot save with it, and the server would sit in Save).
++// Anything not found or not shaped as expected is logged and stays off; gates then answer "not hooked".
++#pragma once
++#include <stdbool.h>
++
++// Find and hook the above. Once, at load.
++void engine_state_install(void);
++// Once per client frame, on the client's game thread (the client world's update): releases held switches and
++// logs the client's state changes.
++void engine_state_client_frame(void);
++// The client's / server's current game state, named as Ext.Utils.GetGameState() names it, or NULL before the
++// engine has one. Any thread.
++const char *engine_state_client(void);
++const char *engine_state_server(void);
++// Whether a gate can hold the client's switch from -> to in this build.
++bool engine_state_can_hold(const char *from, const char *to);
+diff --git a/src/injector/main.c b/src/injector/main.c
+index 0a63253..5141e8e 100644
+--- a/src/injector/main.c
++++ b/src/injector/main.c
+@@ -108,6 +108,7 @@ extern "C" {
+ 
+ // Game state tracking
+ #include "game_state.h"
++#include "engine_state.h"
+ #include "global_switches.h"
+ #include "video_skip.h"
+ #include "focus_hack.h"
+@@ -3999,6 +4000,7 @@ static void fake_EntityWorldUpdate(void *world, const void *game_time) {
+         g_last_server_frame_ms = timer_get_monotonic_ms();
+         server_tick();
+     } else if (side == 2) {
++        engine_state_client_frame();
+         plugins_dispatch_frame();
+     }
+ }
+@@ -4492,6 +4494,10 @@ init_subsystems:
+                         LOG_HOOKS_INFO("  ecs::EntityWorld::Update not in this build's offset table: Tick stays on Osiris events");
+                     }
+ 
++                    // The client's and server's game states and the plugins' state gates (patch 0014), by the game's
++                    // own symbol names.
++                    engine_state_install();
++
+                     // Initialize stats manager
+                     stats_manager_init(binary_base);
+                     if (stats_manager_ready()) {
+diff --git a/src/plugins/plugin_host.cpp b/src/plugins/plugin_host.cpp
+index 3acdb81..975c167 100644
+--- a/src/plugins/plugin_host.cpp
++++ b/src/plugins/plugin_host.cpp
+@@ -8,8 +8,9 @@
+ //     ~/Documents/Larian Studios/Baldur's Gate 3/Mods/<Name>/ (Config.json "NativePlugins").
+ //   * Mac BG3 draws with Metal: vk_device is always NULL, and there are no early (Vulkan) plugins.
+ //   * add_frame_handler and add_state_gate answer "not hooked in this build" (nonzero) until this
+-//     extender hooks the client's game thread and its state switches (plugins_set_client_hooks);
+-//     game_state(0) is NULL until then; game_state(1) is the server state this extender tracks.
++//     extender hooks the client's game thread and its state switches (plugins_set_client_hooks:
++//     the client world's update, patch 0012; ecl::GameStateMachine::SetTargetState, patch 0014);
++//     game_state(0/1) are the client's and server's states as the engine holds them (src/game/engine_state.c).
+ #include <dirent.h>
+ #include <dlfcn.h>
+ #include <sys/stat.h>
+@@ -35,6 +36,7 @@ extern "C" {
+ #include "lua.h"
+ #include "logging.h"
+ #include "game_state.h"
++#include "engine_state.h"
+ #include "pak_reader.h"
+ #include "plugin_host.h"
+ }
+@@ -185,12 +187,10 @@ int host_add_state_gate(bg3le_plugin* self, bg3le_state_gate fn, void* user) {
+     g_state_gates.push_back({self, fn, user});
+     return 0;
+ }
+-const char* host_game_state(int server) {
+-    if (!server) return nullptr;  // the client's state is not read in this build
+-    ServerGameState s = game_state_get_current();
+-    return s == SERVER_STATE_UNKNOWN ? nullptr : game_state_get_name(s);
++const char* host_game_state(int server) { return server ? engine_state_server() : engine_state_client(); }
++int host_state_gate_can_hold(const char* from, const char* to) {
++    return (g_client_hooks.load() & 2) && engine_state_can_hold(from, to) ? 1 : 0;
+ }
+-int host_state_gate_can_hold(const char*, const char*) { return (g_client_hooks.load() & 2) ? 1 : 0; }
+ void* host_sdl_function(const char* name) { return ::dlsym(RTLD_DEFAULT, name); }
+ void* host_vk_device() { return nullptr; }  // Mac BG3 draws with Metal
+ int host_add_setting(bg3le_plugin* self, const char* id, bg3le_setting_type type, void* value, double min, double max) {
+@@ -433,7 +433,7 @@ int l_set(lua_State* L) {
+ 
+ }  // namespace
+ 
+-extern "C" void plugins_set_client_hooks(int bits) { g_client_hooks.store(bits); }
++extern "C" void plugins_set_client_hooks(int bits) { g_client_hooks.fetch_or(bits); }
+ 
+ extern "C" void plugins_load(void) {
+     // Called from the game's event loop (main thread) and its first Osiris event (a game thread): once.
+diff --git a/src/plugins/plugin_host.h b/src/plugins/plugin_host.h
+index a2f5249..64c9cf7 100644
+--- a/src/plugins/plugin_host.h
++++ b/src/plugins/plugin_host.h
+@@ -6,7 +6,7 @@
+ void plugins_load(void);
+ // What this extender hooks on the client side: bit 0 its game thread's frame, bit 1 its state switches.
+ // Until set, add_frame_handler/add_state_gate answer "not hooked in this build".
+-void plugins_set_client_hooks(int bits);
++void plugins_set_client_hooks(int bits);  // adds to what is already set
+ // For the hooks once they exist: once per client frame; an input event (nonzero: kept from the game);
+ // a state switch (nonzero: held).
+ void plugins_dispatch_frame(void);
+diff --git a/tests/harness/test_offset_audit.py b/tests/harness/test_offset_audit.py
+index f359eb0..019977a 100644
+--- a/tests/harness/test_offset_audit.py
++++ b/tests/harness/test_offset_audit.py
+@@ -130,6 +130,9 @@ EXPECTED_MANUAL_FIELDS = ("global_switches_ptr", "osiris_interface_ptr")
+ NON_SYMBOL_FIELDS = {
+     "staticdata_mstate_ptr", "global_switches_ptr", "osiris_interface_ptr",
+     "component_data_shift", "component_data_shift_valid", "game_functions",
++    # A struct field offset (ecl::EocClient's ecs::EntityWorld*), not a symbol; read from App::Update's call of
++    # ecs::EntityWorld::Update on 7631656 (WOW-BG3 patch 0014).
++    "eocclient_entityworld",
+ }
+ 
+ MSTATE_GOT_SYMBOL = "__ZN2ls11TypeContextINS_23ImmutableDataHeadmasterEE7m_StateE"

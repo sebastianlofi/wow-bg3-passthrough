@@ -1,0 +1,187 @@
+diff --git a/contrib/mmap/src/MapBuilder.cpp b/contrib/mmap/src/MapBuilder.cpp
+--- a/contrib/mmap/src/MapBuilder.cpp
++++ b/contrib/mmap/src/MapBuilder.cpp
+@@ -258,10 +258,9 @@ namespace MMAP
+             workers.emplace_back(std::make_unique<TileWorker>(this, m_skipLiquid, m_quick, m_debug, m_config));
+         }
+ 
+-        while (!m_tileQueue.Empty() && !m_cancel.load())
+-        {
+-            std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+-        }
++        // Woken when the workers have taken the last tile. It looked once a second, which put up to a second on
++        // every run, more than a whole tile takes now.
++        m_tileQueue.WaitUntilTaken();
+ 
+         m_cancel.store(true);
+         m_tileQueue.Cancel();
+diff --git a/contrib/mmap/src/TerrainBuilder.cpp b/contrib/mmap/src/TerrainBuilder.cpp
+--- a/contrib/mmap/src/TerrainBuilder.cpp
++++ b/contrib/mmap/src/TerrainBuilder.cpp
+@@ -772,6 +772,35 @@ namespace MMAP
+         {
+             return vertIdx < terrainVertsCount ? terrainInsideModelsVerts[vertIdx] : -1.0f;
+         };
++        // The terrain vertices sorted into square cells by x and y (solidVerts [2] and [0]), so each model group
++        // visits only the cells under it. Within a cell the vertices keep their order; the result does not depend
++        // on it (each vertex keeps the nearest qualifying model, whatever the order of the tests).
++        float const coverCell = 8.0f;
++        float const coverSlack = 0.5f;   // far above float rounding at these coordinates (~0.001)
++        float cellLo2 = G3D::inf(), cellLo0 = G3D::inf(), cellHi2 = -G3D::inf(), cellHi0 = -G3D::inf();
++        for (int t = 0; t < terrainVertsCount; ++t)
++        {
++            cellLo2 = std::min(cellLo2, meshData.solidVerts[3*t+2]); cellHi2 = std::max(cellHi2, meshData.solidVerts[3*t+2]);
++            cellLo0 = std::min(cellLo0, meshData.solidVerts[3*t]);   cellHi0 = std::max(cellHi0, meshData.solidVerts[3*t]);
++        }
++        int const cellsX = terrainVertsCount ? int((cellHi2 - cellLo2) / coverCell) + 1 : 1;
++        int const cellsY = terrainVertsCount ? int((cellHi0 - cellLo0) / coverCell) + 1 : 1;
++        std::vector<int> cellStart(cellsX * cellsY + 1, 0), cellVerts(terrainVertsCount);
++        auto cellOf = [&](int t)
++        {
++            int const cx = std::min(cellsX - 1, int((meshData.solidVerts[3*t+2] - cellLo2) / coverCell));
++            int const cy = std::min(cellsY - 1, int((meshData.solidVerts[3*t] - cellLo0) / coverCell));
++            return cx + cy * cellsX;
++        };
++        for (int t = 0; t < terrainVertsCount; ++t)
++            ++cellStart[cellOf(t) + 1];
++        for (int c = 0; c < cellsX * cellsY; ++c)
++            cellStart[c + 1] += cellStart[c];
++        {
++            std::vector<int> fill(cellStart.begin(), cellStart.end() - 1);
++            for (int t = 0; t < terrainVertsCount; ++t)
++                cellVerts[fill[cellOf(t)]++] = t;
++        }
+         for (uint32 i = 0; i < count; ++i)
+         {
+             ModelInstance& instance = models[i];
+@@ -799,20 +828,46 @@ namespace MMAP
+             position.x -= 32 * GRID_SIZE;
+             position.y -= 32 * GRID_SIZE;
+ 
+-            /// Check every map vertice
++            /// Check the map vertices under each group of the model
+             // x, y * -1
+-
+-            for (int t = 0; t < terrainVertsCount; ++t)
++            for (vector<GroupModel>::iterator it = groupModels.begin(); it != groupModels.end(); ++it)
+             {
+-                // y, z, x
+-                Vector3 v(meshData.solidVerts[3*t+2], meshData.solidVerts[3*t], meshData.solidVerts[3*t+1] + 0.2f);
+-                v.x *= -1.f;
+-                v.y *= -1.f;
+-                v -= position;
+-                v = v * rotationInv / scale;
+-
+-                for (vector<GroupModel>::iterator it = groupModels.begin(); it != groupModels.end(); ++it)
++                if (!it->HasTriangles())
++                    continue;   // IsUnderObject answers false for it
++                // The group's box in the terrain vertices' own frame (solidVerts x = [2], y = [0] below): the ray from
++                // a vertex goes straight up in the world, so it can only meet the group where the box covers the
++                // vertex's x and y. The answer is the same as testing every vertex of the tile (as before); only the
++                // ones that can never meet the group are skipped, which was most of a model-heavy tile's time.
++                G3D::AABox const& box = it->GetMeshBound();
++                float lo0 = G3D::inf(), lo2 = G3D::inf(), hi0 = -G3D::inf(), hi2 = -G3D::inf();
++                for (int c = 0; c < 8; ++c)
+                 {
++                    Vector3 w = box.corner(c) * scale * rotation;   // back from model space: v * rotationInv / scale
++                    float const s2 = -(w.x + position.x);           // v.x = -solidVerts[2] - position.x
++                    float const s0 = -(w.y + position.y);           // v.y = -solidVerts[0] - position.y
++                    lo2 = std::min(lo2, s2); hi2 = std::max(hi2, s2);
++                    lo0 = std::min(lo0, s0); hi0 = std::max(hi0, s0);
++                }
++                lo0 -= coverSlack; lo2 -= coverSlack; hi0 += coverSlack; hi2 += coverSlack;
++                if (hi2 < cellLo2 || lo2 > cellHi2 || hi0 < cellLo0 || lo0 > cellHi0)
++                    continue;
++                int const cx0 = std::max(0, int((lo2 - cellLo2) / coverCell)), cx1 = std::min(cellsX - 1, int((hi2 - cellLo2) / coverCell));
++                int const cy0 = std::max(0, int((lo0 - cellLo0) / coverCell)), cy1 = std::min(cellsY - 1, int((hi0 - cellLo0) / coverCell));
++                for (int cy = cy0; cy <= cy1; ++cy)
++                for (int cx = cx0; cx <= cx1; ++cx)
++                for (int k = cellStart[cx + cy * cellsX]; k < cellStart[cx + cy * cellsX + 1]; ++k)
++                {
++                    int const t = cellVerts[k];
++                    float const s2 = meshData.solidVerts[3*t+2], s0 = meshData.solidVerts[3*t];
++                    if (s2 < lo2 || s2 > hi2 || s0 < lo0 || s0 > hi0)
++                        continue;
++                    // y, z, x
++                    Vector3 v(meshData.solidVerts[3*t+2], meshData.solidVerts[3*t], meshData.solidVerts[3*t+1] + 0.2f);
++                    v.x *= -1.f;
++                    v.y *= -1.f;
++                    v -= position;
++                    v = v * rotationInv / scale;
++
+                     float outDist = -1.0f;
+                     float inDist  = -1.0f;
+                     // Only a model less than 5.0y above the vertex counts (below), so the ray stops there: hits
+diff --git a/contrib/mmap/src/TileWorker.h b/contrib/mmap/src/TileWorker.h
+--- a/contrib/mmap/src/TileWorker.h
++++ b/contrib/mmap/src/TileWorker.h
+@@ -38,6 +38,7 @@ namespace MMAP
+         std::mutex _queueLock;
+         std::queue<T> _queue;
+         std::condition_variable _condition;
++        std::condition_variable _drained;   // the last entry was taken (or the queue cancelled)
+         std::atomic<bool> _shutdown;
+ 
+     public:
+@@ -65,6 +66,8 @@ namespace MMAP
+             }
+             value = _queue.front();
+             _queue.pop();
++            if (_queue.empty())
++                _drained.notify_all();
+             return true;
+         }
+ 
+@@ -81,9 +84,19 @@ namespace MMAP
+             }
+             value = _queue.front();
+             _queue.pop();
++            if (_queue.empty())
++                _drained.notify_all();
+             return true;
+         }
+ 
++        // Returns once every entry has been taken by a worker (not built yet: join the workers for that).
++        void WaitUntilTaken()
++        {
++            std::unique_lock<std::mutex> lock(_queueLock);
++            while (!_queue.empty() && !_shutdown)
++                _drained.wait(lock);
++        }
++
+         void Cancel()
+         {
+             std::unique_lock<std::mutex> lock(_queueLock);
+@@ -95,6 +108,7 @@ namespace MMAP
+             }
+             _shutdown = true;
+             _condition.notify_all();
++            _drained.notify_all();
+         }
+ 
+     private:
+diff --git a/src/game/vmap/BIH.h b/src/game/vmap/BIH.h
+--- a/src/game/vmap/BIH.h
++++ b/src/game/vmap/BIH.h
+@@ -347,6 +347,8 @@ class BIH
+ 
+         bool writeToFile(FILE* wf) const;
+         bool readFromFile(FILE* rf);
++        // The box round every primitive: intersectRay finds nothing for a ray that misses it.
++        AABox const& bound() const { return bounds; }
+ 
+     protected:
+         std::vector<uint32> tree;
+diff --git a/src/game/vmap/WorldModel.h b/src/game/vmap/WorldModel.h
+--- a/src/game/vmap/WorldModel.h
++++ b/src/game/vmap/WorldModel.h
+@@ -110,6 +110,9 @@ namespace VMAP
+ #ifdef MMAP_GENERATOR
+         public:
+             void getMeshData(std::vector<Vector3>& vertices, std::vector<MeshTriangle>& triangles, WmoLiquid*& liquid);
++            // The box round the group's triangles (its ray tree's), in model space; empty() when it has none.
++            G3D::AABox const& GetMeshBound() const { return meshTree.bound(); }
++            bool HasTriangles() const { return !triangles.empty(); }
+ #endif
+     };
+     /*! Holds a model (converted M2 or WMO) in its original coordinate space */

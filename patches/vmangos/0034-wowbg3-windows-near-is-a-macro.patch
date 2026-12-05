@@ -1,0 +1,56 @@
+diff --git a/src/game/WowBg3Fights.cpp b/src/game/WowBg3Fights.cpp
+--- a/src/game/WowBg3Fights.cpp
++++ b/src/game/WowBg3Fights.cpp
+@@ -391,11 +391,11 @@
+         return buf;
+     }
+ 
+-    Creature* FindMob(uint32 map, uint32 instance, ObjectGuid guid, Player* near = nullptr)
++    Creature* FindMob(uint32 map, uint32 instance, ObjectGuid guid, Player* around = nullptr)
+     {
+         Map* m = nullptr;
+-        if (near && near->IsInWorld() && near->GetMapId() == map && near->GetInstanceId() == instance)
+-            m = near->GetMap();
++        if (around && around->IsInWorld() && around->GetMapId() == map && around->GetInstanceId() == instance)
++            m = around->GetMap();
+         else
+             m = sMapMgr.FindMap(map, instance);
+         return m ? m->GetCreature(guid) : nullptr;
+@@ -1727,12 +1727,12 @@
+                 Creature* held = FindMob(w.map, w.instance, g, p);
+                 if (!held || !held->IsAlive() || !held->IsInWorld())
+                     continue;
+-                Player* near = nullptr;                     // the member the held mob fights (nearest)
++                Player* nearest = nullptr;                     // the member the held mob fights (nearest)
+                 for (Player* m : party)
+-                    if (!near || held->GetDistance(m) < held->GetDistance(near))
+-                        near = m;
++                    if (!nearest || held->GetDistance(m) < held->GetDistance(nearest))
++                        nearest = m;
+                 std::list<Creature*> found;
+-                MaNGOS::AnyAssistCreatureInRangeCheck check(held, near, PACK_RANGE);
++                MaNGOS::AnyAssistCreatureInRangeCheck check(held, nearest, PACK_RANGE);
+                 MaNGOS::CreatureListSearcher<MaNGOS::AnyAssistCreatureInRangeCheck> searcher(found, check);
+                 Cell::VisitGridObjects(held, searcher, PACK_RANGE);
+                 for (Creature* c : found)
+diff --git a/src/game/WowBg3Party.cpp b/src/game/WowBg3Party.cpp
+--- a/src/game/WowBg3Party.cpp
++++ b/src/game/WowBg3Party.cpp
+@@ -703,7 +703,7 @@
+             return out.Add(head + "refused taxi");
+         if (m->IsBeingTeleported())
+             return out.Add(head + "refused busy");
+-        bool const near = m->GetMapId() == s.map;
++        bool const sameMap = m->GetMapId() == s.map;
+         if (m != owner)
+         {
+             WriteLock lock(g_botLock);
+@@ -719,7 +719,7 @@
+         }
+         if (!m->TeleportTo(s.map, s.x, s.y, s.z, s.o, TELE_TO_NOT_LEAVE_COMBAT | TELE_TO_NOT_UNSUMMON_PET))
+             return out.Add(head + "refused failed");
+-        out.Add(Fmt("WOWBG3 move %s ok %u %.2f %.2f %.2f %s", a[2].c_str(), s.map, s.x, s.y, s.z, near ? "near" : "far"));
++        out.Add(Fmt("WOWBG3 move %s ok %u %.2f %.2f %.2f %s", a[2].c_str(), s.map, s.x, s.y, s.z, sameMap ? "near" : "far"));
+     }
+ 
+     // 0015: walk NAME X Y Z MAP SECONDS. A party bot on that

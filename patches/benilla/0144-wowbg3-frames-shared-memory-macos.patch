@@ -1,0 +1,414 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index f5c9af4..b64c6ff 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -528,6 +528,7 @@ dependencies = [
+  "include_dir",
+  "kira",
+  "libc",
++ "metal",
+  "mint",
+  "num-bigint",
+  "objc2 0.5.2",
+diff --git a/crates/benilla-app/Cargo.toml b/crates/benilla-app/Cargo.toml
+index de8d45e..95ce43d 100644
+--- a/crates/benilla-app/Cargo.toml
++++ b/crates/benilla-app/Cargo.toml
+@@ -83,6 +83,8 @@ coreaudio-rs = { version = "0.13", default-features = false, features = ["audio_
+ objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+ objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
+ objc2 = "0.5"
++# Patch 0139: the frame slots' shared memory as a Metal buffer (`wowbg3_iosurf`), at the version wgpu-hal uses.
++metal = "0.32"
+ objc2-app-kit = { version = "0.2", features = [
+     "NSApplication",
+     "NSResponder",
+diff --git a/crates/benilla-app/src/lib.rs b/crates/benilla-app/src/lib.rs
+index 38c26c0..cfea099 100644
+--- a/crates/benilla-app/src/lib.rs
++++ b/crates/benilla-app/src/lib.rs
+@@ -193,6 +193,8 @@ mod wowbg3_create;
+ mod wowbg3_cursors;
+ mod wowbg3_fight;
+ mod wowbg3_frames;
++#[cfg(target_os = "macos")]
++mod wowbg3_iosurf;
+ mod wowbg3_fx;
+ mod wowbg3_fx_render;
+ mod wowbg3_keys;
+diff --git a/crates/benilla-app/src/wowbg3_frames.rs b/crates/benilla-app/src/wowbg3_frames.rs
+index e083f62..594c133 100644
+--- a/crates/benilla-app/src/wowbg3_frames.rs
++++ b/crates/benilla-app/src/wowbg3_frames.rs
+@@ -123,9 +123,50 @@ fn write_near_rect(f: &std::fs::File, at: usize, dbpr: usize, len: usize, width:
+     let row: Vec<u8> = std::iter::repeat_n(1.0f32.to_le_bytes(), x1 - x0).flatten().collect();
+     (y0..y1).all(|r| f.write_all_at(&row, (at + r * dbpr + x0 * 4) as u64).is_ok())
+ }
++/// Patch 0139: the same over depth rows in memory (`dbpr` bytes a row, `width` texels wide).
++fn near_rect_rows(depth: &mut [u8], dbpr: usize, width: usize) {
++    let Some([x, y, w, h]) = NEAR_RECT.lock().ok().and_then(|r| *r) else { return };
++    if dbpr == 0 {
++        return;
++    }
++    let rows = depth.len() / dbpr;
++    let width = width.min(dbpr / 4);
++    let px = |v: f32, n: usize| ((v.clamp(0.0, 1.0) * n as f32).round() as usize).min(n);
++    let (x0, x1) = (px(x, width), px(x + w, width));
++    let (y0, y1) = (px(y, rows), px(y + h, rows));
++    for r in y0..y1 {
++        for t in depth[r * dbpr + x0 * 4..r * dbpr + x1.max(x0) * 4].chunks_exact_mut(4) {
++            t.copy_from_slice(&1.0f32.to_le_bytes());
++        }
++    }
++}
+ /// Readback buffer pairs in flight: the frame being copied, one waiting for the GPU, one being
+-/// written.
++/// written. Patch 0139 (macOS): plus the [`HELD`] published ones the reader may still be showing.
++#[cfg(not(target_os = "macos"))]
+ const SLOTS: usize = 3;
++#[cfg(target_os = "macos")]
++const SLOTS: usize = 3 + HELD;
++/// Patch 0139: a slot whose memory the reader shares stays out of use until this many later frames are published
++/// (the reader shows a frame for a present or two after it reads the header; the files gave it a copy).
++const HELD: usize = 3;
++/// Patch 0139: header flags bit 2: the rows are not in the file but in the shared memory named after the header
++/// (id u32 at 64, the depth rows' offset u32 at 68, the memory's size u64 at 72).
++const FLAG_SHARED: u32 = 4;
++
++/// Patch 0139: a slot's memory shared with the reader (macOS: `wowbg3_iosurf`); nowhere else.
++#[cfg(target_os = "macos")]
++use crate::wowbg3_iosurf::{SharedMem, shared_pair};
++#[cfg(not(target_os = "macos"))]
++struct SharedMem {
++    id: u32,
++    base: usize,
++    bytes: usize,
++    doff: u64,
++}
++#[cfg(not(target_os = "macos"))]
++fn shared_pair(_: &RenderDevice, _: u64, _: u64) -> Option<(Buffer, SharedMem)> {
++    None
++}
+ 
+ pub(crate) fn format_code(f: TextureFormat) -> Option<(u32, u32)> {
+     // (code, bytes per texel)
+@@ -230,6 +271,8 @@ struct Slot {
+     color: (Buffer, u32, u32, u32, TextureFormat), // buffer, bpr, w, h, format
+     depth: (Buffer, u32),                          // buffer, bpr
+     state: Arc<AtomicU8>,
++    /// Patch 0139: both copies go into one buffer over memory the reader shares (`color.0` and `depth.0` are it).
++    shared: Option<Arc<SharedMem>>,
+ }
+ 
+ /// A frame for the writer: the slot's buffers, their mapped flags and the header.
+@@ -239,6 +282,7 @@ struct Job {
+     /// Per buffer: 0 mapping, 1 mapped, 2 the mapping failed.
+     mapped: [Arc<AtomicU8>; 2],
+     state: Arc<AtomicU8>,
++    shared: Option<Arc<SharedMem>>,
+     header: [u8; HEADER],
+     tag: crate::wowbg3_pace::FrameTag,
+     submitted: Instant,
+@@ -372,16 +416,24 @@ fn prepare(
+             mapped_at_creation: false,
+         })
+     };
++    // Patch 0139: one buffer over shared memory for both where the system has it, else the readback pair.
++    let (cbytes, dbytes) = (u64::from(cbpr) * u64::from(size.height), u64::from(dbpr) * u64::from(dsize.height));
++    let pair = || match shared_pair(&device, cbytes, dbytes) {
++        Some((b, m)) => (b.clone(), b, Some(Arc::new(m))),
++        None => (make("wowbg3_color_readback", cbytes), make("wowbg3_depth_readback", dbytes), None),
++    };
+     // A free pair (0013): the writer may still hold the others.
+     let fits = |sl: &Slot| sl.color.1 == cbpr && sl.color.2 == size.width && sl.color.3 == size.height && sl.color.4 == format && sl.depth.1 == dbpr;
+     let free = (0..s.slots.len()).find(|&i| s.slots[i].state.load(Ordering::Acquire) == 0);
+     let i = match free {
+         Some(i) => i,
+         None if s.slots.len() < SLOTS => {
++            let (c, d, shared) = pair();
+             s.slots.push(Slot {
+-                color: (make("wowbg3_color_readback", u64::from(cbpr) * u64::from(size.height)), cbpr, size.width, size.height, format),
+-                depth: (make("wowbg3_depth_readback", u64::from(dbpr) * u64::from(dsize.height)), dbpr),
++                color: (c, cbpr, size.width, size.height, format),
++                depth: (d, dbpr),
+                 state: Arc::new(AtomicU8::new(0)),
++                shared,
+             });
+             s.slots.len() - 1
+         }
+@@ -391,8 +443,10 @@ fn prepare(
+         }
+     };
+     if !fits(&s.slots[i]) {
+-        s.slots[i].color = (make("wowbg3_color_readback", u64::from(cbpr) * u64::from(size.height)), cbpr, size.width, size.height, format);
+-        s.slots[i].depth = (make("wowbg3_depth_readback", u64::from(dbpr) * u64::from(dsize.height)), dbpr);
++        let (c, d, shared) = pair();
++        s.slots[i].color = (c, cbpr, size.width, size.height, format);
++        s.slots[i].depth = (d, dbpr);
++        s.slots[i].shared = shared;
+     }
+     s.slots[i].state.store(1, Ordering::Release);
+     s.cur = Some(i);
+@@ -422,11 +476,12 @@ impl ViewNode for DepthNode {
+             return Ok(());
+         }
+         let Some((buffer, bpr)) = s.cur.map(|i| (s.slots[i].depth.0.clone(), s.slots[i].depth.1)) else { return Ok(()) };
++        let doff = s.cur.and_then(|i| s.slots[i].shared.as_ref().map(|m| m.doff)).unwrap_or(0);
+         let size = depth.texture.size();
+         if depth.texture.sample_count() > 1 {
+             // 0123: no copy from a multisampled texture; resolve it.
+             let device = world.resource::<RenderDevice>();
+-            if !resolve_depth(&mut s, rc, device, depth, &buffer, bpr) {
++            if !resolve_depth(&mut s, rc, device, depth, &buffer, doff, bpr) {
+                 return Ok(());
+             }
+         } else {
+@@ -434,7 +489,7 @@ impl ViewNode for DepthNode {
+                 TexelCopyTextureInfo { texture: &depth.texture, mip_level: 0, origin: Origin3d::ZERO, aspect: TextureAspect::DepthOnly },
+                 TexelCopyBufferInfo {
+                     buffer: &buffer,
+-                    layout: TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(size.height) },
++                    layout: TexelCopyBufferLayout { offset: doff, bytes_per_row: Some(bpr), rows_per_image: Some(size.height) },
+                 },
+                 Extent3d { width: size.width, height: size.height, depth_or_array_layers: 1 },
+             );
+@@ -507,7 +562,7 @@ struct MsDepth {
+     size: u64,
+ }
+ 
+-fn resolve_depth(s: &mut SinkState, rc: &mut RenderContext, device: &RenderDevice, depth: &ViewDepthTexture, dst: &Buffer, bpr: u32) -> bool {
++fn resolve_depth(s: &mut SinkState, rc: &mut RenderContext, device: &RenderDevice, depth: &ViewDepthTexture, dst: &Buffer, dst_at: u64, bpr: u32) -> bool {
+     let size = depth.texture.size();
+     if bpr != RenderDevice::align_copy_bytes_per_row(size.width as usize * 4) as u32 {
+         return false;
+@@ -556,7 +611,7 @@ fn resolve_depth(s: &mut SinkState, rc: &mut RenderContext, device: &RenderDevic
+         p.set_bind_group(0, &bg, &[]);
+         p.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+     }
+-    enc.copy_buffer_to_buffer(&m.buf, 0, dst, 0, bytes);
++    enc.copy_buffer_to_buffer(&m.buf, 0, dst, dst_at, bytes);
+     true
+ }
+ 
+@@ -621,15 +676,25 @@ fn publish(
+     // Reverse infinite perspective: clip z = near, so view z = near / depth.
+     let near = view.clip_from_view.w_axis.z;
+     let (color, depth) = (s.slots[i].color.clone(), s.slots[i].depth.clone());
++    let shared = s.slots[i].shared.clone();
+     let mapped = [Arc::new(AtomicU8::new(0)), Arc::new(AtomicU8::new(0))];
+     let (mc, md) = (mapped[0].clone(), mapped[1].clone());
+-    color.0.slice(..).map_async(MapMode::Read, move |r| mc.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
+-    depth.0.slice(..).map_async(MapMode::Read, move |r| md.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
++    if shared.is_some() {
++        // One buffer holds both: its mapping says the GPU has written the whole frame.
++        color.0.slice(..).map_async(MapMode::Read, move |r| {
++            let v = if r.is_ok() { 1 } else { 2 };
++            mc.store(v, Ordering::Release);
++            md.store(v, Ordering::Release);
++        });
++    } else {
++        color.0.slice(..).map_async(MapMode::Read, move |r| mc.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
++        depth.0.slice(..).map_async(MapMode::Read, move |r| md.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release));
++    }
+     s.seq = s.seq.wrapping_add(1).max(1);
+     let (code, _) = format_code(color.4).unwrap_or((0, 4));
+     let header = header(s.seq, color.2, color.3, code, color.1, depth.1, near, tag.depth_offset);
+     state.store(2, Ordering::Release);
+-    let job = Job { color: color.0, depth: depth.0, mapped, state: state.clone(), header, tag: *tag, submitted: Instant::now(),
++    let job = Job { color: color.0, depth: depth.0, mapped, state: state.clone(), shared, header, tag: *tag, submitted: Instant::now(),
+                    t_prepare: s.t_prepare, t_publish: crate::wowbg3_pace::mono_seconds() };
+     if s.jobs.as_ref().is_some_and(|tx| tx.send(job).is_err()) {
+         s.jobs = None;
+@@ -686,6 +751,8 @@ fn write_parallel(map: &mut Option<FileMap>, f: &std::fs::File, color: &[u8], ca
+ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevice, stats: Arc<Mutex<ExportStats>>) {
+     let mut files: [Option<std::fs::File>; 2] = [None, None];
+     let mut maps: [Option<FileMap>; 2] = [None, None];
++    // Patch 0139: published shared slots, oldest first; one is free again when HELD newer ones are out.
++    let mut held: std::collections::VecDeque<Arc<AtomicU8>> = std::collections::VecDeque::new();
+     let mut warned = false;
+     let mut logged_at = Instant::now();
+     // Patch 0124: WOW_BG3_FRAME_TIMES=1 writes each exported frame's times beside the frame files.
+@@ -738,7 +805,36 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+             }
+         }
+         #[cfg(unix)]
+-        if ok {
++        if let (true, Some(m)) = (ok, job.shared.as_ref()) {
++            use std::os::unix::fs::FileExt;
++            if let Some(f) = files[slot].as_ref() {
++                let rd = |at: usize| u32::from_le_bytes(job.header[at..at + 4].try_into().unwrap()) as usize;
++                let (width, height, cbpr, dbpr) = (rd(8), rd(12), rd(20), rd(24));
++                bytes = cbpr * height + dbpr * height;
++                let mut torn = job.header;
++                torn[56..60].copy_from_slice(&0u32.to_le_bytes());
++                let mut whole = [0u8; HEADER + 16];
++                let mut h = job.header;
++                let mut tag = job.tag;
++                tag.flags |= FLAG_SHARED;
++                tag_header(&mut h, &tag, crate::wowbg3_pace::mono_seconds());
++                whole[..HEADER].copy_from_slice(&h);
++                whole[HEADER..HEADER + 4].copy_from_slice(&m.id.to_le_bytes());
++                whole[HEADER + 4..HEADER + 8].copy_from_slice(&(m.doff as u32).to_le_bytes());
++                whole[HEADER + 8..HEADER + 16].copy_from_slice(&(m.bytes as u64).to_le_bytes());
++                // SAFETY: the depth rows lie inside the shared memory (`doff + dbpr * height <= bytes`, as it was made);
++                // the GPU's copy into them is done (the mapping above), and no reader has this frame's header yet.
++                let depth = unsafe { std::slice::from_raw_parts_mut((m.base + m.doff as usize) as *mut u8, dbpr * height) };
++                near_rect_rows(depth, dbpr, width);
++                ok = f.write_all_at(&torn, 0).is_ok() && f.set_len((HEADER + 16) as u64).is_ok() && f.write_all_at(&whole, 0).is_ok();
++                if !ok {
++                    files[slot] = None;
++                }
++                maps[slot] = None;
++            }
++        }
++        #[cfg(unix)]
++        if ok && job.shared.is_none() {
+             use std::os::unix::fs::FileExt;
+             if let Some(f) = files[slot].as_ref() {
+                 let cbytes = job.color.slice(..).get_mapped_range();
+@@ -773,12 +869,19 @@ fn writer(rx: mpsc::Receiver<Job>, path: std::path::PathBuf, device: RenderDevic
+         if job.mapped[0].load(Ordering::Acquire) == 1 {
+             job.color.unmap();
+         }
+-        if job.mapped[1].load(Ordering::Acquire) == 1 {
++        if job.shared.is_none() && job.mapped[1].load(Ordering::Acquire) == 1 {
+             job.depth.unmap();
+         }
+         // A mapping still pending after 2 s keeps its pair out of use (copying into a buffer that
+         // gets mapped later would be a wgpu error).
+-        if !lost {
++        if !lost && job.shared.is_some() && ok {
++            held.push_back(job.state.clone());
++            while held.len() > HELD {
++                if let Some(st) = held.pop_front() {
++                    st.store(0, Ordering::Release);
++                }
++            }
++        } else if !lost {
+             job.state.store(0, Ordering::Release);
+         } else {
+             warn!("wowbg3 frames: a readback never finished; its buffers are left out");
+diff --git a/crates/benilla-app/src/wowbg3_iosurf.rs b/crates/benilla-app/src/wowbg3_iosurf.rs
+new file mode 100644
+index 0000000..2f1fb70
+--- /dev/null
++++ b/crates/benilla-app/src/wowbg3_iosurf.rs
+@@ -0,0 +1,118 @@
++//! WOW-BG3 (local fork), macOS: a frame slot's memory shared with the hidden BG3 without a copy.
++//!
++//! There is no `/dev/shm` on macOS, so the slot files sat on disk and every frame was copied three times on the
++//! CPU: the readback buffer into the file's mapping here, the file into a buffer in BG3's render plugin, and the
++//! page cache out to the disk behind both. Here a slot's readback buffer is the memory of a global `IOSurface`
++//! (used as plain shared memory: no texture is made over it), wrapped as a Metal buffer without a copy; the GPU's
++//! copy of the frame lands in it, and the plugin wraps the same pages as a buffer of BG3's device. The slot file
++//! then carries the 64-byte header and the surface's id only (`wowbg3_frames`, header flag bit 2).
++//!
++//! Layout inside the surface: colour rows at 0, depth rows right after them at `doff`, as in the slot file's payload.
++
++use std::ffi::c_void;
++
++use bevy::render::render_resource::{Buffer, BufferUsages};
++use bevy::render::renderer::RenderDevice;
++
++type CfRef = *const c_void;
++
++#[link(name = "CoreFoundation", kind = "framework")]
++unsafe extern "C" {
++    static kCFTypeDictionaryKeyCallBacks: c_void;
++    static kCFTypeDictionaryValueCallBacks: c_void;
++    static kCFBooleanTrue: CfRef;
++    fn CFDictionaryCreateMutable(alloc: CfRef, cap: isize, kcb: *const c_void, vcb: *const c_void) -> CfRef;
++    fn CFDictionarySetValue(d: CfRef, k: CfRef, v: CfRef);
++    fn CFNumberCreate(alloc: CfRef, kind: isize, v: *const c_void) -> CfRef;
++    fn CFRelease(o: CfRef);
++}
++
++#[link(name = "IOSurface", kind = "framework")]
++unsafe extern "C" {
++    static kIOSurfaceWidth: CfRef;
++    static kIOSurfaceHeight: CfRef;
++    static kIOSurfaceBytesPerElement: CfRef;
++    static kIOSurfaceBytesPerRow: CfRef;
++    static kIOSurfaceIsGlobal: CfRef;
++    fn IOSurfaceCreate(props: CfRef) -> CfRef;
++    fn IOSurfaceGetID(s: CfRef) -> u32;
++    fn IOSurfaceGetBaseAddress(s: CfRef) -> *mut c_void;
++    fn IOSurfaceGetAllocSize(s: CfRef) -> usize;
++}
++
++/// A slot's shared memory: the surface (kept for the slot's life), its id, base address and size, and where the
++/// depth rows start.
++pub(crate) struct SharedMem {
++    surface: usize,
++    pub(crate) id: u32,
++    pub(crate) base: usize,
++    pub(crate) bytes: usize,
++    pub(crate) doff: u64,
++}
++
++impl Drop for SharedMem {
++    fn drop(&mut self) {
++        // SAFETY: the surface was made by `IOSurfaceCreate` below and is released once, here. The Metal buffer over
++        // its memory is dropped with the slot's wgpu buffer; a reader that looked the surface up holds its own count.
++        unsafe { CFRelease(self.surface as CfRef) };
++    }
++}
++
++const ROW: usize = 65536;
++
++/// One buffer over a new global surface, big enough for `cbytes` of colour and `dbytes` of depth. None when the
++/// device is not Metal or the surface cannot be made (the caller then uses plain readback buffers and the file).
++pub(crate) fn shared_pair(device: &RenderDevice, cbytes: u64, dbytes: u64) -> Option<(Buffer, SharedMem)> {
++    // A test switch: WOW_BG3_FRAMES_SHARED=0 keeps the readback buffers and the file's rows, to measure one against the other.
++    if std::env::var("WOW_BG3_FRAMES_SHARED").is_ok_and(|v| v == "0") {
++        return None;
++    }
++    let doff = cbytes;
++    let want = (doff + dbytes) as usize;
++    let rows = want.div_ceil(ROW);
++    // SAFETY: CoreFoundation and IOSurface calls with objects made here; every created object is released.
++    let (surface, id, base, bytes) = unsafe {
++        let d = CFDictionaryCreateMutable(std::ptr::null(), 0, &raw const kCFTypeDictionaryKeyCallBacks, &raw const kCFTypeDictionaryValueCallBacks);
++        if d.is_null() {
++            return None;
++        }
++        let num = |k: CfRef, v: i64| {
++            let n = CFNumberCreate(std::ptr::null(), 4 /* kCFNumberSInt64Type */, (&raw const v).cast());
++            CFDictionarySetValue(d, k, n);
++            CFRelease(n);
++        };
++        num(kIOSurfaceWidth, (ROW / 4) as i64);
++        num(kIOSurfaceHeight, rows as i64);
++        num(kIOSurfaceBytesPerElement, 4);
++        num(kIOSurfaceBytesPerRow, ROW as i64);
++        CFDictionarySetValue(d, kIOSurfaceIsGlobal, kCFBooleanTrue);
++        let s = IOSurfaceCreate(d);
++        CFRelease(d);
++        if s.is_null() {
++            return None;
++        }
++        let (base, bytes) = (IOSurfaceGetBaseAddress(s), IOSurfaceGetAllocSize(s));
++        if base.is_null() || bytes < want {
++            CFRelease(s);
++            return None;
++        }
++        (s, IOSurfaceGetID(s), base, bytes)
++    };
++    let mem = SharedMem { surface: surface as usize, id, base: base as usize, bytes, doff };
++    let dev = device.wgpu_device();
++    // SAFETY: the buffer's memory is the surface's, which `mem` keeps alive for as long as the slot holds both; the
++    // length is the surface's allocation (whole pages). wgpu is told the buffer's true size and usage.
++    let buffer = unsafe {
++        let hal = dev.as_hal::<wgpu::hal::api::Metal>()?;
++        let raw = hal.raw_device().lock().new_buffer_with_bytes_no_copy(base.cast_const(), bytes as u64, metal::MTLResourceOptions::StorageModeShared, None);
++        if metal::foreign_types::ForeignType::as_ptr(&raw).is_null() {
++            return None;
++        }
++        let hal_buffer = wgpu::hal::metal::Device::buffer_from_raw(raw, bytes as u64);
++        dev.create_buffer_from_hal::<wgpu::hal::api::Metal>(
++            hal_buffer,
++            &wgpu::BufferDescriptor { label: Some("wowbg3_shared_frame"), size: bytes as u64, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false },
++        )
++    };
++    Some((Buffer::from(buffer), mem))
++}

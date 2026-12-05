@@ -1,0 +1,54 @@
+{
+ "name": "fight-cones",
+ "title": "A fight: BG3's vision cones on WoW's ground",
+ "tiers": [
+  2
+ ],
+ "setup": {
+  "place": "elwynn 48.4 42.7",
+  "time": "12:00",
+  "faction": "own",
+  "party": [
+   "hero"
+  ],
+  "camera": {
+   "zoom": "far",
+   "yaw": 0
+  },
+  "action": {
+   "kind": "none"
+  },
+  "settle_s": 3,
+  "hold": [
+   "shift"
+  ]
+ },
+ "capture": {
+  "final": true,
+  "passes": [
+   "ground",
+   "compose"
+  ],
+  "regions": [
+   "characters",
+   "ground",
+   "effects"
+  ],
+  "frames": 1
+ },
+ "structure": {
+  "passes_include": [
+   "ground",
+   "compose"
+  ],
+  "lock_hit_min": 0.98
+ },
+ "logs": [
+  {
+   "file": "layer.log",
+   "re": "NO COLOUR TABLE",
+   "max": 0
+  }
+ ],
+ "look": "Shift held near hostile mobs: BG3's vision cones on WoW's ground"
+}

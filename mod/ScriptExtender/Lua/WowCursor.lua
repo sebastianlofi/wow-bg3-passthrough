@@ -16,13 +16,22 @@
 -- (StandInAim.lua, plugin op 32): every BG3 action aimed at it (attack, spell, shove, throw, talk,
 -- pickpocket) is BG3's own, on WoW's model as on the stand-in. Over a stand-in BG3 writes its own
 -- RequestedCursor (Arrow for a neutral one) every frame after this module's tick (harness
--- tests: RequestedCursor read back "Arrow", CursorName "CursorArrow"), so that case uses
--- CursorOverrides, and only while BG3's own choice there is the plain Arrow: a spell or throw
--- being aimed, or a hostile stand-in in a fight, keeps BG3's cursor. CursorOverrides takes the
--- CursorType numbers (bg3le refuses the names: "number expected, got string"; Melee is 28).
+-- tests: RequestedCursor read back "Arrow", CursorName "CursorArrow"), so that case takes BG3's
+-- cursor lock first, and only while BG3's own choice there is the plain Arrow: a spell or throw
+-- being aimed, or a hostile stand-in in a fight, keeps BG3's cursor.
+-- BG3's cursor lock: ecl::CursorControl's CursorOverrides is not a cursor BG3 shows. BG3 shows
+-- RequestedCursor alone (App::Update), and every BG3 writer of RequestedCursor (each character task's
+-- SetCursor, InputController::Pause, the paused state) first checks CursorOverrides and writes nothing
+-- while it holds an entry (macOS binary, 2026-11-26; the Linux harness saw the same: overrides alone
+-- left the drawn cursor as it was). So "Override" mode puts one entry in CursorOverrides (the lock;
+-- CursorType numbers, bg3le refuses the names, Melee is 28) and writes RequestedCursor itself. Under the
+-- lock BG3 writes no cursor of its own, so its own choice is read from what it is doing instead: the
+-- hero's InputController preview task (else its running task), named to the cursor it stands for
+-- (M.TaskCursor). Released, the lock leaves the cursor we wrote: it goes back to the plain Arrow once,
+-- for BG3 to rewrite.
 -- Friendly NPCs: a vendor, quest giver, guard or villager with a
 -- stand-in stays WoW's to click (benilla 0027 keeps flag 2: talk, trade, quests, errands) and shows
--- WoW's cursor, through CursorOverrides as BG3 rewrites its own choice over a picked stand-in. When
+-- WoW's cursor, under BG3's cursor lock as BG3 rewrites its own choice over a picked stand-in. When
 -- BG3's own choice there is an attack (BG3 lets the player attack someone who is not hostile with
 -- Ctrl held, or with an attack or spell aimed at them), BG3's cursor shows and the click is BG3's
 -- (WOWBG3BG3TakesClick, read by WorldMode.lua): BG3's own flow for that attack follows (Mirrors.lua).
@@ -65,11 +74,61 @@ local BG3 = {Attack = "Melee", Speak = "Talk", Pickup = "ItemPickup", LootAll = 
     Interact = "ItemUse", Buy = "Talk", Inspect = "ItemUse", Trainer = "Talk", Taxi = "Talk", Skin = "ItemUse",
     Repair = "ItemUse", Mail = "OpenContainer", Mine = "Shovel", GatherHerbs = "Shovel", PickLock = "Lock",
     Cast = "Cast"}
--- Research knob: "Requested" writes RequestedCursor each tick, "Override" keeps one entry in
--- CursorOverrides while it applies. MirroredMode: the same for a mirrored mob (flag 4), where
--- BG3's own picking of the stand-in may ask for its cursor every frame.
+-- Research knob: "Requested" writes RequestedCursor each tick, "Override" holds BG3's cursor lock
+-- (one entry in CursorOverrides, see the header) and writes RequestedCursor while it applies.
+-- MirroredMode: the same for a mirrored mob (flag 4), where BG3's own picking of the stand-in may ask
+-- for its cursor every frame.
 M.Mode = "Requested"
 M.MirroredMode = "Override"
+
+-- BG3's own cursor choice while the lock holds (BG3 writes none then): the hero's character task
+-- (ecl::CharacterTaskType) named to the cursor it stands for. Only what this module tests matters:
+-- an attack (attackCursor), a pickpocket, or the plain Arrow (anything BG3 would not take the click for
+-- itself). A spell task is every aimed attack, spell, throw or shove; nil (no task) is the Arrow.
+local TASK_CURSOR = {Spell = "Attack", Pickpocket = "PickPocket", Dialog = "Talk", Loot = "OpenContainer",
+    PickUp = "ItemPickup", Lockpick = "Lock", DisarmTrap = "Lock", ItemUse = "ItemUse", ItemUseRemotely = "ItemUse"}
+function M.TaskCursor(taskType)
+    return taskType and TASK_CURSOR[tostring(taskType)] or "Arrow"
+end
+
+-- One tick's write (exported for the tests). c: BG3's CursorControl; want, mode: this tick's choice
+-- (Decide, DecideFriendly); id: want's CursorType number (nil when it has none); st: {Locked, Written}
+-- kept across ticks; window: a BG3 window is open. Returns a line to log on a lock change, or nil.
+function M.Apply(c, want, mode, id, st, window)
+    local line = nil
+    local function unlock()
+        if not st.Locked then return end
+        c.CursorOverrides = {}
+        st.Locked = false
+        -- What we wrote stays BG3's requested cursor until a task of BG3's writes again: the Arrow, once.
+        if st.Written and tostring(c.RequestedCursor) == st.Written then c.RequestedCursor = "Arrow" end
+        line = "BG3's cursor lock off (" .. tostring(st.Written) .. " was ours)"
+        st.Written = nil
+    end
+    if want and mode == "Override" and id then
+        if not st.Locked then
+            c.CursorOverrides = {id}
+            st.Locked = true
+            line = "BG3's cursor lock on: " .. want
+        end
+        if tostring(c.RequestedCursor) ~= want then c.RequestedCursor = want end
+        st.Written = want
+    elseif want then
+        -- "Requested" (or a cursor with no CursorType number): written each tick, BG3 may rewrite it.
+        unlock()
+        c.RequestedCursor = want
+        st.Written = want
+    elseif not want and st.Locked then
+        unlock()
+    elseif window and st.Written then
+        -- The cursor this module wrote last stays BG3's requested one in its windows, where BG3 does
+        -- not rewrite it (a playtest report: the Talk bubble through the whole caught-stealing dialog,
+        -- its options and dice rolls): back to BG3's plain arrow once.
+        if tostring(c.RequestedCursor) == st.Written then c.RequestedCursor = "Arrow" end
+        st.Written = nil
+    end
+    return line
+end
 M.Last = nil
 M.Flags = nil
 -- The BG3 cursor types shown for WoW's quest marks, and which dialog status asks for which.
@@ -338,15 +397,45 @@ local function aimStep(target)
     if line then Ext.Log.Print("WOW-BG3 cursor: " .. line) end
 end
 
+-- The hero's character task (its InputController's preview task, else its running one): its type, or
+-- nil with none. Unreadable (a layout bg3le does not map here) raises, for the caller to say once.
+local function heroTask()
+    local ic = Ext.Entity.Get(Hero.Uuid()).ClientCharacter.InputController
+    local t = ic.PreviewTask or ic.RunningTask
+    return t and tostring(t.TaskType) or nil
+end
+M.HeroTask = heroTask -- for the harness
+
 function M.Start(runId)
     M.InstallQuestCursors()
-    local ticks, overridden, written = 0, false, nil
+    local ticks = 0
+    local st = {Locked = false, Written = nil}
+    M.LockState = st
+    local taskBroken, lastTask = nil, nil
+    -- BG3's own cursor choice: RequestedCursor, or under the lock (where BG3 writes none) its task's cursor.
+    local function bg3Own(c)
+        if not st.Locked then return tostring(c.RequestedCursor) end
+        local ok, task = pcall(heroTask)
+        if not ok then
+            if not taskBroken then
+                taskBroken = tostring(task)
+                Ext.Log.Print("WOW-BG3 cursor: BG3's task not readable under the cursor lock (taken as the plain Arrow): " .. taskBroken)
+            end
+            return "Arrow"
+        end
+        if task ~= lastTask then
+            lastTask = task
+            Ext.Log.Print("WOW-BG3 cursor: under the lock BG3's task is " .. tostring(task) .. " (stands for " .. M.TaskCursor(task) .. ")")
+        end
+        return M.TaskCursor(task)
+    end
+    local function say(line) if line then Ext.Log.Print("WOW-BG3 cursor: " .. line) end end
     Ext.Events.Tick:Subscribe(function()
         ticks = ticks + 1
         if not M.QuestInstalled and ticks % 300 == 0 then pcall(M.InstallQuestCursors, true) end
         if not M.MerchantInstalled and ticks % 300 == 1 then pcall(M.InstallMerchantCursor) end
         if not (World.IsActive and World.IsActive()) then
-            if overridden then pcall(function() local c = Ext.UI.GetCursorControl(); c.CursorOverrides = {} end); overridden = false end
+            if st.Locked then pcall(function() say(M.Apply(Ext.UI.GetCursorControl(), nil, M.Mode, nil, st, false)) end) end
             M.FriendlyAttack = false
             pcall(aimStep, nil)
             return
@@ -362,7 +451,7 @@ function M.Start(runId)
             aimStep(Aim.Target(flags, unit, M.Window, byGuid))
             local picked = flags and flags & 1 == 0 and pickedStandIn() or nil
             local friendlyPick = picked ~= nil and friendlies[picked] ~= nil
-            local own = tostring(c.RequestedCursor)
+            local own = bg3Own(c)
             local tgt = nil
             if not M.Window and flags and flags & 1 == 0 then
                 local wowUuid = unit and flags & 2 ~= 0 and friendlyGuids[unit] or nil
@@ -375,7 +464,7 @@ function M.Start(runId)
             elseif M.Window then
                 want, mode, bg3Attacks = nil, M.Mode, false
             else
-                want, mode, bg3Attacks = M.Decide(flags, kind, unable, quest, own, picked, friendlyPick, written)
+                want, mode, bg3Attacks = M.Decide(flags, kind, unable, quest, own, picked, friendlyPick, st.Written)
             end
             WOWBG3BG3TakesClick = bg3Attacks
             WOWBG3FriendlyClick = tgt and click and {Mode = click, Uuid = tgt.Uuid, Guid = tgt.Guid} or nil
@@ -383,21 +472,7 @@ function M.Start(runId)
             M.FriendlyAttack = bg3Attacks
             M.FriendlyPick = friendlyPick and own or nil
             M.Flags, M.Quest = flags, quest
-            local id = want and cursorId(want)
-            if mode == "Override" and (id or not want) then
-                if want then c.CursorOverrides = {id}; overridden = true
-                elseif overridden then c.CursorOverrides = {}; overridden = false end
-            else
-                if overridden then c.CursorOverrides = {}; overridden = false end
-                if want then c.RequestedCursor = want; written = want
-                elseif M.Window and written then
-                    -- The cursor this module wrote last stays BG3's requested one in its windows, where
-                    -- BG3 does not rewrite it (a playtest report: the Talk bubble through the whole
-                    -- caught-stealing dialog, its options and dice rolls): back to BG3's plain arrow once.
-                    if own == written then c.RequestedCursor = "Arrow" end
-                    written = nil
-                end
-            end
+            say(M.Apply(c, want, mode, want and cursorId(want), st, M.Window))
             M.Last = want
         end)
         if not ok and ticks % 300 == 0 then Ext.Log.Print("WOW-BG3 cursor: " .. tostring(err)) end
