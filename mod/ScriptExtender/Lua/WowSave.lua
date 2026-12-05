@@ -108,8 +108,31 @@ local function dropSavedStandIns(host)
     return gone
 end
 
+-- A new game's first save (the maintainer's ask: "the game auto saves at the beginning of the game after
+-- the first load"): BG3's own autosave, once per new game, as soon as the play is on: world mode started in this run
+-- (world-status.json Active: WorldMode.lua runs on the client, so its IsActive is not this Lua state's; a new game
+-- never starts at camp), every party member with its WoW character (wowchars.json's names, kept below, so the
+-- save's snapshot holds them), no fight, no dialog, for CALM_CHECKS checks in a row. Its Save state takes the
+-- snapshot as any save does. A loaded save is no new game (NewGame.Enabled), so it never runs twice.
+local CALM_CHECKS = 5
+local function readyForFirstSave(host, runId)
+    local w = readJson("wow-bg3/world-status.json")
+    if not (w and w.RunId == runId and w.Active == true) then return false end
+    if q(Osi.IsInCombat, host) == 1 then return false end
+    for _, row in ipairs(q(function() return Osi.DB_DialogSpeakers:Get(nil, nil, nil) end) or {}) do
+        if uuidOf(row[2]) == host then return false end
+    end
+    local ps = players()
+    if #ps == 0 then return false end
+    for _, u in ipairs(ps) do
+        if not getVar(u, CHARVAR) then return false end
+    end
+    return true
+end
+
 function M.Start(runId)
     local seq, known = 0, nil
+    local firstSave, calm = false, 0
     local state = tostring(Ext.Utils.GetGameState())
     local loadedId, dropped, chars = nil, nil, {}
     local function request(action, id, extra)
@@ -184,6 +207,14 @@ function M.Start(runId)
                             Ext.Log.Print("WOW-BG3 wowsave: " .. tostring(nameOf(u)) .. " is WoW character " .. name)
                         end
                     end
+                end
+            end
+            if not firstSave and host and Ext.Require("NewGame.lua").Enabled() then
+                calm = readyForFirstSave(host, runId) and calm + 1 or 0
+                if calm >= CALM_CHECKS then
+                    firstSave = true
+                    local ok, err = pcall(Osi.AutoSave)
+                    Ext.Log.Print("WOW-BG3 wowsave: the new game's first autosave " .. (ok and "asked" or ("failed: " .. tostring(err))))
                 end
             end
         end

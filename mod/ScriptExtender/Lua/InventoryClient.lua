@@ -5,9 +5,11 @@
 --    session. BG3's own boot load takes it from the next start: the pak carries a placeholder atlas of that name and
 --    the coordinator's boot overrides point BG3's reads of it at the made files; gui/wow-icons-boot.json, this run's,
 --    says the boot had them (wowbg3-coord.py boot_overrides), and the atlas counts as loaded. Otherwise, as before: BG3 reads its atlases once, at boot, so a new install's first session has no such files then. When
---    they exist (wow-icons.json is written last), both go in place of Public/WOWBG3's own paths
---    (Ext.IO.AddPathOverride; bg3le honours it in ls::FileReader, as for WowUi.lua's XAML) and BG3's own atlas load
---    takes the file (Ext.StaticData.LoadIconAtlas, bg3le): the names "WowBg3_<icon>" that Inventory.lua puts on its
+--    they exist (wow-icons.json is written last), the made atlas goes in under a game path of its own, LATE_LSX
+--    (Ext.IO.AddPathOverride; bg3le honours it in ls::FileReader, as for WowUi.lua's XAML), and BG3's own atlas load
+--    takes the file (Ext.StaticData.LoadIconAtlas, bg3le). Not under GAME_LSX: the boot already loaded the pak's
+--    placeholder there, and BG3's load of a path it holds answers "already there" without reading it (a new
+--    install's first session had every WoW item as an empty square). The names "WowBg3_<icon>" that Inventory.lua puts on its
 --    items' templates resolve to WoW's pictures in every BG3 screen (inventory, trade, loot, tooltips, hotbar),
 --    in the running game. Looked for at start and then every two seconds until it is in.
 -- 2. The same stats entries as the server (Inventory.MakeUsed at StatsLoaded) and the one string table they
@@ -17,6 +19,9 @@ local M = {}
 local SE_DIR = "Larian Studios/Baldur's Gate 3/Script Extender"
 local GAME_LSX = "Public/WOWBG3/GUI/Icons_WowBg3.lsx"
 local GAME_DDS = "Public/WOWBG3/Assets/Textures/Icons/Icons_WowBg3.dds"
+-- The made atlas's own key in BG3's atlas map for the late load (its texture path, relative to Public/WOWBG3, is
+-- GAME_DDS's): GAME_LSX holds the boot's placeholder all session.
+local LATE_LSX = "Public/WOWBG3/GUI/Icons_WowBg3_Made.lsx"
 
 local function dataRoot()
     Ext.IO.AddPathOverride("WowBg3Inv/root-probe", "x")
@@ -63,14 +68,14 @@ local function loadAtlas(status)
         end
         if not (Ext.StaticData and Ext.StaticData.LoadIconAtlas) then status.Atlas = "this bg3le cannot load an atlas"; return end
         local root, se = assert(dataRoot(), "no data root"), assert(ioRoot(), "no WOW-BG3 IO folder")
-        Ext.IO.AddPathOverride(GAME_LSX, fromRoot(root, se .. "/gui/Icons_WowBg3.lsx"))
+        Ext.IO.AddPathOverride(LATE_LSX, fromRoot(root, se .. "/gui/Icons_WowBg3.lsx"))
         Ext.IO.AddPathOverride(GAME_DDS, fromRoot(root, se .. "/gui/Icons_WowBg3.dds"))
         -- The GUI's own pictures of the atlas come through BG3's texture provider, which knows no file from outside
         -- BG3's data: the plugin answers it for this one (op 110, as for the minimap's images). First, so no screen
         -- asks for the texture before it can be had.
         local tex = Ext.Require("WowNative.lua").Call(110, 1)
         if tex.Err ~= 0 then status.Atlas = "plugin op 110: " .. tostring(tex.Why); return end
-        local r = Ext.StaticData.LoadIconAtlas(root .. "/" .. GAME_LSX)
+        local r = Ext.StaticData.LoadIconAtlas(root .. "/" .. LATE_LSX)
         if r == true then status.Atlas = "loaded"; status.Icons = #(list.Icons or {})
         elseif r == false then status.Atlas = "BG3 refused the atlas file"
         else status.Atlas = "BG3's atlas map is not up yet" end
