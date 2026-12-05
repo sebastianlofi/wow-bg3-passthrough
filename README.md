@@ -30,7 +30,6 @@ A proper, actual, for real, playable WoW 1 to 60 experience with the BG3 charact
 | Baldur's Gate 3 | The native Linux build from Steam, not the Windows build under Proton |
 | World of Warcraft 1.12.1 | Your own client: build 5875, English |
 | Disk space | About 15 GB free: your WoW client (about 5 GB) and up to about 10 GB the mod builds from it |
-| Internet | Not needed, at the first start or later. The WoW server's world database (every NPC, quest, item and spawn) is in the release, ready made: the one the vmangos project publishes (GPL-2.0), not a copy of Blizzard's files. Nothing is downloaded, and nothing is sent anywhere |
 
 Tested only on:
 
@@ -94,7 +93,6 @@ A dismissed companion keeps its BG3 levels and rejoins at them; the pool counts 
 
 I am a dude with a full time day job, so there is likely a sh\*t load more of issues that I just don't have the time to test. Both WoW and BG3 have a LOT of content.
 
-- Loading times can be a bit much (especially on first start) since the game has to build the level on your PC from your WoW client in real time.
 - Sometimes you can "see through" to the hidden BG3 world and NPCs.
 - Some spell effects may be missing, only partly drawn, or incorrectly drawn.
 - Balance and pacing are a first guess, not tuned yet.

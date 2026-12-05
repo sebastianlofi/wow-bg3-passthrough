@@ -9,7 +9,6 @@ The release zip has its own README with the same steps; this page adds what is b
 - Your own World of Warcraft 1.12.1 client, build 5875, English. WOW-BG3 never runs `WoW.exe`; it
   reads the client's `Data/` folder to build the local server's data and the textures it needs.
 - About 15 GB of free disk space: your WoW client copy (about 5 GB) and up to about 10 GB the mod builds from it.
-- No internet connection, at the first start or later: everything is in the release.
 - Nothing else: the release brings the Linux Script Extender (bg3le with WOW-BG3's patches), the
   local WoW server (vmangos and MariaDB) with vmangos' world database, the WoW engine (benilla), a
   Python for its tools and the licence texts of all of them.

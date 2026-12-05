@@ -23,7 +23,6 @@ playing it. Stop right away if you feel unwell.
   WOW-BG3 contains no Blizzard files. It reads your client's `Data/` folder
   to build what the local WoW server needs, on your machine.
 - About 10 GB free disk space for the generated server data.
-- No internet connection: nothing is downloaded, at the first start or later.
 
 Everything else is in this download: the Script Extender (bg3le, with WOW-BG3's patches and its macOS
 port), the local WoW server, the WoW engine (benilla), Python and the tools. Nothing is installed
